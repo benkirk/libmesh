@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -50,9 +50,6 @@ public:
    */
   DefaultCoupling() :
     _dof_coupling(nullptr),
-#ifdef LIBMESH_ENABLE_PERIODIC
-    _periodic_bcs(nullptr),
-#endif
     _n_levels(0)
   {}
 
@@ -62,9 +59,6 @@ public:
   DefaultCoupling(const DefaultCoupling & other) :
     GhostingFunctor(other),
     _dof_coupling(other._dof_coupling),
-#ifdef LIBMESH_ENABLE_PERIODIC
-    _periodic_bcs(other._periodic_bcs),
-#endif
     _n_levels(other._n_levels)
   {}
 
@@ -85,12 +79,6 @@ public:
   // Change number of levels of neighbors to couple.
   void set_n_levels(unsigned int n_levels)
   { _n_levels = n_levels; }
-
-#ifdef LIBMESH_ENABLE_PERIODIC
-  // Set PeriodicBoundaries to couple
-  void set_periodic_boundaries(const PeriodicBoundaries * periodic_bcs) override
-  { _periodic_bcs = periodic_bcs; }
-#endif
 
   /**
    * If we have periodic boundaries, then we'll need the mesh to have
@@ -122,9 +110,6 @@ public:
 private:
 
   const CouplingMatrix * _dof_coupling;
-#ifdef LIBMESH_ENABLE_PERIODIC
-  const PeriodicBoundaries * _periodic_bcs;
-#endif
   unsigned int _n_levels;
 };
 

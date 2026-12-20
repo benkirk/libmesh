@@ -304,16 +304,14 @@ AS_IF([test "$enabletrilinos" = yes],
 
 
 # -------------------------------------------------------------
-# Choose between TBB, OpenMP, and pthreads thread models.
-# The user can control this by configuring with
-#
-# --with-thread-model={tbb,pthread,auto,none}
-#
-# where "auto" will try to automatically detect the best possible
-# version (see threads.m4).
+# NVTX -- enabled by default
 # -------------------------------------------------------------
-ACX_BEST_THREAD
-
+CONFIGURE_NVTX
+AS_IF([test "$enablenvtx" = yes],
+      [
+        libmesh_optional_INCLUDES="$NVTX_INCLUDE $libmesh_optional_INCLUDES"
+      ])
+# --------------------------------------------------------------
 
 
 # -------------------------------------------------------------
@@ -577,9 +575,12 @@ AC_CONFIG_FILES([contrib/triangle/Makefile])
 # -------------------------------------------------------------
 CONFIGURE_QHULL
 AS_IF([test $enableqhull = yes],
-      [libmesh_contrib_INCLUDES="$QHULL_INCLUDE $libmesh_contrib_INCLUDES"])
+      [libmesh_contrib_INCLUDES="$QHULL_INCLUDE $libmesh_contrib_INCLUDES"
+       libmesh_contrib_LDFLAGS="$QHULL_BUILD_LDFLAGS $libmesh_contrib_LDFLAGS"
+       libmesh_optional_LIBS="$QHULL_LIBS $libmesh_optional_LIBS"
+      ])
 AM_CONDITIONAL(LIBMESH_ENABLE_QHULL, test x$enableqhull = xyes)
-AC_CONFIG_FILES([contrib/qhull/qhull/Makefile])
+AC_CONFIG_FILES([contrib/qhull/Makefile])
 # -------------------------------------------------------------
 
 
@@ -848,6 +849,26 @@ AM_CONDITIONAL(LIBMESH_ENABLE_METAPHYSICL, test x$enablemetaphysicl = xyes)
 # -------------------------------------------------------------
 
 
+
+# -------------------------------------------------------------
+# Kokkos -- enables the native Kokkos FE math path
+#
+# We *don't* add KOKKOS_CPPFLAGS or KOKKOS_CXXFLAGS here; those
+# are just for compilation of .K files, not .C
+# -------------------------------------------------------------
+ACSM_CONFIGURE_KOKKOS
+
+AS_IF([test "x$enablekokkos" != "xno"],
+      [
+        libmesh_optional_LIBS="$KOKKOS_LDFLAGS $KOKKOS_LIBS $libmesh_optional_LIBS"
+      ])
+AM_CONDITIONAL(LIBMESH_ENABLE_KOKKOS, test x$enablekokkos = xyes)
+# -------------------------------------------------------------
+
+# -------------------------------------------------------------
+# With either CppUnit or Kokkos we'll have tests to run
+# -------------------------------------------------------------
+AM_CONDITIONAL(LIBMESH_ENABLE_TESTS_DIR, test x$enablekokkos = xyes -o x$enablecppunit = xyes)
 
 
 AS_IF([test "$enableoptional" != no],

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -31,7 +31,6 @@
 #include "libmesh/qoi_set.h"
 #include "libmesh/reference_counted_object.h"
 #include "libmesh/tensor_value.h" // For point_hessian
-#include "libmesh/variable.h"
 #include "libmesh/enum_matrix_build_type.h" // AUTOMATIC
 
 // C++ includes
@@ -41,6 +40,7 @@
 #include <string_view>
 #include <vector>
 #include <memory>
+#include <optional>
 
 // This define may be useful in --disable-optional builds when it is
 // possible that libmesh will not have any solvers available.
@@ -74,6 +74,8 @@ class SystemSubset;
 class FEType;
 class SystemNorm;
 enum FEMNormType : int;
+class Variable;
+class VariableGroup;
 
 /**
  * \brief Manages consistently variables, degrees of freedom, and coefficient
@@ -281,6 +283,18 @@ public:
    * changed.
    */
   virtual void reinit_constraints ();
+
+  /**
+   * Recomputes the DirichletBoundary constraint values of this system
+   * at the current \p time. If only time changed since the last call
+   * to this method or to reinit_constraints(), the result is the same
+   * as that of reinit_constraints(). This method reuses the
+   * constraints that do not depend on time. See
+   * DofMap::reinit_dirichlet_constraint_values().
+   *
+   * This method also prepares the send_list.
+   */
+  void reinit_dirichlet_constraint_values ();
 
   /**
    * Reinitializes the system with a new mesh.
@@ -513,9 +527,15 @@ public:
    * user-provided cloneable functors.
    * A gradient \p g is only required/used for projecting onto finite
    * element spaces with continuous derivatives.
+   * elem_range \p active_local_range, if provided, indicates the range of elements
+   * over which to perform the projection.
+   * variable_numbers \p variable_numbers, if provided, indicates the variable numbers
+   * onto which to project.
    */
   void project_solution (FunctionBase<Number> * f,
-                         FunctionBase<Gradient> * g = nullptr) const;
+                         FunctionBase<Gradient> * g = nullptr,
+                         std::optional<ConstElemRange> active_local_range = std::nullopt,
+                         std::optional<std::vector<unsigned int>> variable_numbers = std::nullopt) const;
 
   /**
    * Projects arbitrary functions onto the current solution.
@@ -523,9 +543,15 @@ public:
    * user-provided cloneable functors.
    * A gradient \p g is only required/used for projecting onto finite
    * element spaces with continuous derivatives.
+   * elem_range \p active_local_range, if provided, indicates the range of elements
+   * over which to perform the projection.
+   * variable_numbers \p variable_numbers, if provided, indicates the variable numbers
+   * onto which to project.
    */
   void project_solution (FEMFunctionBase<Number> * f,
-                         FEMFunctionBase<Gradient> * g = nullptr) const;
+                         FEMFunctionBase<Gradient> * g = nullptr,
+                         std::optional<ConstElemRange> active_local_range = std::nullopt,
+                         std::optional<std::vector<unsigned int>> variable_numbers = std::nullopt) const;
 
   /**
    * Projects arbitrary functions onto the current solution.
@@ -544,7 +570,9 @@ public:
                                               const std::string & unknown_name);
   void project_solution (ValueFunctionPointer fptr,
                          GradientFunctionPointer gptr,
-                         const Parameters & parameters) const;
+                         const Parameters & parameters,
+                         std::optional<ConstElemRange> active_local_range = std::nullopt,
+                         std::optional<std::vector<unsigned int>> variable_numbers = std::nullopt) const;
 
   /**
    * Projects arbitrary functions onto a vector of degree of freedom
@@ -553,6 +581,10 @@ public:
    * user-provided cloneable functors.
    * A gradient \p g is only required/used for projecting onto finite
    * element spaces with continuous derivatives.
+   * elem_range \p active_local_range, if provided, indicates the range of elements
+   * over which to perform the projection.
+   * variable_numbers \p variable_numbers, if provided, indicates the variable numbers
+   * onto which to project.
    *
    * Constrain the new vector using the requested adjoint rather than
    * primal constraints if is_adjoint is non-negative.
@@ -560,7 +592,9 @@ public:
   void project_vector (NumericVector<Number> & new_vector,
                        FunctionBase<Number> * f,
                        FunctionBase<Gradient> * g = nullptr,
-                       int is_adjoint = -1) const;
+                       int is_adjoint = -1,
+                       std::optional<ConstElemRange> active_local_range = std::nullopt,
+                       std::optional<std::vector<unsigned int>> variable_numbers = std::nullopt) const;
 
   /**
    * Projects arbitrary functions onto a vector of degree of freedom
@@ -569,6 +603,10 @@ public:
    * user-provided cloneable functors.
    * A gradient \p g is only required/used for projecting onto finite
    * element spaces with continuous derivatives.
+   * elem_range \p active_local_range, if provided, indicates the range of elements
+   * over which to perform the projection.
+   * variable_numbers \p variable_numbers, if provided, indicates the variable numbers
+   * onto which to project.
    *
    * Constrain the new vector using the requested adjoint rather than
    * primal constraints if is_adjoint is non-negative.
@@ -576,7 +614,9 @@ public:
   void project_vector (NumericVector<Number> & new_vector,
                        FEMFunctionBase<Number> * f,
                        FEMFunctionBase<Gradient> * g = nullptr,
-                       int is_adjoint = -1) const;
+                       int is_adjoint = -1,
+                       std::optional<ConstElemRange> active_local_range = std::nullopt,
+                       std::optional<std::vector<unsigned int>> variable_numbers = std::nullopt) const;
 
   /**
    * Projects arbitrary functions onto a vector of degree of freedom
@@ -585,6 +625,10 @@ public:
    * represented by function pointers.
    * A gradient \p gptr is only required/used for projecting onto
    * finite element spaces with continuous derivatives.
+   * elem_range \p active_local_range, if provided, indicates the range of elements
+   * over which to perform the projection.
+   * variable_numbers \p variable_numbers, if provided, indicates the variable numbers
+   * onto which to project.
    *
    * Constrain the new vector using the requested adjoint rather than
    * primal constraints if is_adjoint is non-negative.
@@ -593,7 +637,9 @@ public:
                        GradientFunctionPointer gptr,
                        const Parameters & parameters,
                        NumericVector<Number> & new_vector,
-                       int is_adjoint = -1) const;
+                       int is_adjoint = -1,
+                       std::optional<ConstElemRange> active_local_range = std::nullopt,
+                       std::optional<std::vector<unsigned int>> variable_numbers = std::nullopt) const;
 
   /**
    * Projects arbitrary boundary functions onto a vector of degree of
@@ -606,11 +652,14 @@ public:
    * user-provided cloneable functors.
    * A gradient \p g is only required/used for projecting onto finite
    * element spaces with continuous derivatives.
+   * elem_range \p active_local_range, if provided, indicates the range of elements
+   * over which to perform the projection.
    */
   void boundary_project_solution (const std::set<boundary_id_type> & b,
                                   const std::vector<unsigned int> & variables,
                                   FunctionBase<Number> * f,
-                                  FunctionBase<Gradient> * g = nullptr);
+                                  FunctionBase<Gradient> * g = nullptr,
+                                  std::optional<ConstElemRange> active_local_range = std::nullopt);
 
   /**
    * Projects arbitrary boundary functions onto a vector of degree of
@@ -623,12 +672,15 @@ public:
    * represented by function pointers.
    * A gradient \p gptr is only required/used for projecting onto
    * finite element spaces with continuous derivatives.
+   * elem_range \p active_local_range, if provided, indicates the range of elements
+   * over which to perform the projection.
    */
   void boundary_project_solution (const std::set<boundary_id_type> & b,
                                   const std::vector<unsigned int> & variables,
                                   ValueFunctionPointer fptr,
                                   GradientFunctionPointer gptr,
-                                  const Parameters & parameters);
+                                  const Parameters & parameters,
+                                  std::optional<ConstElemRange> active_local_range = std::nullopt);
 
   /**
    * Projects arbitrary boundary functions onto a vector of degree of
@@ -641,6 +693,8 @@ public:
    * user-provided cloneable functors.
    * A gradient \p g is only required/used for projecting onto finite
    * element spaces with continuous derivatives.
+   * elem_range \p active_local_range, if provided, indicates the range of elements
+   * over which to perform the projection.
    *
    * Constrain the new vector using the requested adjoint rather than
    * primal constraints if is_adjoint is non-negative.
@@ -650,7 +704,8 @@ public:
                                 NumericVector<Number> & new_vector,
                                 FunctionBase<Number> * f,
                                 FunctionBase<Gradient> * g = nullptr,
-                                int is_adjoint = -1) const;
+                                int is_adjoint = -1,
+                                std::optional<ConstElemRange> active_local_range = std::nullopt) const;
 
   /**
    * Projects arbitrary boundary functions onto a vector of degree of
@@ -663,6 +718,8 @@ public:
    * represented by function pointers.
    * A gradient \p gptr is only required/used for projecting onto
    * finite element spaces with continuous derivatives.
+   * elem_range \p active_local_range, if provided, indicates the range of elements
+   * over which to perform the projection.
    *
    * Constrain the new vector using the requested adjoint rather than
    * primal constraints if is_adjoint is non-negative.
@@ -673,7 +730,8 @@ public:
                                 GradientFunctionPointer gptr,
                                 const Parameters & parameters,
                                 NumericVector<Number> & new_vector,
-                                int is_adjoint = -1) const;
+                                int is_adjoint = -1,
+                                std::optional<ConstElemRange> active_local_range = std::nullopt) const;
 
   /**
    * \returns The system number.
@@ -1024,9 +1082,9 @@ public:
   /**
    * \returns A reference to one of the system's adjoint rhs
    * vectors, by default the one corresponding to the first qoi.
-   * Creates the vector if it doesn't already exist.
+   * Creates the vector with parallel type \p type if it doesn't already exist.
    */
-  NumericVector<Number> & add_adjoint_rhs(unsigned int i=0);
+  NumericVector<Number> & add_adjoint_rhs(unsigned int i=0, ParallelType type = PARALLEL);
 
   /**
    * \returns A reference to one of the system's adjoint rhs
@@ -1143,36 +1201,64 @@ public:
    * for this system.  Same as before, but assumes \p LAGRANGE
    * as default value for \p FEType.family. If \p active_subdomains is either
    * \p nullptr (the default) or points to an empty set, then it will be assumed
-   * that \p var has no subdomain restrictions
+   * that \p var has no subdomain restrictions. If \p p_refinement is
+   * false, then even when on an \p Elem with non-zero \p p_level()
+   * this variable will not be p-refined.
    */
   unsigned int add_variable (std::string_view var,
                              const Order order = FIRST,
                              const FEFamily = LAGRANGE,
-                             const std::set<subdomain_id_type> * const active_subdomains = nullptr);
+                             const std::set<subdomain_id_type> * const active_subdomains = nullptr,
+                             const bool p_refinement = true);
 
   /**
-   * Adds the variable \p var to the list of variables
+   * Adds the variables \p vars to the list of variables
    * for this system. If \p active_subdomains is either \p nullptr
    * (the default) or points to an empty set, then it will be assumed that
-   * \p var has no subdomain restrictions
+   * the \p vars have no subdomain restrictions
    *
-   * \returns The index number for the new variable.
+   * \returns The index number for the last of the new variables.
    */
   unsigned int add_variables (const std::vector<std::string> & vars,
                               const FEType & type,
                               const std::set<subdomain_id_type> * const active_subdomains = nullptr);
 
   /**
+   * Adds variables \p vars to the list of variables
+   * for this system. If \p active_subdomains is either \p nullptr
+   * (the default) or points to an empty set, then it will be assumed that
+   * the \p vars have no subdomain restrictions. This API will end up
+   * calling \p this->add_variables(). However, we will additionally store data
+   * that can be leveraged by the \p DofMap to build degrees of freedom
+   * containers corresponding to all the variables in this variable array
+   *
+   * An 'array variable' is simply a sequence
+   * of contiguous variable numbers defined by pair where the first member of the pair
+   * is the first number in the variable sequence and the second member of the pair is
+   * the number of the last variable in the sequence plus one. Array variables may be
+   * used in tandem with variable grouping by downstream code to build optimized physics
+   * kernels since each variable in the array will have the same shape functions.
+   *
+   * \returns The index number for the last of the new variables.
+   */
+  unsigned int add_variable_array (const std::vector<std::string> & vars,
+                                   const FEType & type,
+                                   const std::set<subdomain_id_type> * const active_subdomains = nullptr);
+
+  /**
    * Adds the variable \p var to the list of variables
    * for this system.  Same as before, but assumes \p LAGRANGE
    * as default value for \p FEType.family. If \p active_subdomains is either
    * \p nullptr (the default) or points to an empty set, then it will be assumed that
-   * \p var has no subdomain restrictions
+   * \p var has no subdomain restrictions. If \p p_refinement is
+   * false, then even when on an \p Elem with non-zero \p p_level()
+   * this variable will not be p-refined.
    */
   unsigned int add_variables (const std::vector<std::string> & vars,
                               const Order order = FIRST,
                               const FEFamily = LAGRANGE,
-                              const std::set<subdomain_id_type> * const active_subdomains = nullptr);
+                              const std::set<subdomain_id_type> * const active_subdomains = nullptr,
+                              const bool p_refinement = true);
 
   /**
    * Return a constant reference to \p Variable \p var.
@@ -1279,18 +1365,6 @@ public:
                     const bool read_header=true,
                     const bool read_additional_data=true,
                     const bool read_legacy_format=false);
-
-  /**
-   * Reads additional data, namely vectors, for this System.
-   *
-   * \deprecated The ability to read XDR data files in the old (aka
-   * "legacy") XDR format has been deprecated for many years, this
-   * capability may soon disappear altogether.
-   */
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  void read_legacy_data (Xdr & io,
-                         const bool read_additional_data=true);
-#endif
 
   /**
    * Reads additional data, namely vectors, for this System.
@@ -1619,27 +1693,7 @@ public:
    */
   unsigned int n_qois() const;
 
-#ifndef LIBMESH_ENABLE_DEPRECATED // We use accessors for these now
-private:
-#endif
-  /**
-   * Values of the quantities of interest.  This vector needs
-   * to be both resized and filled by the user before any quantity of
-   * interest assembly is done and before any sensitivities are
-   * calculated.
-   */
-  std::vector<Number> qoi;
-
-  /**
-   * Vector to hold error estimates for qois, either from a steady
-   * state calculation, or from a single unsteady solver timestep. Used
-   * by the library after resizing to match the size of the qoi vector.
-   * User code can use this for accumulating error estimates for example.
-   */
-  std::vector<Number> qoi_error_estimates;
-#ifndef LIBMESH_ENABLE_DEPRECATED
 public:
-#endif
 
   /**
    * Accessors for qoi and qoi_error_estimates vectors
@@ -1938,7 +1992,24 @@ public:
   std::string prefix() const { return this->name() + "_"; }
 
   /**
-   * Request that static condensation be performed for this system
+   * Sets the solver-package options prefix of every vector and matrix
+   * this system owns, including ones added later. Each object reads
+   * options with this prefix the next time it is initialized, so the
+   * prefix persists through reinitialization, e.g. after adaptivity.
+   */
+  void set_options_prefix(std::string options_prefix);
+
+  /**
+   * \returns The options prefix of this system's vectors and matrices.
+   * See set_options_prefix().
+   */
+  const std::string & options_prefix() const { return _options_prefix; }
+
+  /**
+   * Request that static condensation be performed for this system. Systems derived from \p
+   * ImplicitSystem support it, and other systems throw an error. The command-line option
+   * \p --<name>-static-condensation requests it for the system named \p <name>, and
+   * \p --static-condensation requests it for every \p ImplicitSystem
    */
    virtual void create_static_condensation();
 
@@ -1946,6 +2017,33 @@ public:
     * @returns Whether this system will be statically condensed
     */
    bool has_static_condensation() const;
+
+  /**
+   * Eliminate constrained degrees of freedom from this system's matrices and from the solve, so
+   * that every remaining row is an equation in the unconstrained degrees of freedom. Call before
+   * \p init(). Systems derived from \p ImplicitSystem support it, and other systems throw an
+   * error. The command-line option \p --<name>-eliminate-constraints requests it for the system
+   * named \p <name>, and \p --eliminate-constraints requests it for every \p ImplicitSystem.
+   * Dual vectors such as \p rhs then become \p ReducedVector objects, so pointers to them taken
+   * before this call are invalid
+   */
+  virtual void create_constraint_elimination();
+
+  /**
+   * Whether this system eliminates constrained degrees of freedom
+   */
+  bool has_constraint_elimination() const;
+
+  /*
+   * If we have e.g. a element space constrained by spline values, we
+   * can directly project functions only on the constrained basis; to
+   * get consistent constraining values we have to solve for them.
+   *
+   * Constrain the new vector using the requested adjoint rather than
+   * primal constraints if is_adjoint is non-negative.
+   */
+  void solve_for_unconstrained_dofs (NumericVector<Number> &,
+                                     int is_adjoint = -1) const;
 
 protected:
 
@@ -1982,7 +2080,9 @@ protected:
    * primal constraints if is_adjoint is non-negative.
    */
   void project_vector (NumericVector<Number> &,
-                       int is_adjoint = -1) const;
+                       int is_adjoint = -1,
+                       std::optional<ConstElemRange> active_local_range = std::nullopt,
+                       std::optional<std::vector<unsigned int>> variable_numbers = std::nullopt) const;
 
   /**
    * Projects the vector defined on the old mesh onto the
@@ -1994,25 +2094,91 @@ protected:
    */
   void project_vector (const NumericVector<Number> &,
                        NumericVector<Number> &,
-                       int is_adjoint = -1) const;
-
-  /*
-   * If we have e.g. a element space constrained by spline values, we
-   * can directly project only on the constrained basis; to get
-   * consistent constraining values we have to solve for them.
-   *
-   * Constrain the new vector using the requested adjoint rather than
-   * primal constraints if is_adjoint is non-negative.
-   */
-  void solve_for_unconstrained_dofs (NumericVector<Number> &,
-                                     int is_adjoint = -1) const;
+                       int is_adjoint = -1,
+                       std::optional<ConstElemRange> active_local_range = std::nullopt,
+                       std::optional<std::vector<unsigned int>> variable_numbers = std::nullopt) const;
 
   /**
    * Whether this object should condense out constrained degrees of freedom
    */
   virtual bool condense_constrained_dofs() const { return false; }
 
+  /**
+   * Adds the dual vector \p vec_name without projections, or returns it if it exists. A dual
+   * vector holds assembled quantities that pair with the solution, such as a right-hand side. It
+   * is a \p ReducedVector if \p DofMap::reduced_space() is not null
+   */
+  NumericVector<Number> & add_dual_vector(std::string_view vec_name,
+                                          ParallelType type = PARALLEL);
+
+  /**
+   * Rebuilds the dual vectors added before the space of dual vectors changed, e.g. by
+   * \p create_constraint_elimination(). Call before \p init()
+   */
+  void rebuild_dual_vectors();
+
 private:
+  /**
+   * \returns A new vector \p vec_name of type \p type with an appropriate layout for its space:
+   * \p DofMap::reduced_space() for a dual vector if it is not null, full otherwise. The vector
+   * has this system's options prefix
+   */
+  std::unique_ptr<NumericVector<Number>> build_vector(std::string_view vec_name,
+                                                      ParallelType type) const;
+
+  /**
+   * \returns Whether \p vec_name is a dual vector and \p DofMap::reduced_space() is not null
+   */
+  bool vector_is_reduced(std::string_view vec_name) const;
+
+  /**
+   * Initializes \p vec, the storage for vector \p vec_name, with appropriate layout (full/reduced)
+   * and parallel type
+   */
+  void init_vector(std::string_view vec_name, NumericVector<Number> & vec) const;
+
+  /**
+   * A vector that system I/O reads or writes with full degree of freedom indices. For a vector on
+   * the full space, it refers to that vector. For a \p ReducedVector, it owns the zero embedding
+   * of that vector on the full space. \p V is \p const \p NumericVector<Number> for writing and
+   * \p NumericVector<Number> for reading. Construction is collective
+   */
+  template <typename V>
+  class IOVector
+  {
+  public:
+    /**
+     * Refers to \p vec, or owns the zero embedding of \p vec if it is a \p ReducedVector
+     */
+    IOVector(const System & sys, V & vec);
+
+    /**
+     * \returns The vector to read or write with full degree of freedom indices
+     */
+    V & vector() const { return _embedding ? *_embedding : _vec; }
+
+    /**
+     * Sets the vector this object was built from to the values read into this object. A
+     * \p ReducedVector gets the restriction of the embedding. Collective
+     */
+    void finish_read() const;
+
+  private:
+    /// The vector this object was built from
+    V & _vec;
+
+    /// The zero embedding of a \p ReducedVector, or null for a vector on the full space
+    std::unique_ptr<NumericVector<Number>> _embedding;
+  };
+
+  /**
+   * \returns A null pointer if \p vec is not a \p ReducedVector. If \p vec is a \p ReducedVector,
+   * we instead return a new parallel vector on the parent space that holds the zero embedding of
+   * \p vec. This method is collective
+   */
+  std::unique_ptr<NumericVector<Number>>
+  parent_space_vector(const NumericVector<Number> & vec) const;
+
   /**
    * Helper function to keep DofMap forward declarable in system.h
    */
@@ -2201,22 +2367,6 @@ private:
   const unsigned int _sys_number;
 
   /**
-   * The \p Variable in this \p System.
-   */
-  std::vector<Variable> _variables;
-
-  /**
-   * The \p VariableGroup in this \p System.
-   */
-  std::vector<VariableGroup> _variable_groups;
-
-  /**
-   * The variable numbers corresponding to user-specified
-   * names, useful for name-based lookups.
-   */
-  std::map<std::string, unsigned int, std::less<>> _variable_numbers;
-
-  /**
    * Flag stating if the system is active or not.
    */
   bool _active;
@@ -2240,6 +2390,11 @@ private:
    * using adjoint constraints/BCs, -1 if primal
    */
   std::map<std::string, int, std::less<>> _vector_is_adjoint;
+
+  /**
+   * The names of the dual vectors, see \p add_dual_vector()
+   */
+  std::set<std::string, std::less<>> _dual_vectors;
 
   /**
    * Some systems need an arbitrary number of matrices.
@@ -2274,12 +2429,6 @@ private:
    * immediate initialization, \p false otherwise.
    */
   bool _is_initialized;
-
-  /**
-   * \p true when \p VariableGroup structures should be automatically
-   * identified, \p false otherwise.  Defaults to \p true.
-   */
-  bool _identify_variable_groups;
 
   /**
    * This flag is used only when *reading* in a system from file.
@@ -2332,6 +2481,30 @@ private:
    * Whether we are name prefixing solver options
    */
   bool _prefix_with_name;
+
+  /**
+   * Solver-package options prefix of this system's vectors and matrices
+   */
+  std::string _options_prefix;
+
+  /**
+   * Values of the quantities of interest.  This vector needs to be
+   * both resized and filled by the user before any quantity of
+   * interest assembly is done and before any sensitivities are
+   * calculated. Use the get_qoi_values() accessor to get these
+   * values.
+   */
+  std::vector<Number> _qoi;
+
+  /**
+   * Vector to hold error estimates for qois, either from a steady
+   * state calculation, or from a single unsteady solver timestep. Used
+   * by the library after resizing to match the size of the qoi vector.
+   * User code can use this for accumulating error estimates for example.
+   * Use the set_qoi_error_estimate()/get_qoi_error_estimate_value()
+   * accessors to set/get these values.
+   */
+  std::vector<Number> _qoi_error_estimates;
 };
 
 
@@ -2427,113 +2600,11 @@ void System::set_basic_system_only ()
 
 
 inline
-unsigned int System::n_vars() const
-{
-  return cast_int<unsigned int>(_variables.size());
-}
-
-
-
-inline
-unsigned int System::n_variable_groups() const
-{
-  return cast_int<unsigned int>(_variable_groups.size());
-}
-
-
-
-inline
-unsigned int System::n_components() const
-{
-  if (_variables.empty())
-    return 0;
-
-  const Variable & last = _variables.back();
-  return last.first_scalar_number() + last.n_components(this->get_mesh());
-}
-
-
-
-inline
-const Variable & System::variable (const unsigned int i) const
-{
-  libmesh_assert_less (i, _variables.size());
-
-  return _variables[i];
-}
-
-
-
-inline
-const VariableGroup & System::variable_group (const unsigned int vg) const
-{
-  libmesh_assert_less (vg, _variable_groups.size());
-
-  return _variable_groups[vg];
-}
-
-
-
-inline
-const std::string & System::variable_name (const unsigned int i) const
-{
-  libmesh_assert_less (i, _variables.size());
-
-  return _variables[i].name();
-}
-
-
-
-inline
 unsigned int
 System::variable_scalar_number (std::string_view var,
                                 unsigned int component) const
 {
   return variable_scalar_number(this->variable_number(var), component);
-}
-
-
-
-inline
-unsigned int
-System::variable_scalar_number (unsigned int var_num,
-                                unsigned int component) const
-{
-  return _variables[var_num].first_scalar_number() + component;
-}
-
-
-
-inline
-const FEType & System::variable_type (const unsigned int i) const
-{
-  libmesh_assert_less (i, _variables.size());
-
-  return _variables[i].type();
-}
-
-
-
-inline
-const FEType & System::variable_type (std::string_view var) const
-{
-  return _variables[this->variable_number(var)].type();
-}
-
-
-
-inline
-bool System::identify_variable_groups () const
-{
-  return _identify_variable_groups;
-}
-
-
-
-inline
-void System::identify_variable_groups (const bool ivg)
-{
-  _identify_variable_groups = ivg;
 }
 
 
@@ -2620,11 +2691,9 @@ void System::disable_cache () { assemble_before_solve = true; }
 inline
 unsigned int System::n_qois() const
 {
-#ifndef LIBMESH_ENABLE_DEPRECATED
-  libmesh_assert_equal_to(this->qoi.size(), this->qoi_error_estimates.size());
-#endif
+  libmesh_assert_equal_to(this->_qoi.size(), this->_qoi_error_estimates.size());
 
-  return cast_int<unsigned int>(this->qoi.size());
+  return cast_int<unsigned int>(this->_qoi.size());
 }
 
 inline
@@ -2732,7 +2801,6 @@ System::prefer_hash_table_matrix_assembly(const bool preference)
       "System::prefer_hash_table_matrix_assembly() should be called before matrices are initialized");
   _prefer_hash_table_matrix_assembly = preference;
 }
-
 } // namespace libMesh
 
 #endif // LIBMESH_SYSTEM_H

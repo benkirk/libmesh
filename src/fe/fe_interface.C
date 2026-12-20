@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -19,6 +19,7 @@
 
 // Local includes
 #include "libmesh/fe_interface.h"
+#include "libmesh/fe_lagrange_gll_shape_1D.h"
 
 #ifdef LIBMESH_ENABLE_INFINITE_ELEMENTS
 #include "libmesh/fe_interface_macros.h"
@@ -94,6 +95,8 @@ FEInterface::is_InfFE_elem(const ElemType et)
   fe_family_case_func(SIDE_HIERARCHIC, dim, func_and_args, prefix, suffix) \
   fe_family_case_func(LAGRANGE, dim, func_and_args, prefix, suffix)        \
   fe_family_case_func(L2_LAGRANGE, dim, func_and_args, prefix, suffix)     \
+  fe_family_case_func(L2_LAGRANGE_GLL, dim, func_and_args, prefix, suffix) \
+  fe_family_case_func(LAGRANGE_GLL, dim, func_and_args, prefix, suffix)    \
   fe_family_case_func(MONOMIAL, dim, func_and_args, prefix, suffix)        \
   fe_family_case_func(SCALAR, dim, func_and_args, prefix, suffix)          \
   fe_family_case_func(XYZ, dim, func_and_args, prefix, suffix)             \
@@ -108,6 +111,8 @@ FEInterface::is_InfFE_elem(const ElemType et)
   fe_family_case(SIDE_HIERARCHIC) \
   fe_family_case(LAGRANGE)        \
   fe_family_case(L2_LAGRANGE)     \
+  fe_family_case(L2_LAGRANGE_GLL) \
+  fe_family_case(LAGRANGE_GLL)    \
   fe_family_case(MONOMIAL)        \
   fe_family_case(SCALAR)          \
   fe_family_case(XYZ)             \
@@ -276,14 +281,12 @@ unsigned int FEInterface::n_shape_functions(const unsigned int dim,
   libmesh_deprecated();
 
 #ifdef LIBMESH_ENABLE_INFINITE_ELEMENTS
-  /*
-   * Since the FEType, stored in DofMap/(some System child), has to
-   * be the _same_ for InfFE and FE, we have to catch calls
-   * to infinite elements through the element type.
-   */
 
+  // We no longer support calling this function with an infinite
+  // ElemType, you must call the FeInterface::n_shape_functions()
+  // taking an Elem* instead.
   if (is_InfFE_elem(t))
-    return ifem_n_shape_functions(dim, fe_t, t);
+    libmesh_not_implemented();
 
 #endif
 
@@ -360,8 +363,11 @@ unsigned int FEInterface::n_dofs(const unsigned int dim,
 
 #ifdef LIBMESH_ENABLE_INFINITE_ELEMENTS
 
+  // We no longer support calling this function with an infinite
+  // ElemType, you must call the FeInterface::n_dofs() taking an Elem*
+  // instead.
   if (is_InfFE_elem(t))
-    return ifem_n_dofs(dim, fe_t, t);
+    libmesh_not_implemented();
 
 #endif
 
@@ -2167,6 +2173,8 @@ unsigned int FEInterface::max_order(const FEType & fe_t,
         case QUAD9:
         case QUADSHELL9:
           return 2;
+        case QUAD16:
+          return 3;
         case TET4:
           return 1;
         case TET10:
@@ -2199,6 +2207,30 @@ unsigned int FEInterface::max_order(const FEType & fe_t,
           return unknown;
         }
       break;
+    case L2_LAGRANGE_GLL:
+    case LAGRANGE_GLL:
+      switch (el_t)
+        {
+        case EDGE2:
+        case EDGE3:
+        case EDGE4:
+        case QUAD4:
+        case QUADSHELL4:
+        case QUAD8:
+        case QUADSHELL8:
+        case QUAD9:
+        case QUAD16:
+        case QUADSHELL9:
+        case HEX8:
+        case HEX20:
+        case HEX27:
+          // A basis of degree p needs p+1 Gauss-Lobatto points, and QGaussLobatto tabulates
+          // at most fe_lagrange_gll_max_points_1D
+          return fe_lagrange_gll_max_points_1D - 1;
+        default:
+          return unknown;
+        }
+      break;
     case MONOMIAL:
     case L2_LAGRANGE:
     case L2_LAGRANGE_VEC:
@@ -2221,6 +2253,7 @@ unsigned int FEInterface::max_order(const FEType & fe_t,
         case QUADSHELL8:
         case QUAD9:
         case QUADSHELL9:
+        case QUAD16:
         case TET4:
         case TET10:
         case TET14:
@@ -2264,6 +2297,7 @@ unsigned int FEInterface::max_order(const FEType & fe_t,
         case QUADSHELL8:
         case QUAD9:
         case QUADSHELL9:
+        case QUAD16:
           return unlimited;
         case TET4:
           return 1;
@@ -2354,6 +2388,7 @@ unsigned int FEInterface::max_order(const FEType & fe_t,
         case QUADSHELL8:
         case QUAD9:
         case QUADSHELL9:
+        case QUAD16:
         case TET4:
         case TET10:
         case TET14:
@@ -2395,6 +2430,7 @@ unsigned int FEInterface::max_order(const FEType & fe_t,
         case QUADSHELL8:
         case QUAD9:
         case QUADSHELL9:
+        case QUAD16:
         case TET4:
         case TET10:
         case TET14:
@@ -2435,6 +2471,7 @@ unsigned int FEInterface::max_order(const FEType & fe_t,
         case QUADSHELL8:
         case QUAD9:
         case QUADSHELL9:
+        case QUAD16:
           return unlimited;
         case TET4:
         case TET10:
@@ -2482,6 +2519,7 @@ unsigned int FEInterface::max_order(const FEType & fe_t,
         case QUADSHELL8:
         case QUAD9:
         case QUADSHELL9:
+        case QUAD16:
           return unlimited;
         case TET4:
           return 1;
@@ -2532,6 +2570,7 @@ unsigned int FEInterface::max_order(const FEType & fe_t,
         case QUADSHELL8:
         case QUAD9:
         case QUADSHELL9:
+        case QUAD16:
           return unlimited;
         case TET4:
         case TET10:
@@ -2616,6 +2655,7 @@ bool FEInterface::extra_hanging_dofs(const FEType & fe_t)
     {
     case LAGRANGE:
     case L2_LAGRANGE:
+    case L2_LAGRANGE_GLL:
     case MONOMIAL:
     case MONOMIAL_VEC:
     case L2_HIERARCHIC:
@@ -2633,6 +2673,11 @@ bool FEInterface::extra_hanging_dofs(const FEType & fe_t)
     case HIERARCHIC:
     case HIERARCHIC_VEC:
     case L2_HIERARCHIC_VEC:
+      // A mid-edge or mid-face node of this family owns the interpolation points inside its
+      // entity. Above order two, none of these points is at the node itself. At a refinement
+      // interface, the node is a vertex of the fine elements, so it needs a separate degree of
+      // freedom for that role.
+    case LAGRANGE_GLL:
     fe_family_horder_case()
     default:
       return true;
@@ -2662,6 +2707,7 @@ bool FEInterface::orientation_dependent (const FEFamily & fe_family)
     case HIERARCHIC:
     case L2_HIERARCHIC:
     case HIERARCHIC_VEC:
+    case LAGRANGE_GLL:
     case L2_HIERARCHIC_VEC:
     case BERNSTEIN:
     case RATIONAL_BERNSTEIN:
@@ -2705,7 +2751,9 @@ FEInterface::is_hierarchic (const FEType & fe_type)
     case CLOUGH:  // maybe some day?
     case LAGRANGE:
     case LAGRANGE_VEC:
+    case LAGRANGE_GLL:
     case L2_LAGRANGE:
+    case L2_LAGRANGE_GLL:
     case L2_LAGRANGE_VEC:
     case NEDELEC_ONE:
     case RATIONAL_BERNSTEIN:
@@ -2731,6 +2779,7 @@ FEContinuity FEInterface::get_continuity(const FEType & fe_type)
     case MONOMIAL_VEC:
     case L2_HIERARCHIC:
     case L2_LAGRANGE:
+    case L2_LAGRANGE_GLL:
     case XYZ:
     case SCALAR:
     case L2_RAVIART_THOMAS:
@@ -2740,6 +2789,7 @@ FEContinuity FEInterface::get_continuity(const FEType & fe_type)
 
       // C0 elements
     case LAGRANGE:
+    case LAGRANGE_GLL:
     case HIERARCHIC:
     case BERNSTEIN:
     case SZABAB:

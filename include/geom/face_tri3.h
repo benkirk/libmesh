@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -166,7 +166,12 @@ public:
    * This maps the \f$ j^{th} \f$ node of the \f$ i^{th} \f$ side to
    * element node numbers.
    */
-  static const unsigned int side_nodes_map[num_sides][nodes_per_side];
+  static constexpr unsigned int side_nodes_map[num_sides][nodes_per_side] =
+    {
+      {0, 1}, // Side 0
+      {1, 2}, // Side 1
+      {2, 0}  // Side 2
+    };
 
   /**
    * The centroid of a 3-node triangle is simply given by the
@@ -202,6 +207,8 @@ public:
   virtual void flip(BoundaryInfo *) override final;
 
   ElemType side_type (const unsigned int s) const override final;
+
+  virtual Point side_vertex_average_normal(const unsigned int s) const override final;
 
 protected:
 

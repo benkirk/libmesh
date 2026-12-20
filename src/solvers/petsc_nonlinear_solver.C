@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -29,10 +29,14 @@
 #include "libmesh/petsc_vector.h"
 #include "libmesh/petsc_mffd_matrix.h"
 #include "libmesh/dof_map.h"
+#include "libmesh/constraint_elimination_dof_map.h"
+#include "libmesh/petsc_constraint_elimination_reduction.h"
+#include "libmesh/petsc_identity_reduction.h"
 #include "libmesh/preconditioner.h"
 #include "libmesh/solver_configuration.h"
 #include "libmesh/petscdmlibmesh.h"
-#include "libmesh/petsc_mffd_matrix.h"
+#include "libmesh/petsc_preconditioner.h"
+#include "libmesh/petsc_null_space.h"
 
 #if defined(LIBMESH_HAVE_PETSC_HYPRE) && PETSC_VERSION_LESS_THAN(3, 23, 0) &&                      \
     !PETSC_VERSION_LESS_THAN(3, 12, 0) && defined(PETSC_HAVE_HYPRE_DEVICE)
@@ -54,11 +58,10 @@ public:
 };
 
 ResidualContext
-libmesh_petsc_snes_residual_helper (SNES snes, Vec x, void * ctx)
+libmesh_petsc_snes_residual_helper (SNES snes, void * ctx)
 {
   LOG_SCOPE("residual()", "PetscNonlinearSolver");
 
-  libmesh_assert(x);
   libmesh_assert(ctx);
 
   // No way to safety-check this cast, since we got a void *...
@@ -76,28 +79,7 @@ libmesh_petsc_snes_residual_helper (SNES snes, Vec x, void * ctx)
     solver->_current_nonlinear_iteration_number = cast_int<unsigned>(n_iterations);
   }
 
-  NonlinearImplicitSystem & sys = solver->system();
-
-  PetscVector<Number> & X_sys = *cast_ptr<PetscVector<Number> *>(sys.solution.get());
-
-  PetscVector<Number> X_global(x, sys.comm());
-
-  // Use the system's update() to get a good local version of the
-  // parallel solution.  This operation does not modify the incoming
-  // "x" vector, it only localizes information from "x" into
-  // sys.current_local_solution.
-  X_global.swap(X_sys);
-  sys.update();
-  X_global.swap(X_sys);
-
-  // Enforce constraints (if any) exactly on the
-  // current_local_solution.  This is the solution vector that is
-  // actually used in the computation of the residual below, and is
-  // not locked by debug-enabled PETSc the way that "x" is.
-  if (solver->_exact_constraint_enforcement)
-    sys.get_dof_map().enforce_constraints_exactly(sys, sys.current_local_solution.get());
-
-  return ResidualContext(solver, sys);
+  return ResidualContext(solver, solver->system());
 }
 
 //--------------------------------------------------------------------
@@ -150,17 +132,6 @@ extern "C"
     PetscFunctionReturn(LIBMESH_PETSC_SUCCESS);
   }
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  PetscErrorCode
-  __libmesh_petsc_snes_monitor (SNES, PetscInt its, PetscReal fnorm, void *)
-  {
-    PetscFunctionBegin;
-    libmesh_deprecated();
-    PetscFunctionReturn(libmesh_petsc_snes_monitor(nullptr, its, fnorm, nullptr));
-  }
-#endif
-
-
   //---------------------------------------------------------------
   // this function is called by PETSc to evaluate the residual at X
   PetscErrorCode
@@ -168,15 +139,11 @@ extern "C"
   {
     PetscFunctionBegin;
 
-    ResidualContext rc = libmesh_petsc_snes_residual_helper(snes, x, ctx);
+    ResidualContext rc = libmesh_petsc_snes_residual_helper(snes, ctx);
 
     libmesh_parallel_only(rc.sys.comm());
 
     libmesh_assert(r);
-    PetscVector<Number> R(r, rc.sys.comm());
-
-    if (rc.solver->_zero_out_residual)
-      R.zero();
 
     //-----------------------------------------------------------------------------
     // if the user has provided both function pointers and objects only the pointer
@@ -187,65 +154,41 @@ extern "C"
     libmesh_error_msg_if(rc.solver->matvec && rc.solver->residual_and_jacobian_object,
                          "ERROR: cannot specify both a function and object to compute the combined Residual & Jacobian!");
 
-    if (rc.solver->residual != nullptr)
-      rc.solver->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
+    auto & reduction = rc.solver->reduction();
 
-    else if (rc.solver->residual_object != nullptr)
-      rc.solver->residual_object->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
+    reduction.residual(x, r, [&](NumericVector<Number> & R) {
+      if (rc.solver->_zero_out_residual)
+        R.zero();
 
-    else if (rc.solver->matvec != nullptr)
-      rc.solver->matvec (*rc.sys.current_local_solution.get(), &R, nullptr, rc.sys);
+      if (rc.solver->residual != nullptr)
+        rc.solver->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
 
-    else if (rc.solver->residual_and_jacobian_object != nullptr)
-    {
-      auto & jac = rc.sys.get_system_matrix();
+      else if (rc.solver->residual_object != nullptr)
+        rc.solver->residual_object->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
 
-      if (rc.solver->_zero_out_jacobian)
-        jac.zero();
+      else if (rc.solver->matvec != nullptr)
+        rc.solver->matvec (*rc.sys.current_local_solution.get(), &R, nullptr, rc.sys);
 
-      rc.solver->residual_and_jacobian_object->residual_and_jacobian(
-          *rc.sys.current_local_solution.get(), &R, &jac, rc.sys);
-
-      jac.close();
-      if (rc.solver->_exact_constraint_enforcement)
-        {
-          rc.sys.get_dof_map().enforce_constraints_on_jacobian(rc.sys, &jac);
-          jac.close();
-        }
-    }
-
-    else
-      libmesh_error_msg("Error! Unable to compute residual and/or Jacobian!");
-
-
-    // Synchronize PETSc x to local solution since the local solution may be changed due to the constraints
-    PetscVector<Number> & X_sys = *cast_ptr<PetscVector<Number> *>(rc.sys.solution.get());
-    PetscVector<Number> X_global(x, rc.sys.comm());
-
-    X_global.swap(X_sys);
-    rc.sys.update();
-    X_global.swap(X_sys);
-
-    R.close();
-
-    if (rc.solver->_exact_constraint_enforcement)
+      else if (rc.solver->residual_and_jacobian_object != nullptr)
       {
-        rc.sys.get_dof_map().enforce_constraints_on_residual(rc.sys, &R, rc.sys.current_local_solution.get());
-        R.close();
+        auto & jac = rc.sys.get_system_matrix();
+
+        if (rc.solver->_zero_out_jacobian)
+          jac.zero();
+
+        rc.solver->residual_and_jacobian_object->residual_and_jacobian(
+            *rc.sys.current_local_solution.get(), &R, &jac, rc.sys);
+
+        jac.close();
+        reduction.finish_jacobian(jac);
       }
+
+      else
+        libmesh_error_msg("Error! Unable to compute residual and/or Jacobian!");
+    });
 
     PetscFunctionReturn(LIBMESH_PETSC_SUCCESS);
   }
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  PetscErrorCode
-  __libmesh_petsc_snes_residual (SNES snes, Vec x, Vec r, void * ctx)
-  {
-    PetscFunctionBegin;
-    libmesh_deprecated();
-    PetscFunctionReturn(libmesh_petsc_snes_residual(snes, x, r, ctx));
-  }
-#endif
 
   //-----------------------------------------------------------------------------------------
   // this function is called by PETSc to approximate the Jacobian at X via finite differences
@@ -254,53 +197,28 @@ extern "C"
   {
     PetscFunctionBegin;
 
-    ResidualContext rc = libmesh_petsc_snes_residual_helper(snes, x, ctx);
+    ResidualContext rc = libmesh_petsc_snes_residual_helper(snes, ctx);
 
     libmesh_parallel_only(rc.sys.comm());
 
     libmesh_assert(r);
-    PetscVector<Number> R(r, rc.sys.comm());
 
-    if (rc.solver->_zero_out_residual)
-      R.zero();
+    rc.solver->reduction().residual(x, r, [&](NumericVector<Number> & R) {
+      if (rc.solver->_zero_out_residual)
+        R.zero();
 
-    if (rc.solver->fd_residual_object != nullptr)
-      rc.solver->fd_residual_object->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
+      if (rc.solver->fd_residual_object != nullptr)
+        rc.solver->fd_residual_object->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
 
-    else if (rc.solver->residual_object != nullptr)
-      rc.solver->residual_object->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
+      else if (rc.solver->residual_object != nullptr)
+        rc.solver->residual_object->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
 
-    else
-      libmesh_error_msg("Error! Unable to compute residual for forming finite difference Jacobian!");
-
-    // Synchronize PETSc x to local solution since the local solution may be changed due to the constraints
-    PetscVector<Number> & X_sys = *cast_ptr<PetscVector<Number> *>(rc.sys.solution.get());
-    PetscVector<Number> X_global(x, rc.sys.comm());
-
-    X_global.swap(X_sys);
-    rc.sys.update();
-    X_global.swap(X_sys);
-
-    R.close();
-
-    if (rc.solver->_exact_constraint_enforcement)
-      {
-        rc.sys.get_dof_map().enforce_constraints_on_residual(rc.sys, &R, rc.sys.current_local_solution.get());
-        R.close();
-      }
+      else
+        libmesh_error_msg("Error! Unable to compute residual for forming finite difference Jacobian!");
+    });
 
     PetscFunctionReturn(LIBMESH_PETSC_SUCCESS);
   }
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  PetscErrorCode
-  __libmesh_petsc_snes_fd_residual (SNES snes, Vec x, Vec r, void * ctx)
-  {
-    PetscFunctionBegin;
-    libmesh_deprecated();
-    PetscFunctionReturn(libmesh_petsc_snes_fd_residual(snes, x, r, ctx));
-  }
-#endif
 
   //----------------------------------------------------------------
   // this function is called by PETSc to approximate Jacobian-vector
@@ -310,41 +228,26 @@ extern "C"
   {
     PetscFunctionBegin;
 
-    ResidualContext rc = libmesh_petsc_snes_residual_helper(snes, x, ctx);
+    ResidualContext rc = libmesh_petsc_snes_residual_helper(snes, ctx);
 
     libmesh_parallel_only(rc.sys.comm());
 
     libmesh_assert(r);
-    PetscVector<Number> R(r, rc.sys.comm());
 
-    if (rc.solver->_zero_out_residual)
-      R.zero();
+    rc.solver->reduction().residual(x, r, [&](NumericVector<Number> & R) {
+      if (rc.solver->_zero_out_residual)
+        R.zero();
 
-    if (rc.solver->mffd_residual_object != nullptr)
-      rc.solver->mffd_residual_object->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
+      if (rc.solver->mffd_residual_object != nullptr)
+        rc.solver->mffd_residual_object->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
 
-    else if (rc.solver->residual_object != nullptr)
-      rc.solver->residual_object->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
+      else if (rc.solver->residual_object != nullptr)
+        rc.solver->residual_object->residual(*rc.sys.current_local_solution.get(), R, rc.sys);
 
-    else
-      libmesh_error_msg("Error! Unable to compute residual for forming finite differenced"
-                        "Jacobian-vector products!");
-
-    // Synchronize PETSc x to local solution since the local solution may be changed due to the constraints
-    PetscVector<Number> & X_sys = *cast_ptr<PetscVector<Number> *>(rc.sys.solution.get());
-    PetscVector<Number> X_global(x, rc.sys.comm());
-
-    X_global.swap(X_sys);
-    rc.sys.update();
-    X_global.swap(X_sys);
-
-    R.close();
-
-    if (rc.solver->_exact_constraint_enforcement)
-      {
-        rc.sys.get_dof_map().enforce_constraints_on_residual(rc.sys, &R, rc.sys.current_local_solution.get());
-        R.close();
-      }
+      else
+        libmesh_error_msg("Error! Unable to compute residual for forming finite differenced"
+                          "Jacobian-vector products!");
+    });
 
     PetscFunctionReturn(LIBMESH_PETSC_SUCCESS);
   }
@@ -367,8 +270,11 @@ extern "C"
 #ifndef NDEBUG
 
     // When the user requested to reuse the nonlinear residual as the base for doing matrix-free
-    // approximation of the Jacobian, we'll do a sanity check to make sure that that was safe to do
-    if (solver->snes_mf_reuse_base() && (solver->comm().size() == 1) && (libMesh::n_threads() == 1))
+    // approximation of the Jacobian, we'll do a sanity check to make sure that that was safe to do.
+    // The check requires an exact match, so skip it for MPI-parallel or threaded runs, or when the
+    // application reports that its residual is not reproducible
+    if (solver->snes_mf_reuse_base() && solver->reproducible_residual() &&
+        (solver->comm().size() == 1) && (libMesh::n_threads() == 1))
     {
       SNES snes = solver->snes();
 
@@ -426,16 +332,6 @@ extern "C"
     PetscFunctionReturn(LIBMESH_PETSC_SUCCESS);
   }
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  PetscErrorCode
-  __libmesh_petsc_snes_mffd_interface (void * ctx, Vec x, Vec r)
-  {
-    PetscFunctionBegin;
-    libmesh_deprecated();
-    PetscFunctionReturn(libmesh_petsc_snes_mffd_interface(ctx, x, r));
-  }
-#endif
-
   //---------------------------------------------------------------
   // this function is called by PETSc to evaluate the Jacobian at X
   PetscErrorCode
@@ -475,8 +371,6 @@ extern "C"
 
     PetscMatrixBase<Number> * const PC = pc ? PetscMatrixBase<Number>::get_context(pc, sys.comm()) : nullptr;
     PetscMatrixBase<Number> * Jac = jac ? PetscMatrixBase<Number>::get_context(jac, sys.comm()) : nullptr;
-    PetscVector<Number> & X_sys = *cast_ptr<PetscVector<Number> *>(sys.solution.get());
-    PetscVector<Number> X_global(x, sys.comm());
 
     PetscMFFDMatrix<Number> mffd_jac(sys.comm());
     PetscBool p_is_shell = PETSC_FALSE;
@@ -491,7 +385,9 @@ extern "C"
       {
         libmesh_assert(!Jac);
         Jac = &mffd_jac;
-        mffd_jac = jac;
+        // mffd_jac is function-local, so don't attach a context to jac here -- it would
+        // dangle once mffd_jac is destroyed at the end of this call.
+        mffd_jac.assign(jac, /*set_context=*/false);
       }
 
     // We already computed the Jacobian during the residual evaluation
@@ -512,48 +408,23 @@ extern "C"
     PC->attach_dof_map(sys.get_dof_map());
     Jac->attach_dof_map(sys.get_dof_map());
 
-    // Use the systems update() to get a good local version of the parallel solution
-    X_global.swap(X_sys);
-    sys.update();
-    X_global.swap(X_sys);
-
-    // Enforce constraints (if any) exactly on the
-    // current_local_solution.  This is the solution vector that is
-    // actually used in the computation of the residual below, and is
-    // not locked by debug-enabled PETSc the way that "x" is.
-    if (solver->_exact_constraint_enforcement)
-      sys.get_dof_map().enforce_constraints_exactly(sys, sys.current_local_solution.get());
-
-    if (solver->_zero_out_jacobian)
-      PC->zero();
+    solver->reduction().jacobian(x, *Jac, *PC, [&](SparseMatrix<Number> & J) {
+      if (solver->_zero_out_jacobian)
+        J.zero();
 
 
-    if (solver->jacobian != nullptr)
-      solver->jacobian(*sys.current_local_solution.get(), *PC, sys);
+      if (solver->jacobian != nullptr)
+        solver->jacobian(*sys.current_local_solution.get(), J, sys);
 
-    else if (solver->jacobian_object != nullptr)
-      solver->jacobian_object->jacobian(*sys.current_local_solution.get(), *PC, sys);
+      else if (solver->jacobian_object != nullptr)
+        solver->jacobian_object->jacobian(*sys.current_local_solution.get(), J, sys);
 
-    else if (solver->matvec != nullptr)
-      solver->matvec(*sys.current_local_solution.get(), nullptr, PC, sys);
+      else if (solver->matvec != nullptr)
+        solver->matvec(*sys.current_local_solution.get(), nullptr, &J, sys);
 
-    else
-      libmesh_error_msg("Error! Unable to compute residual and/or Jacobian!");
-
-    PC->close();
-    if (solver->_exact_constraint_enforcement)
-      {
-        sys.get_dof_map().enforce_constraints_on_jacobian(sys, PC);
-        PC->close();
-      }
-
-    if (Jac != PC)
-      {
-        // Assume that shells know what they're doing
-        libmesh_assert(!solver->_exact_constraint_enforcement || (j_is_mffd == PETSC_TRUE) ||
-                       (j_is_shell == PETSC_TRUE));
-        Jac->close();
-      }
+      else
+        libmesh_error_msg("Error! Unable to compute residual and/or Jacobian!");
+    });
 
     PetscFunctionReturn(LIBMESH_PETSC_SUCCESS);
   }
@@ -577,16 +448,6 @@ extern "C"
     solver->linesearch_object->linesearch(linesearch);
     PetscFunctionReturn(LIBMESH_PETSC_SUCCESS);
   }
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  PetscErrorCode
-  __libmesh_petsc_snes_jacobian(SNES snes, Vec x, Mat jac, Mat pc, void * ctx)
-  {
-    PetscFunctionBegin;
-    libmesh_deprecated();
-    PetscFunctionReturn(libmesh_petsc_snes_jacobian(snes, x, jac, pc, ctx));
-  }
-#endif
 
   // This function gets called by PETSc after the SNES linesearch is
   // complete.  We use it to exactly enforce any constraints on the
@@ -629,36 +490,44 @@ extern "C"
     if (!solver->postcheck && !solver->postcheck_object)
       PetscFunctionReturn(LIBMESH_PETSC_SUCCESS);
 
-    // We definitely need to wrap at least "w"
-    PetscVector<Number> petsc_w(w, sys.comm());
-
     // The user sets these flags in his/her postcheck function to
     // indicate whether they changed something.
     bool
       changed_search_direction = false,
       changed_new_soln = false;
 
-    if (solver->postcheck || solver->postcheck_object)
-      {
-        PetscVector<Number> petsc_x(x, sys.comm());
-        PetscVector<Number> petsc_y(y, sys.comm());
+    auto call_postcheck = [&](const NumericVector<Number> & old_soln,
+                              NumericVector<Number> & search_direction,
+                              NumericVector<Number> & new_soln) {
+      if (solver->postcheck)
+        solver->postcheck(old_soln,
+                          search_direction,
+                          new_soln,
+                          changed_search_direction,
+                          changed_new_soln,
+                          sys);
+      else
+        solver->postcheck_object->postcheck(old_soln,
+                                            search_direction,
+                                            new_soln,
+                                            changed_search_direction,
+                                            changed_new_soln,
+                                            sys);
+    };
 
-        if (solver->postcheck)
-          solver->postcheck(petsc_x,
-                            petsc_y,
-                            petsc_w,
-                            changed_search_direction,
-                            changed_new_soln,
-                            sys);
+    // The user sees the full iterates P(x) and P(w) and the full step P' y. Injecting the user's
+    // changes keeps each change to an entry SNES solves for
+    auto & reduction = solver->reduction();
+    const auto old_soln = reduction.prolong_iterate(x);
+    const auto search_direction = reduction.prolong_step(y);
+    const auto new_soln = reduction.prolong_iterate(w);
 
-        else if (solver->postcheck_object)
-          solver->postcheck_object->postcheck(petsc_x,
-                                              petsc_y,
-                                              petsc_w,
-                                              changed_search_direction,
-                                              changed_new_soln,
-                                              sys);
-      }
+    call_postcheck(*old_soln, *search_direction, *new_soln);
+
+    if (changed_search_direction)
+      reduction.inject(*search_direction, y);
+    if (changed_new_soln)
+      reduction.inject(*new_soln, w);
 
     // Record whether the user changed the solution or the search direction.
     if (changed_search_direction)
@@ -669,15 +538,6 @@ extern "C"
 
     PetscFunctionReturn(LIBMESH_PETSC_SUCCESS);
   }
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  PetscErrorCode __libmesh_petsc_snes_postcheck(SNESLineSearch, Vec x, Vec y, Vec w, PetscBool * changed_y, PetscBool * changed_w, void * context)
-  {
-    PetscFunctionBegin;
-    libmesh_deprecated();
-    PetscFunctionReturn(libmesh_petsc_snes_postcheck(nullptr, x, y, w, changed_y, changed_w, context));
-  }
-#endif
 
   PetscErrorCode libmesh_petsc_snes_precheck(SNESLineSearch, Vec X, Vec Y, PetscBool * changed, void * context)
   {
@@ -708,28 +568,17 @@ extern "C"
       petsc_changed = false;
 
     auto & sys = solver->system();
-    auto & x_sys = *cast_ptr<PetscVector<Number> *>(sys.solution.get());
-    PetscVector<Number> petsc_x(X, sys.comm());
-    PetscVector<Number> petsc_y(Y, sys.comm());
 
-    // Use the systems update() to get a good local version of the parallel solution
-    petsc_x.swap(x_sys);
-    sys.update();
-    petsc_x.swap(x_sys);
-
-    // Enforce constraints (if any) exactly on the
-    // current_local_solution.  This is the solution vector that is
-    // actually used in the computation of residuals and Jacobians, and is
-    // not locked by debug-enabled PETSc the way that "x" is.
+    // The user sees the full iterate in the system's current_local_solution and the full search
+    // direction P' Y. A change to the search direction is injected back
+    auto & reduction = solver->reduction();
+    reduction.prolong(X);
     libmesh_assert(sys.current_local_solution.get());
     auto & local_soln = *sys.current_local_solution.get();
-    if (solver->_exact_constraint_enforcement)
-      sys.get_dof_map().enforce_constraints_exactly(sys, &local_soln);
-
-    solver->precheck_object->precheck(local_soln,
-                                      petsc_y,
-                                      petsc_changed,
-                                      sys);
+    const auto search_direction = reduction.prolong_step(Y);
+    solver->precheck_object->precheck(local_soln, *search_direction, petsc_changed, sys);
+    if (petsc_changed)
+      reduction.inject(*search_direction, Y);
 
     // Record whether the user changed the solution or the search direction.
     if (petsc_changed)
@@ -755,9 +604,9 @@ PetscNonlinearSolver<T>::PetscNonlinearSolver (sys_type & system_in) :
   _zero_out_jacobian(true),
   _default_monitor(true),
   _snesmf_reuse_base(true),
+  _reproducible_residual(true),
   _computing_base_vector(true),
-  _setup_reuse(false),
-  _mffd_jac(this->_communicator)
+  _setup_reuse(false)
 {
 }
 
@@ -774,6 +623,9 @@ void PetscNonlinearSolver<T>::clear ()
   if (this->initialized())
     {
       this->_is_initialized = false;
+
+      // The reduction depends on the degrees of freedom, so init() rebuilds it
+      _reduction.reset();
 
       // If we don't need the preconditioner next time
       // retain the original behavior of clearing the data
@@ -817,6 +669,9 @@ void PetscNonlinearSolver<T>::init (const char * name)
           libmesh_assert(std::string(name).back() == '_');
           LibmeshPetscCall(SNESSetOptionsPrefix(_snes, name));
         }
+
+      // The DM sizes its vectors by the reduction
+      this->setup_reduction();
 
       // Attaching a DM to SNES.
 #if defined(LIBMESH_ENABLE_AMR) && defined(LIBMESH_HAVE_METAPHYSICL)
@@ -916,49 +771,34 @@ PetscNonlinearSolver<T>::build_mat_null_space(NonlinearImplicitSystem::ComputeVe
   else
     (*computeSubspace)(sp, this->system());
 
-  *msp = LIBMESH_PETSC_NULLPTR;
-  if (sp.size())
+  std::vector<Vec> modes;
+  for (auto * const v : sp)
     {
-      PetscInt nmodes = cast_int<PetscInt>(sp.size());
+      auto pv = cast_ptr<PetscVector<T> *>(v);
 
-      std::vector<Vec> modes(nmodes);
-      std::vector<PetscScalar> dots(nmodes);
-
-      for (PetscInt i=0; i<nmodes; ++i)
-        {
-          auto pv = cast_ptr<PetscVector<T> *>(sp[i]);
-
-          LibmeshPetscCall(VecDuplicate(pv->vec(), &modes[i]));
-
-          LibmeshPetscCall(VecCopy(pv->vec(), modes[i]));
-        }
-
-      // Normalize.
-      LibmeshPetscCall(VecNormalize(modes[0], LIBMESH_PETSC_NULLPTR));
-
-      for (PetscInt i=1; i<nmodes; i++)
-        {
-          // Orthonormalize vec[i] against vec[0:i-1]
-          LibmeshPetscCall(VecMDot(modes[i], i, modes.data(), dots.data()));
-
-          for (PetscInt j=0; j<i; j++)
-            dots[j] *= -1.;
-
-          LibmeshPetscCall(VecMAXPY(modes[i], i, dots.data(), modes.data()));
-
-          LibmeshPetscCall(VecNormalize(modes[i], LIBMESH_PETSC_NULLPTR));
-        }
-
-      LibmeshPetscCall(MatNullSpaceCreate(this->comm().get(), PETSC_FALSE, nmodes, modes.data(), msp));
-
-      for (PetscInt i=0; i<nmodes; ++i)
-        LibmeshPetscCall(VecDestroy(&modes[i]));
+      // A full mode v = P' y of the reduced operator gives the reduced mode y = R v
+      auto & new_mode = modes.emplace_back(this->reduction().create_vector());
+      this->reduction().inject(*pv, new_mode);
     }
+
+  LibmeshPetscCall(create_petsc_null_space(this->comm().get(), modes, msp));
 }
 
 template <typename T>
 std::pair<unsigned int, Real>
 PetscNonlinearSolver<T>::solve (SparseMatrix<T> &  pre_in,  // System Preconditioning Matrix
+                                NumericVector<T> & x_in,    // Solution vector
+                                NumericVector<T> & r_in,    // Residual vector
+                                const double        tol,     // Stopping tolerance
+                                const unsigned int  m_its)
+{
+  return this->solve(pre_in, pre_in, x_in, r_in, tol, m_its);
+}
+
+template <typename T>
+std::pair<unsigned int, Real>
+PetscNonlinearSolver<T>::solve (SparseMatrix<T> &  jac_in,  // Jacobian operator matrix (Amat)
+                                SparseMatrix<T> &  pre_in,  // Preconditioning matrix (Pmat)
                                 NumericVector<T> & x_in,    // Solution vector
                                 NumericVector<T> & r_in,    // Residual vector
                                 const double,              // Stopping tolerance
@@ -970,9 +810,17 @@ PetscNonlinearSolver<T>::solve (SparseMatrix<T> &  pre_in,  // System Preconditi
   this->init ();
 
   // Make sure the data passed in are really of Petsc types
+  PetscMatrixBase<T> * jac = cast_ptr<PetscMatrixBase<T> *>(&jac_in);
   PetscMatrixBase<T> * pre = cast_ptr<PetscMatrixBase<T> *>(&pre_in);
   PetscVector<T> * x   = cast_ptr<PetscVector<T> *>(&x_in);
   PetscVector<T> * r   = cast_ptr<PetscVector<T> *>(&r_in);
+
+  // SNES iterates on y, from which the reduction forms the full iterate for every evaluation. The
+  // full x_in and r_in remain the system's assembly vectors
+  auto & reduction = this->reduction();
+  reduction.begin_solve(*x, *r);
+  const Vec snes_x = reduction.snes_solution();
+  const Vec snes_r = reduction.snes_residual();
 
   PetscInt n_iterations =0;
   // Should actually be a PetscReal, but I don't know which version of PETSc first introduced PetscReal
@@ -1006,12 +854,12 @@ PetscNonlinearSolver<T>::solve (SparseMatrix<T> &  pre_in,  // System Preconditi
         }
     }
 
-  LibmeshPetscCall(SNESSetFunction (_snes, r->vec(), libmesh_petsc_snes_residual, this));
+  LibmeshPetscCall(SNESSetFunction (_snes, snes_r, libmesh_petsc_snes_residual, this));
 
   // Only set the jacobian function if we've been provided with something to call.
   // This allows a user to set their own jacobian function if they want to
-  if (this->jacobian || this->jacobian_object || this->residual_and_jacobian_object)
-    LibmeshPetscCall(SNESSetJacobian (_snes, pre->mat(), pre->mat(), libmesh_petsc_snes_jacobian, this));
+  if (this->jacobian || this->jacobian_object || this->matvec || this->residual_and_jacobian_object)
+    LibmeshPetscCall(SNESSetJacobian (_snes, jac->mat(), pre->mat(), libmesh_petsc_snes_jacobian, this));
 
   // Have the Krylov subspace method use our good initial guess rather than 0
   KSP ksp;
@@ -1030,6 +878,10 @@ PetscNonlinearSolver<T>::solve (SparseMatrix<T> &  pre_in,  // System Preconditi
                                      this->max_nonlinear_iterations,
                                      this->max_function_evaluations));
 
+  // Not supported by PETSc
+  if (this->absolute_step_tolerance != 0) // 0 is default value, both in MOOSE and libMesh
+    libmesh_warning("Setting the absolute step tolerance is not supported with the PETSc nonlinear solver.");
+
   // Set the divergence tolerance for the non-linear solver
 #if !PETSC_VERSION_LESS_THAN(3,8,0)
   LibmeshPetscCall(SNESSetDivergenceTolerance(_snes, this->divergence_tolerance));
@@ -1040,6 +892,10 @@ PetscNonlinearSolver<T>::solve (SparseMatrix<T> &  pre_in,  // System Preconditi
   LibmeshPetscCall(KSPSetFromOptions(ksp));
 #endif
   LibmeshPetscCall(SNESSetFromOptions(_snes));
+
+  PC pc;
+  LibmeshPetscCall(KSPGetPC(ksp, &pc));
+  PetscPreconditioner<T>::set_petsc_aux_data(pc, this->system());
 
 #if defined(LIBMESH_HAVE_PETSC_HYPRE) && PETSC_VERSION_LESS_THAN(3, 23, 0) &&                      \
     !PETSC_VERSION_LESS_THAN(3, 12, 0) && defined(PETSC_HAVE_HYPRE_DEVICE)
@@ -1083,7 +939,7 @@ PetscNonlinearSolver<T>::solve (SparseMatrix<T> &  pre_in,  // System Preconditi
   // (petsc/petsc@154060b), so this code block should be safe to use
   // in 3.5.0 and later.
 #if !PETSC_VERSION_LESS_THAN(3,6,0)
-  LibmeshPetscCall(SNESSetSolution(_snes, x->vec()));
+  LibmeshPetscCall(SNESSetSolution(_snes, snes_x));
 #endif
   LibmeshPetscCall(SNESSetUp(_snes));
 
@@ -1162,7 +1018,9 @@ PetscNonlinearSolver<T>::solve (SparseMatrix<T> &  pre_in,  // System Preconditi
 #endif
   }
 
-  LibmeshPetscCall(SNESSolve (_snes, LIBMESH_PETSC_NULLPTR, x->vec()));
+  LibmeshPetscCall(SNESSolve (_snes, LIBMESH_PETSC_NULLPTR, snes_x));
+
+  reduction.end_solve();
 
   LibmeshPetscCall(SNESGetIterationNumber(_snes, &n_iterations));
 
@@ -1243,6 +1101,16 @@ void PetscNonlinearSolver<T>::force_new_preconditioner()
   this->_is_initialized = false;
   _snes.destroy();
   _setup_reuse = false;
+}
+
+template <typename T>
+void PetscNonlinearSolver<T>::setup_reduction()
+{
+  if (this->system().get_dof_map().has_constraint_elimination())
+    _reduction = std::make_unique<PetscConstraintEliminationReduction<T>>(this->system());
+  else
+    _reduction = std::make_unique<PetscIdentityReduction<T>>(this->system(),
+                                                             this->_exact_constraint_enforcement);
 }
 
 //------------------------------------------------------------------

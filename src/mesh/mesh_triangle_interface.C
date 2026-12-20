@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -365,8 +365,7 @@ void TriangleInterface::triangulate()
   // To the naked eye, a few smoothing iterations usually looks better,
   // so we do this by default unless the user says not to.
   if (this->_smooth_after_generating)
-    LaplaceMeshSmoother(_mesh).smooth(2);
-
+    LaplaceMeshSmoother(_mesh, 2).smooth();
 
   // Clean up.
   TriangleWrapper::destroy(initial,      TriangleWrapper::INPUT);

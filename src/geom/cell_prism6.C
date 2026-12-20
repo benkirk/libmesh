@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -110,15 +110,6 @@ const int Prism6::num_nodes;
 const int Prism6::nodes_per_side;
 const int Prism6::nodes_per_edge;
 
-const unsigned int Prism6::side_nodes_map[Prism6::num_sides][Prism6::nodes_per_side] =
-  {
-    {0, 2, 1, 99}, // Side 0
-    {0, 1, 4,  3}, // Side 1
-    {1, 2, 5,  4}, // Side 2
-    {2, 0, 3,  5}, // Side 3
-    {3, 4, 5, 99}  // Side 4
-  };
-
 const unsigned int Prism6::side_elems_map[Prism6::num_sides][Prism6::nodes_per_side] =
   {
     {0, 1, 2, 3}, // Side 0
@@ -126,19 +117,6 @@ const unsigned int Prism6::side_elems_map[Prism6::num_sides][Prism6::nodes_per_s
     {1, 2, 5, 6}, // Side 2
     {0, 2, 4, 6}, // Side 3
     {4, 5, 6, 7}  // Side 4
-  };
-
-const unsigned int Prism6::edge_nodes_map[Prism6::num_edges][Prism6::nodes_per_edge] =
-  {
-    {0, 1}, // Edge 0
-    {1, 2}, // Edge 1
-    {0, 2}, // Edge 2
-    {0, 3}, // Edge 3
-    {1, 4}, // Edge 4
-    {2, 5}, // Edge 5
-    {3, 4}, // Edge 6
-    {4, 5}, // Edge 7
-    {3, 5}  // Edge 8
   };
 
 // ------------------------------------------------------------
@@ -436,6 +414,10 @@ Point Prism6::true_centroid () const
 
 Real Prism6::volume () const
 {
+  // This specialization is good for Lagrange mappings only in general
+  if (this->mapping_type() != LAGRANGE_MAP)
+    return this->Elem::volume();
+
   VolumeIntegral vi;
   cell_integral(this, vi);
   return vi.vol;
@@ -501,6 +483,49 @@ Prism6::side_type (const unsigned int s) const
   if (s == 0 || s == 4)
     return TRI3;
   return QUAD4;
+}
+
+Point
+Prism6::side_vertex_average_normal(const unsigned int s) const
+{
+  libmesh_assert_less (s, 5);
+  libmesh_assert_equal_to(this->mapping_type(), LAGRANGE_MAP);
+
+  switch (s)
+    {
+    case 0: // the triangular face at z=-1
+    case 4: // the triangular face at z=1
+      {
+        const Point n1 = this->point(side_nodes_map[s][1]) -
+                         this->point(side_nodes_map[s][0]);
+        const Point n2 = this->point(side_nodes_map[s][2]) -
+                         this->point(side_nodes_map[s][1]);
+        const Point pointing_out = n1.cross(n2);
+        return pointing_out.unit();
+      }
+    case 1: // the quad face at y=0
+    case 2: // the other quad face
+    case 3: // the quad face at x=0
+      {
+        // At the side vertex average, things simplify a bit
+        // We get the side "plane" normal at all vertices, then average them
+        Point normal;
+        Point current_edge = this->point(side_nodes_map[s][1]) -
+                             this->point(side_nodes_map[s][0]);
+        for (auto i : make_range(4))
+        {
+          const Point next_edge = this->point(side_nodes_map[s][(i + 2) % 4]) -
+                                  this->point(side_nodes_map[s][(i + 1) % 4]);
+          const Point normal_at_vertex = current_edge.cross(next_edge);
+          normal += normal_at_vertex;
+          current_edge = next_edge;
+        }
+        normal /= 4;
+        return normal.unit();
+      }
+    default:
+      libmesh_error_msg("Invalid side s = " << s);
+    }
 }
 
 } // namespace libMesh

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -40,26 +40,48 @@ namespace Threads
 {
 
 /**
+ * An integer which is set to the number of active threads when we are
+ * in a Threads:: parallel operation.
+ */
+extern int active_threads;
+
+/**
  * A boolean which is true iff we are in a Threads:: function
- * It may be useful to assert(!Threads::in_threads) in any code
- * which is known to not be thread-safe.
+ * It may be useful to assert(!Threads::in_threads), in any code which
+ * is known to not be thread-safe.  Code which is not thread-safe but
+ * which is specifically enabled only when multiple threads are active
+ * might test for (Threads::active_threads != 1) instead.
  */
 extern bool in_threads;
 
 /**
  * We use a class to turn Threads::in_threads on and off, to be
  * exception-safe.
+ *
+ * We'll use the same class to set Threads::active_threads, for the
+ * same reason, but it's a little more complicated for that.
  */
-class BoolAcquire
+template <typename T, T new_x_default = T(), bool assert_change = false>
+class RAIIAcquire
 {
 public:
   explicit
-  BoolAcquire(bool & b) : _b(b) { libmesh_assert(!_b); _b = true; }
+  RAIIAcquire(T & x, T new_x = new_x_default) :
+    _x(x), _old_x(x), _new_x(new_x)
+  {
+    libmesh_assert(!assert_change || _x != _new_x);
+    _x = _new_x;
+  }
 
-  ~BoolAcquire() { libmesh_exceptionless_assert(_b); _b = false; }
+  ~RAIIAcquire() { libmesh_exceptionless_assert(_x == _new_x); _x = _old_x; }
 private:
-  bool & _b;
+  T & _x;
+  T _old_x;
+  T _new_x;
 };
+
+// We'll only acquire in_threads to turn it from false to true
+typedef RAIIAcquire<bool, true, true> BoolAcquire;
 
 /**
  * We use a class to turn perf logging off and on within threads, to
@@ -153,7 +175,7 @@ public:
    * smallest chunk the range may be broken into for parallel
    * execution.
    */
-  explicit BlockedRange (const unsigned int new_grainsize = 1000) :
+  explicit BlockedRange (const unsigned int new_grainsize = libMesh::default_grainsize()) :
     _grainsize(new_grainsize)
   {}
 
@@ -165,7 +187,7 @@ public:
    */
   BlockedRange (const const_iterator first,
                 const const_iterator last,
-                const unsigned int new_grainsize = 1000) :
+                const unsigned int new_grainsize = libMesh::default_grainsize()) :
     _grainsize(new_grainsize)
   {
     this->reset(first, last);
@@ -276,6 +298,23 @@ extern spin_mutex spin_mtx;
  * A convenient recursive mutex object which can be used for obtaining locks.
  */
 extern recursive_mutex recursive_mtx;
+
+/**
+ * A nicer syntax for parallel_for calls in cases where no setup or
+ * teardown is needed outside the subrange loop.
+ */
+template <typename Range, typename Body>
+inline
+void parallel_for_each (Range && range, Body && body,
+                        unsigned int n_threads = libMesh::n_threads())
+{
+  parallel_for(std::forward<Range>(range),
+               [body = std::forward<Body>(body)](const auto & subrange)
+               {
+                 for (auto&& item : subrange)
+                   body(item);
+               }, n_threads);
+}
 
 } // namespace Threads
 

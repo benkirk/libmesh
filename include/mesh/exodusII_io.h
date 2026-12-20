@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -40,9 +40,7 @@ class System;
 
 /**
  * The \p ExodusII_IO class implements reading meshes in the
- * \p ExodusII file format from Sandia National Labs.  By
- * default, LibMesh expects ExodusII files to have a ".exd"
- * or ".e" file extension.
+ * \p ExodusII file format from Sandia National Labs.
  *
  * \author Benjamin Kirk
  * \author John Peterson
@@ -141,6 +139,45 @@ public:
   void write_complex_magnitude (bool val);
 
   /**
+   * If true, this flag enforces the following behaviors:
+   *
+   * .) When reading an Exodus file, instead of setting the
+   *    elem_num_map and node_num_map ids directly on Nodes and Elems
+   *    read in from the Exodus file, set their unique_ids
+   *    instead. Normally libmesh chooses the unique_ids automatically,
+   *    but in this case we override that choice.  As a consequence,
+   *    the libMesh Elems/Nodes will be numbered based on their
+   *    implied ordering in the exo file (sequentially by block and
+   *    without any gaps in the numbering).
+   * .) When writing an Exodus file, populate the elem_num_map and
+   *    node_num_map with the unique_ids of the Elems/Nodes being
+   *    written.
+   *
+   * There are a few reasons why one might want to employ this
+   * behavior. One case is if you are using a ReplicatedMesh and the
+   * {node,elem}_num_map contains "large" (much larger than num_nodes)
+   * ids.  This could happen either because the {node,elem}_num_map
+   * starts with a large id, or because there is a large gap in the
+   * {node,elem}_num_map numbering.  Because the ReplicatedMesh always
+   * constructs std::vectors of size "largest_id" rather than size
+   * "num_nodes" or "num_elems", this mesh will be stored
+   * inefficiently, allocating nullptrs in the std::vector for the
+   * "missing" Nodes/Elems. Setting this flag to true will ensure that
+   * only vectors of size "num_nodes" and "num_elems" are allocated.
+   *
+   * Another case is when you delete Nodes/Elems during a simulation
+   * and/or renumber them, but don't want the original Nodes/Elems to
+   * be renumbered when the Mesh is written back out to an Exodus
+   * file.  Setting this flag to true causes the original Node/Elem
+   * ids to be "saved" in the unique_id fields, so that they can later
+   * be written back to disk with their original numbering.
+   *
+   * This capability is relatively new, and should be considered
+   * experimental.
+   */
+  void set_unique_ids_from_maps (bool val);
+
+  /**
    * By default, we only write out the elements physically stored in
    * the mesh.  If we have any SIDE_DISCONTINUOUS variables, however,
    * we cannot easily output them on elements with sides that share
@@ -173,6 +210,11 @@ public:
   /**
    * If we read in a nodal solution while reading in a mesh, we can attempt
    * to copy that nodal solution into an EquationSystems object.
+   *
+   * \note This function cannot be used with renumbering. For more information,
+   * see MeshBase::allow_renumbering(). If you need both renumbering and nodal
+   * solution vectors, then disable renumbering, load the solution vectors, and
+   * then reenable renumbering.
    */
   void copy_nodal_solution(System & system,
                            std::string system_var_name,
@@ -182,6 +224,11 @@ public:
   /**
    * If we read in a elemental solution while reading in a mesh, we can attempt
    * to copy that elemental solution into an EquationSystems object.
+   *
+   * \note This function cannot be used with renumbering. For more
+   * information, see MeshBase::allow_renumbering(). If you need both
+   * renumbering and nodal solution vectors, then disable renumbering, load the
+   * solution vectors, and then reenable renumbering.
    */
   void copy_elemental_solution(System & system,
                                std::string system_var_name,
@@ -540,6 +587,16 @@ public:
   void append(bool val);
 
   /**
+   * For backwards compatibility, libMesh currently truncates names in
+   * ExodusII output to the old default of 32 characters, but user
+   * code can expand that to up to 80 characters by setting a larger
+   * \p max_length manually.
+   *
+   * This must be set before a file is opened for writing.
+   */
+  void set_max_name_length(unsigned int max_length);
+
+  /**
    * Return list of the elemental variable names
    */
   const std::vector<std::string> & get_elem_var_names();
@@ -600,6 +657,17 @@ public:
    * less memory, but the input mesh will need to be conforming.
    */
   void set_discontinuous_bex(bool disc_bex);
+
+  /**
+   * Set to true (false is the default) to allow elemental output of
+   * higher-order discontinuous (non-CONSTANT order MONOMIAL, MONOMIAL_VEC,
+   * or XYZ) variables.  When enabled, each such variable is written out as
+   * a quadrature-weighted average over each element rather than being
+   * excluded from elemental output.  See
+   * EquationSystems::is_elemental_data_fe_type() for the underlying
+   * eligibility check.
+   */
+  void write_discontinuous_elemental_data(bool allow_hi_order_elemental);
 
   /**
    * This function factors out a bunch of code which is common to the
@@ -671,10 +739,25 @@ private:
   bool _write_complex_abs;
 
   /**
+   * Set Elem/Node unique_ids based on the elem_num_map and node_num_map
+   * contents during reading, populate those maps with unique_ids during
+   * writing.
+   * See also: docs for set_unique_ids_from_maps(bool) function.
+   */
+  bool _set_unique_ids_from_maps;
+
+  /**
    * Set to true (false is the default) to generate independent nodes
    * for every Bezier Extraction element.
    */
   bool _disc_bex;
+
+  /**
+   * Set to true (false is the default) to allow elemental output of
+   * higher-order discontinuous variables.  See
+   * write_discontinuous_elemental_data(bool).
+   */
+  bool _allow_hi_order_elemental;
 };
 
 

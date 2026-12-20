@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -22,14 +22,6 @@
 
 namespace libMesh
 {
-
-// ------------------------------------------------------------
-// DofObject class static member -now initialized in header
-const dof_id_type       DofObject::invalid_id;
-const unique_id_type    DofObject::invalid_unique_id;
-const processor_id_type DofObject::invalid_processor_id;
-
-
 
 // Copy Constructor
 DofObject::DofObject (const DofObject & dof_obj) :
@@ -405,7 +397,7 @@ void DofObject::set_n_comp_group(const unsigned int s,
   if (ncomp == this->n_comp_group(s,vg)) return;
 
 #ifndef NDEBUG
-  if (ncomp >= ncv_magic)
+  if (index_t(ncomp) >= ncv_magic)
     {
       const index_t ncvm = ncv_magic;
       libmesh_error_msg("ERROR: ncomp must be less than DofObject::ncv_magic!\n" \

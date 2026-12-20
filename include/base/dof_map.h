@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -68,8 +68,10 @@ class MeshBase;
 class PeriodicBoundaryBase;
 class PeriodicBoundaries;
 class System;
-class NonlinearImplicitSystem;
+class ImplicitSystem;
 class StaticCondensationDofMap;
+class ReducedDofMap;
+class ConstraintEliminationDofMap;
 template <typename T> class DenseVectorBase;
 template <typename T> class DenseVector;
 template <typename T> class DenseMatrix;
@@ -270,9 +272,16 @@ public:
   void set_constrained_sparsity_construction(bool use_constraints);
 
   /**
-   * Sets need_full_sparsity_pattern to true regardless of the requirements by matrices
+   * Sets _need_full_sparsity_pattern to true regardless of the
+   * requirements by matrices
    */
   void full_sparsity_pattern_needed();
+
+  /**
+   * Sets _need_ghost_constraints to true regardless of the requirements
+   * by static condensation
+   */
+  void ghost_constraints_needed();
 
   /**
    * Returns true iff the current policy when constructing sparsity
@@ -522,17 +531,6 @@ public:
 
 
   /**
-   * \returns A constant reference to the \p _send_list for this processor.
-   *
-   * The \p _send_list contains the global indices of all the
-   * variables in the global solution vector that influence the
-   * current processor.  This information can be used for gathers at
-   * each solution step to retrieve solution values needed for
-   * computation.
-   */
-  const std::vector<dof_id_type> & get_send_list() const { return _send_list; }
-
-  /**
    * \returns A constant reference to the \p _n_nz list for this processor.
    *
    * The vector contains the bandwidth of the on-processor coupling for each
@@ -572,17 +570,123 @@ public:
     return _sp.get();
   }
 
-  // /**
-  //  * Add an unknown of order \p order and finite element type
-  //  * \p type to the system of equations.
-  //  */
-  // void add_variable (const Variable & var);
+  /**
+   * \returns The number of variables in the system
+   */
+  unsigned int n_vars() const;
 
   /**
-   * Add a group of unknowns of order \p order and finite element type
-   * \p type to the system of equations.
+   * \returns The name of variable \p i.
    */
-  void add_variable_group (VariableGroup var_group);
+  const std::string & variable_name(const unsigned int i) const;
+
+  /**
+   * \returns The total number of scalar components in the system's
+   * variables.  This will equal \p n_vars() in the case of all
+   * scalar-valued variables. If vector variables are involved, we
+   * will need to leverage the \p mesh
+   */
+  unsigned int n_components(const MeshBase & mesh) const;
+
+  /**
+   * \returns \p true when \p VariableGroup structures should be
+   * automatically identified, \p false otherwise.
+   */
+  bool identify_variable_groups () const;
+
+  /**
+   * Toggle automatic \p VariableGroup identification.
+   */
+  void identify_variable_groups (const bool);
+
+  /**
+   * \returns An index, starting from 0 for the first component of the
+   * first variable, and incrementing for each component of each
+   * (potentially vector-valued) variable in the system in order.
+   * For systems with only scalar-valued variables, this will be the
+   * same as \p var_num
+   *
+   * Irony: currently our only non-scalar-valued variable type is
+   * SCALAR.
+   */
+  unsigned int variable_scalar_number (unsigned int var_num,
+                                       unsigned int component) const;
+
+  /**
+   * \returns The finite element type for variable number \p i.
+   */
+  const FEType & variable_type (const unsigned int i) const;
+
+  /**
+   * \returns The finite element type for variable \p var.
+   */
+  const FEType & variable_type (std::string_view var) const;
+
+  /**
+   * \returns The variable number associated with
+   * the user-specified variable named \p var.
+   */
+  unsigned int variable_number (std::string_view var) const;
+
+  /**
+   * \returns \p true if a variable named \p var exists in this System
+   */
+  bool has_variable(std::string_view var) const;
+
+  /**
+   * Fills \p all_variable_numbers with all the variable numbers for the
+   * variables that have been added to this system.
+   */
+  void get_all_variable_numbers(std::vector<unsigned int> & all_variable_numbers) const;
+
+  /**
+   * Adds the variable \p var to the list of variables
+   * for this system. If \p active_subdomains is either \p nullptr
+   * (the default) or points to an empty set, then it will be assumed that
+   * \p var has no subdomain restrictions
+   *
+   * \returns The index number for the new variable.
+   */
+  unsigned int add_variable (System & sys,
+                             std::string_view var,
+                             const FEType & type,
+                             const std::set<subdomain_id_type> * const active_subdomains = nullptr);
+
+  /**
+   * Adds the variables \p vars to the list of variables
+   * for this system. If \p active_subdomains is either \p nullptr
+   * (the default) or points to an empty set, then it will be assumed that
+   * the \p vars have no subdomain restrictions
+   *
+   * \returns The index number for the last of the new variables.
+   */
+  unsigned int add_variables (System & sys,
+                              const std::vector<std::string> & vars,
+                              const FEType & type,
+                              const std::set<subdomain_id_type> * const active_subdomains = nullptr);
+
+  /**
+   * Adds variables \p vars to the list of variables
+   * for this system. If \p active_subdomains is either \p nullptr
+   * (the default) or points to an empty set, then it will be assumed that
+   * the \p vars have no subdomain restrictions. This API will end up
+   * calling \p this->add_variables(). However, we will additionally store data
+   * that can be leveraged by the \p DofMap to build degrees of freedom
+   * containers corresponding to all the variables in this variable array
+   *
+   * An 'array variable' is simply a sequence
+   * of contiguous variable numbers defined by pair where the first member of the pair
+   * is the first number in the variable sequence and the second member of the pair is
+   * the number of the last variable in the sequence plus one. Array variables may be
+   * used in tandem with variable grouping by downstream code to build optimized physics
+   * kernels since each variable in the array will have the same shape functions.
+   *
+   * \returns The index number for the last of the new variables.
+   */
+  unsigned int add_variable_array (System & sys,
+                                   const std::vector<std::string> & vars,
+                                   const FEType & type,
+                                   const std::set<subdomain_id_type> * const active_subdomains = nullptr);
 
   /**
    * Specify whether or not we perform an extra (opt-mode enabled) check
@@ -613,11 +717,6 @@ public:
    * \returns The approximation order for \p VariableGroup \p vg.
    */
   Order variable_group_order (const unsigned int vg) const;
-
-  /**
-   * \returns The finite element type for variable \p c.
-   */
-  const FEType & variable_type (const unsigned int c) const;
 
   /**
    * \returns The finite element type for \p VariableGroup \p vg.
@@ -730,6 +829,26 @@ public:
                     std::vector<dof_id_type> & di,
                     const unsigned int vn,
                     int p_level = -12345) const override;
+
+  /**
+   * Fills the vector \p di with the global degree of freedom indices
+   * for the element. This will aggregate all the degrees of the freedom
+   * from the variable array that \p vn is a member of, and potentially for a
+   * non-default element p refinement level
+   */
+  void array_dof_indices(const Elem * const elem,
+                         std::vector<dof_id_type> & di,
+                         const unsigned int vn,
+                         int p_level = -12345) const;
+
+  void array_dof_indices(const Node * const node,
+                         std::vector<dof_id_type> & di,
+                         const unsigned int vn) const;
+
+  template <typename DofIndicesFunctor>
+  void array_dof_indices(const DofIndicesFunctor & functor,
+                         std::vector<dof_id_type> & di,
+                         const unsigned int vn) const;
 
   /**
    * Retrieves degree of freedom indices for a given \p elem and then performs actions for these
@@ -948,6 +1067,34 @@ public:
    * constraints.
    */
   void create_dof_constraints (const MeshBase &, Real time=0);
+
+  /**
+   * Recomputes the DirichletBoundary constraint values at a new \p
+   * time. The result is the same as that of create_dof_constraints()
+   * at \p time.
+   *
+   * Only the DirichletBoundary values change with time. The degrees
+   * of freedom that each DirichletBoundary claims depend only on the
+   * mesh. The hanging-node, periodic and p-refinement constraints also
+   * depend only on the mesh. Thus create_dof_constraints() keeps a
+   * copy of the constraints that it builds before it applies the
+   * DirichletBoundary objects. It also records the local elements that
+   * carry a DirichletBoundary id. This method restores that copy. Then
+   * it applies the DirichletBoundary objects again, on those elements
+   * only and in the same order. Thus overlapping boundaries resolve as
+   * they do in create_dof_constraints(). Last, it processes any spline
+   * constraint rows of the mesh, as create_dof_constraints() does.
+   *
+   * This method calls create_dof_constraints() instead if one of these
+   * conditions is true:
+   * - No copy matches the current degrees of freedom and boundaries.
+   * - There are no DirichletBoundary objects.
+   *
+   * As after create_dof_constraints(), add any user constraints and
+   * then call process_constraints().
+   * System::reinit_dirichlet_constraint_values() does these steps.
+   */
+  void reinit_dirichlet_constraint_values (const MeshBase & mesh, Real time);
 
   /**
    * Gathers constraint equation dependencies from other processors
@@ -1427,12 +1574,12 @@ public:
   void enforce_adjoint_constraints_exactly (NumericVector<Number> & v,
                                             unsigned int q) const;
 
-  void enforce_constraints_on_residual (const NonlinearImplicitSystem & system,
+  void enforce_constraints_on_residual (const ImplicitSystem & system,
                                         NumericVector<Number> * rhs,
                                         NumericVector<Number> const * solution,
                                         bool homogeneous = true) const;
 
-  void enforce_constraints_on_jacobian (const NonlinearImplicitSystem & system,
+  void enforce_constraints_on_jacobian (const ImplicitSystem & system,
                                         SparseMatrix<Number> * jac) const;
 
 #ifdef LIBMESH_ENABLE_PERIODIC
@@ -1459,10 +1606,15 @@ public:
    */
   bool is_periodic_boundary (const boundary_id_type boundaryid) const;
 
-  PeriodicBoundaries * get_periodic_boundaries()
-  {
-    return _periodic_boundaries.get();
-  }
+#ifdef LIBMESH_ENABLE_DEPRECATED
+  /**
+   * This method is deprecated.  Changes through the returned pointer
+   * bypass the DofMap, so mesh data that depends on the set can go
+   * out of date. Use add_periodic_boundary() to change the set, and
+   * the const overload of \p get_periodic_boundaries() to read it.
+   */
+  PeriodicBoundaries * get_periodic_boundaries();
+#endif
 
   const PeriodicBoundaries * get_periodic_boundaries() const
   {
@@ -1536,6 +1688,22 @@ public:
    */
   void check_dirichlet_bcid_consistency (const MeshBase & mesh,
                                          const DirichletBoundary & boundary) const;
+
+private:
+  /**
+   * Adds the constraints of each primal and adjoint DirichletBoundary
+   * at \p time on the elements of \p range.
+   *
+   * \returns If \p record_elems is true, the elements of \p range
+   * that carry a DirichletBoundary id, sorted by id. Otherwise, an
+   * empty vector.
+   */
+  std::vector<const Elem *> apply_dirichlet_boundaries (const MeshBase & mesh,
+                                                        Real time,
+                                                        ConstElemRange & range,
+                                                        bool record_elems);
+
+public:
 #endif // LIBMESH_ENABLE_DIRICHLET
 
 
@@ -1637,14 +1805,19 @@ public:
    * Can be told to calculate sparsity for the constrained matrix,
    * which may be necessary in the case of spline control node
    * constraints or sufficiently many user constraints.
+   *
+   * If \p reduced is provided, the pattern couples only the degrees
+   * of freedom that \p reduced retains, giving the nonzero counts of
+   * matrices in that reduced space.
    */
   std::unique_ptr<SparsityPattern::Build> build_sparsity(const MeshBase & mesh,
                                                          bool calculate_constrained = false,
-                                                         bool use_condensed_system = false) const;
+                                                         const ReducedDofMap * reduced = nullptr) const;
 
   /**
-   * Describe whether the given variable group should be p-refined. If this API is not called with
-   * \p false, the default is to p-refine
+   * Set whether the given variable group should be p-refined on a
+   * p-refined Elem.  This changes the FEType of the variable group to
+   * enable or disable p-refinement.
    */
   void should_p_refine(unsigned int g, bool p_refine);
 
@@ -1681,11 +1854,63 @@ public:
   StaticCondensationDofMap & get_static_condensation();
 
   /**
+   * @returns the static condensation class. This should have been already added with a call to \p
+   * add_static_condensation()
+   */
+  const StaticCondensationDofMap & get_static_condensation() const;
+
+  /**
    * Calls reinit on the static condensation map if it exists
    */
   void reinit_static_condensation();
 
+  /**
+   * Add a map of the unconstrained degrees of freedom, so that solves can eliminate the
+   * constrained ones
+   */
+  void create_constraint_elimination(MeshBase & mesh, System & system);
+
+  /**
+   * Whether a user has requested (and we've built) a constraint elimination object
+   */
+  bool has_constraint_elimination() const { return _constraint_elimination.get(); }
+
+  /**
+   * @returns The map of the unconstrained degrees of freedom. The map should already have been added
+   * with \p create_constraint_elimination() before a call to this API.
+   */
+  const ConstraintEliminationDofMap & get_constraint_elimination() const;
+
+  /**
+   * \returns The reduced space of the system matrix and of dual vectors, such as the right-hand
+   * side, or null if they use the full space. Constraint elimination gives a reduced space. Static
+   * condensation reduces only inside the solver, so it does not. Primal vectors restrict to the
+   * reduced space before the matrix acts on them
+   */
+  const ReducedDofMap * reduced_space() const;
+
+  /**
+   * Calls reinit on the constraint elimination map if it exists
+   */
+  void reinit_constraint_elimination();
+
 private:
+
+  /**
+   * Retrieve the array variable bounds for a given variable \p vi. This variable may
+   * lie anywhere within an array variable range. An 'array variable' is simply a sequence
+   * of contiguous variable numbers defined by pair where the first member of the pair
+   * is the first number in the variable sequence and the second member of the pair is
+   * the number of the last variable in the sequence plus one. Array variables may be
+   * used in tandem with variable grouping by downstream code to build optimized physics
+   * kernels since each variable in the array will have the same shape functions.
+   *
+   * We note that we store array variables as a container of the above described pairs. Within
+   * this API we will do a binary search such that the complexity is O(log(N)) where N is the
+   * number of array variables present in \p this
+   */
+  const std::pair<unsigned int, unsigned int> &
+  get_variable_array(unsigned int vi) const;
 
   /**
    * Helper function that gets the dof indices on the current element
@@ -1922,7 +2147,7 @@ private:
    * which are dependencies for constraint equations on the current
    * processor.
    */
-  void add_constraints_to_send_list();
+  void add_constraints_to_send_list(const MeshBase & mesh);
 
   /**
    * Adds any spline constraints from the Mesh to our DoF constraints.
@@ -1947,12 +2172,12 @@ private:
   bool _constrained_sparsity_construction;
 
   /**
-   * The finite element type for each variable.
+   * The variables in this system/degree of freedom map
    */
   std::vector<Variable> _variables;
 
   /**
-   * The finite element type for each variable group.
+   * The variable groups in this system/degree of freedom map
    */
   std::vector<VariableGroup> _variable_groups;
 
@@ -1965,6 +2190,25 @@ private:
    * A map from variable number to variable group number
    */
   std::unordered_map<unsigned int, unsigned int> _var_to_vg;
+
+  /**
+   * The variable numbers corresponding to user-specified
+   * names, useful for name-based lookups.
+   */
+  std::map<std::string, unsigned int, std::less<>> _variable_numbers;
+
+  /**
+   * Array variable information storage. For a given array "variable", the first member of the pair
+   * denotes the first variable number present in the array variable and the second member of the
+   * pair denotes the last variable number present in the array variables plus one
+   */
+  std::vector<std::pair<unsigned int, unsigned int>> _array_variables;
+
+  /**
+   * \p true when \p VariableGroup structures should be automatically
+   * identified, \p false otherwise.  Defaults to \p true.
+   */
+  bool _identify_variable_groups = true;
 
   /**
    * The number of the system we manage DOFs for.
@@ -1988,12 +2232,6 @@ private:
    * variable v
    */
   std::vector<dof_id_type> _first_scalar_df;
-
-  /**
-   * A list containing all the global DOF indices that affect the
-   * solution on my processor.
-   */
-  std::vector<dof_id_type> _send_list;
 
   /**
    * Function object to call to add extra entries to the sparsity pattern
@@ -2079,7 +2317,13 @@ private:
    * Default false; set to true if any attached matrix requires a full
    * sparsity pattern.
    */
-  bool need_full_sparsity_pattern;
+  bool _need_full_sparsity_pattern;
+
+  /**
+   * Default false; set to true if the dependencies of constrained ghost
+   * DOFs supported by local elements should also be ghosted
+   */
+  bool _need_ghost_constraints;
 
   /**
    * The sparsity pattern of the global matrix.  If
@@ -2101,11 +2345,6 @@ private:
    * non-SCALAR variable v
    */
   std::vector<dof_id_type> _first_old_scalar_df;
-
-  /**
-   * A container of variable groups that we should not p-refine
-   */
-  std::unordered_set<unsigned int> _dont_p_refine;
 #endif
 
 #ifdef LIBMESH_ENABLE_CONSTRAINTS
@@ -2118,6 +2357,33 @@ private:
   DofConstraintValueMap      _primal_constraint_values;
 
   AdjointDofConstraintValues _adjoint_constraint_values;
+#endif
+
+#ifdef LIBMESH_ENABLE_DIRICHLET
+  /**
+   * The data from the last create_dof_constraints() call that
+   * reinit_dirichlet_constraint_values() uses at a new time.
+   */
+  struct DirichletConstraintCache
+  {
+    /// Whether the cache matches the current degrees of freedom and boundaries
+    bool valid = false;
+
+    /// The constraints that create_dof_constraints() built before it
+    /// applied the DirichletBoundary objects
+    DofConstraints dof_constraints;
+    DofConstraintValueMap primal_constraint_values;
+    AdjointDofConstraintValues adjoint_constraint_values;
+#ifdef LIBMESH_ENABLE_NODE_CONSTRAINTS
+    NodeConstraints node_constraints;
+#endif
+
+    /// The local active elements carrying any DirichletBoundary id,
+    /// sorted by id
+    std::vector<const Elem *> boundary_elems;
+  };
+
+  DirichletConstraintCache _dirichlet_cache;
 #endif
 
 #ifdef LIBMESH_ENABLE_NODE_CONSTRAINTS
@@ -2173,6 +2439,10 @@ private:
 
   /// Static condensation class
   std::unique_ptr<StaticCondensationDofMap> _sc;
+
+  /// The map of the unconstrained degrees of freedom, used for building spaces
+  /// in which the constraints of \p this object have been eliminated.
+  std::unique_ptr<ConstraintEliminationDofMap> _constraint_elimination;
 };
 
 
@@ -2366,13 +2636,13 @@ inline void DofMap::enforce_adjoint_constraints_exactly (NumericVector<Number> &
 
 
 inline void DofMap::enforce_constraints_on_residual
-  (const NonlinearImplicitSystem &,
+  (const ImplicitSystem &,
    NumericVector<Number> *,
    NumericVector<Number> const *,
    bool) const {}
 
 inline void DofMap::enforce_constraints_on_jacobian
-  (const NonlinearImplicitSystem &,
+  (const ImplicitSystem &,
    SparseMatrix<Number> *) const {}
 
 #endif // LIBMESH_ENABLE_CONSTRAINTS
@@ -2395,7 +2665,13 @@ void DofMap::set_constrained_sparsity_construction(bool use_constraints)
 inline
 void DofMap::full_sparsity_pattern_needed()
 {
-  need_full_sparsity_pattern = true;
+  _need_full_sparsity_pattern = true;
+}
+
+inline
+void DofMap::ghost_constraints_needed()
+{
+  _need_ghost_constraints = true;
 }
 
 inline
@@ -2412,14 +2688,15 @@ inline
 void DofMap::should_p_refine(const unsigned int g, const bool p_refine)
 {
 #ifdef LIBMESH_ENABLE_AMR
-  if (p_refine)
-  {
-    auto it = _dont_p_refine.find(g);
-    if (it != _dont_p_refine.end())
-      _dont_p_refine.erase(it);
-  }
-  else
-    _dont_p_refine.insert(g);
+  VariableGroup & var = _variable_groups[g];
+  var.type().p_refinement = p_refine;
+
+  for (auto v : make_range(var.first_scalar_number(0),
+                           var.first_scalar_number(0) +
+                           var.n_variables()))
+    this->_variables[v].type().p_refinement = p_refine;
+
+
 #else
   libmesh_ignore(g, p_refine);
 #endif
@@ -2429,7 +2706,8 @@ inline
 bool DofMap::should_p_refine(const unsigned int g) const
 {
 #ifdef LIBMESH_ENABLE_AMR
-  return !_dont_p_refine.count(g);
+  const VariableGroup & var = this->variable_group(g);
+  return var.type().p_refinement;
 #else
   libmesh_ignore(g);
   return false;
@@ -2448,7 +2726,7 @@ bool DofMap::should_p_refine_var(const unsigned int var) const
 {
 #ifdef LIBMESH_ENABLE_AMR
   const auto vg = this->var_group_from_var_number(var);
-  return !_dont_p_refine.count(vg);
+  return this->should_p_refine(vg);
 #else
   libmesh_ignore(var);
   return false;
@@ -2484,12 +2762,7 @@ void DofMap::_dof_indices (const Elem & elem,
 
       FEType fe_type = var.type();
 
-      const bool add_p_level =
-#ifdef LIBMESH_ENABLE_AMR
-          !_dont_p_refine.count(vg);
-#else
-          false;
-#endif
+      const bool add_p_level = fe_type.p_refinement;
 
 #ifdef DEBUG
       // The number of dofs per element is non-static for subdivision FE
@@ -2629,7 +2902,12 @@ void DofMap::dof_indices (const Elem * const elem,
   // We now allow elem==nullptr to request just SCALAR dofs
   // libmesh_assert(elem);
 
-  LOG_SCOPE("dof_indices()", "DofMap");
+  // dof_indices() is a relatively light-weight function that is
+  // called millions of times in normal codes. Therefore, it is not a
+  // good candidate for logging, since the cost of the logging code
+  // itself is roughly on par with the time required to call
+  // dof_indices().
+  // LOG_SCOPE("dof_indices()", "DofMap");
 
   // Clear the DOF indices vector
   di.clear();
@@ -2700,6 +2978,146 @@ StaticCondensationDofMap & DofMap::get_static_condensation()
 {
   libmesh_assert(_sc);
   return *_sc;
+}
+
+inline
+const StaticCondensationDofMap & DofMap::get_static_condensation() const
+{
+  libmesh_assert(_sc);
+  return *_sc;
+}
+
+inline
+const ConstraintEliminationDofMap & DofMap::get_constraint_elimination() const
+{
+  libmesh_assert(_constraint_elimination);
+  return *_constraint_elimination;
+}
+
+inline const std::pair<unsigned int, unsigned int> &
+DofMap::get_variable_array(const unsigned int vi) const
+{
+  auto it = std::upper_bound(
+      _array_variables.begin(),
+      _array_variables.end(),
+      vi,
+      [](unsigned int value, const std::pair<unsigned int, unsigned int> & b) { return value < b.first; });
+
+  libmesh_assert_msg(it != _array_variables.begin(),
+                     "Passed in " << std::to_string(vi) << " is not in any of our array variables");
+  --it;
+  libmesh_assert_msg(vi < it->second,
+                     "Passed in " << std::to_string(vi) << " is not in any of our array variables");
+  return *it;
+}
+
+template <typename DofIndicesFunctor>
+void DofMap::array_dof_indices(const DofIndicesFunctor & functor,
+                               std::vector<dof_id_type> & di,
+                               const unsigned int vn) const
+{
+  const auto [begin, end] = this->get_variable_array(vn);
+  functor(di, begin);
+
+  const unsigned int count = end - begin;
+  // We make count, which could be >> ntest, the inner index in hopes of vectorization
+  if (count > 1)
+    {
+      const dof_id_type component_size = di.size();
+      di.resize(count * component_size);
+
+      const auto pack_container = [&di,
+                                   component_size](const unsigned int j,
+                                                   const std::vector<dof_id_type> & j_dof_indices,
+                                                   const unsigned int stride) {
+        if (&j_dof_indices != &di)
+          libmesh_assert(j_dof_indices.size() == component_size);
+        for (const auto i : make_range(component_size))
+          di[j * component_size + i] = j_dof_indices[i] + stride * j;
+      };
+      pack_container(0, di, 0);
+
+      const auto & fe_type = _variable_groups[libmesh_map_find(_var_to_vg, vn)].type();
+      if (const bool lagrange = fe_type.family == LAGRANGE;
+          lagrange || (FEInterface::get_continuity(fe_type) == DISCONTINUOUS))
+        {
+          const auto stride = lagrange ? 1 : component_size;
+          for (const auto j : make_range((unsigned int)1, count))
+            pack_container(j, di, stride);
+        }
+      else
+        {
+          static thread_local std::vector<dof_id_type> work_dof_indices;
+          unsigned int j = 1;
+          for (const auto i : make_range(begin + 1, end))
+            {
+              functor(work_dof_indices, i);
+              pack_container(j++, work_dof_indices, 0);
+            }
+        }
+    }
+}
+
+inline
+unsigned int DofMap::n_vars() const
+{
+  return cast_int<unsigned int>(_variables.size());
+}
+
+inline
+const std::string & DofMap::variable_name (const unsigned int i) const
+{
+  libmesh_assert_less (i, _variables.size());
+
+  return _variables[i].name();
+}
+
+inline
+bool DofMap::identify_variable_groups () const
+{
+  return _identify_variable_groups;
+}
+
+inline
+void DofMap::identify_variable_groups (const bool ivg)
+{
+  _identify_variable_groups = ivg;
+}
+
+inline
+unsigned int DofMap::n_components(const MeshBase & mesh) const
+{
+  if (_variables.empty())
+    return 0;
+
+  const Variable & last = _variables.back();
+  return last.first_scalar_number() + last.n_components(mesh);
+}
+
+inline
+unsigned int
+DofMap::variable_scalar_number (unsigned int var_num,
+                                unsigned int component) const
+{
+  return _variables[var_num].first_scalar_number() + component;
+}
+
+inline
+const FEType & DofMap::variable_type (std::string_view var) const
+{
+  return _variables[this->variable_number(var)].type();
+}
+
+inline bool DofMap::has_variable(std::string_view var) const
+{
+  return _variable_numbers.count(var);
+}
+
+inline unsigned int DofMap::variable_number(std::string_view var) const
+{
+  auto var_num = libmesh_map_find(_variable_numbers, var);
+  libmesh_assert_equal_to(_variables[var_num].name(), var);
+  return var_num;
 }
 
 } // namespace libMesh

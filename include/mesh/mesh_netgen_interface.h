@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2023 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -26,11 +26,6 @@
 // Local includes
 #include "libmesh/mesh_serializer.h"
 #include "libmesh/mesh_tet_interface.h"
-#include "libmesh/point.h" // used for specifying holes
-
-namespace nglib {
-#include "netgen/nglib/nglib.h"
-}
 
 // C++ includes
 #include <cstddef>

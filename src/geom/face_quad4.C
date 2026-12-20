@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -31,14 +31,6 @@ namespace libMesh
 // Quad4 class static member initialization
 const int Quad4::num_nodes;
 const int Quad4::nodes_per_side;
-
-const unsigned int Quad4::side_nodes_map[Quad4::num_sides][Quad4::nodes_per_side] =
-  {
-    {0, 1}, // Side 0
-    {1, 2}, // Side 1
-    {2, 3}, // Side 2
-    {3, 0}  // Side 3
-  };
 
 #ifdef LIBMESH_ENABLE_AMR
 
@@ -311,6 +303,12 @@ Point Quad4::true_centroid () const
 
 Real Quad4::volume () const
 {
+  // This specialization is good for Lagrange mappings only in general
+  // (consider that we might have a non-planar quad with non-equal
+  // vertex weights)
+  if (this->mapping_type() != LAGRANGE_MAP)
+    return this->Elem::volume();
+
   // Make copies of our points.  It makes the subsequent calculations a bit
   // shorter and avoids dereferencing the same pointer multiple times.
   Point
@@ -382,5 +380,34 @@ ElemType Quad4::side_type (const unsigned int libmesh_dbg_var(s)) const
   libmesh_assert_less (s, 4);
   return EDGE2;
 }
+
+
+Point
+Quad4::side_vertex_average_normal(const unsigned int s) const
+{
+  libmesh_assert_less (s, 4);
+  libmesh_assert_equal_to(this->mapping_type(), LAGRANGE_MAP);
+  const Point side_t = this->point(side_nodes_map[s][1]) -
+                       this->point(side_nodes_map[s][0]);
+
+  // At the vertex average, things simplify a bit
+  // We get the element "plane" normal at the two vertex, average them
+  Point normal;
+  for (auto i : make_range(2))
+  {
+    const int incr = (i == 0) ? -1 : 1;
+    const unsigned int other_side = (s + incr) % 4;
+    const Point other_side_t = this->point(side_nodes_map[other_side][1]) -
+                               this->point(side_nodes_map[other_side][0]);
+    const auto sign = (incr < 0) ? -1 : 1;
+    const Point normal_at_vertex = sign * side_t.cross(other_side_t);
+    normal += normal_at_vertex;
+  }
+  normal /= 2;
+
+  const Point v = side_t.cross(normal);
+  return v.unit();
+}
+
 
 } // namespace libMesh

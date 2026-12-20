@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -210,6 +210,12 @@ FEGenericBase<Real>::build (const unsigned int dim,
           case L2_LAGRANGE:
             return std::make_unique<FE<0,L2_LAGRANGE>>(fet);
 
+          case L2_LAGRANGE_GLL:
+            return std::make_unique<FE<0,L2_LAGRANGE_GLL>>(fet);
+
+          case LAGRANGE_GLL:
+            return std::make_unique<FE<0,LAGRANGE_GLL>>(fet);
+
           case HIERARCHIC:
             return std::make_unique<FE<0,HIERARCHIC>>(fet);
 
@@ -259,6 +265,12 @@ FEGenericBase<Real>::build (const unsigned int dim,
 
           case L2_LAGRANGE:
             return std::make_unique<FE<1,L2_LAGRANGE>>(fet);
+
+          case L2_LAGRANGE_GLL:
+            return std::make_unique<FE<1,L2_LAGRANGE_GLL>>(fet);
+
+          case LAGRANGE_GLL:
+            return std::make_unique<FE<1,LAGRANGE_GLL>>(fet);
 
           case HIERARCHIC:
             return std::make_unique<FE<1,HIERARCHIC>>(fet);
@@ -311,6 +323,12 @@ FEGenericBase<Real>::build (const unsigned int dim,
 
           case L2_LAGRANGE:
             return std::make_unique<FE<2,L2_LAGRANGE>>(fet);
+
+          case L2_LAGRANGE_GLL:
+            return std::make_unique<FE<2,L2_LAGRANGE_GLL>>(fet);
+
+          case LAGRANGE_GLL:
+            return std::make_unique<FE<2,LAGRANGE_GLL>>(fet);
 
           case HIERARCHIC:
             return std::make_unique<FE<2,HIERARCHIC>>(fet);
@@ -366,6 +384,12 @@ FEGenericBase<Real>::build (const unsigned int dim,
 
           case L2_LAGRANGE:
             return std::make_unique<FE<3,L2_LAGRANGE>>(fet);
+
+          case L2_LAGRANGE_GLL:
+            return std::make_unique<FE<3,L2_LAGRANGE_GLL>>(fet);
+
+          case LAGRANGE_GLL:
+            return std::make_unique<FE<3,LAGRANGE_GLL>>(fet);
 
           case HIERARCHIC:
             return std::make_unique<FE<3,HIERARCHIC>>(fet);
@@ -768,7 +792,7 @@ void FEGenericBase<OutputType>::compute_shape_functions (const Elem * elem,
   // have already been computed via init_shape_functions
 
   // Start logging the shape function computation
-  LOG_SCOPE("compute_shape_functions()", "FE");
+  LOG_ONE_ENTITY_SCOPE("compute_shape_functions()", "FE");
 
   this->determine_calculations();
 
@@ -806,32 +830,30 @@ void FEGenericBase<Real>::compute_dual_shape_coeffs (const std::vector<Real> & J
   // Start logging the dual coeff computation
   LOG_SCOPE("compute_dual_shape_coeffs()", "FE");
 
-  const unsigned int sz=phi_vals.size();
-  libmesh_error_msg_if(!sz, "ERROR: cannot compute dual shape coefficients with empty phi values");
+  const auto vertices = dual_shape_transformed_vertices(_elem, get_fe_type(), phi_vals.size());
+  compute_dual_shape_coefficients(JxW, phi_vals, vertices, dual_coeff);
+}
 
-  //compute dual basis coefficient (dual_coeff)
-  dual_coeff.resize(sz, sz);
-  DenseMatrix<Real> A(sz, sz), D(sz, sz);
 
-  for (const auto i : index_range(phi_vals))
-    for (const auto qp : index_range(phi_vals[i]))
-    {
-      D(i,i) += JxW[qp]*phi_vals[i][qp];
-      for (const auto j : index_range(phi_vals))
-        A(i,j) += JxW[qp]*phi_vals[i][qp]*phi_vals[j][qp];
-    }
 
-  // dual_coeff = A^-1*D
-  for (const auto j : index_range(phi_vals))
-  {
-    DenseVector<Real> Dcol(sz), coeffcol(sz);
-    for (const auto i : index_range(phi_vals))
-      Dcol(i) = D(i, j);
-    A.cholesky_solve(Dcol, coeffcol);
-
-    for (const auto row : index_range(phi_vals))
-      dual_coeff(row, j)=coeffcol(row);
-  }
+std::vector<std::vector<unsigned int>>
+dual_shape_transformed_vertices (const Elem * elem,
+                                 const FEType & fe_type,
+                                 const unsigned int n_shapes)
+{
+  std::vector<std::vector<unsigned int>> vertices;
+  // SECOND order on TRI7 is the TRI6 basis, with no degree of freedom at the centroid node, and
+  // L2_LAGRANGE shares the LAGRANGE shape functions.
+  if (elem && (fe_type.family == LAGRANGE || fe_type.family == L2_LAGRANGE) &&
+      (((elem->type() == TRI6 || elem->type() == TRI7) && n_shapes == 6) ||
+       (elem->type() == QUAD8 && n_shapes == 8)))
+    for (const auto m : make_range(elem->n_vertices(), n_shapes))
+      {
+        auto & adjacent = vertices.emplace_back();
+        for (const auto v : make_range(elem->n_second_order_adjacent_vertices(m)))
+          adjacent.push_back(elem->second_order_adjacent_vertex(m, v));
+      }
+  return vertices;
 }
 
 template <>
@@ -914,58 +936,22 @@ void FEGenericBase<OutputType>::determine_calculations()
 {
   this->calculations_started = true;
 
-  // If the user forgot to request anything, but we're enabling
-  // deprecated backwards compatibility, then we'll be safe and
-  // calculate everything.  If we haven't enable deprecated backwards
-  // compatibility then we'll scream and die.
-#ifdef LIBMESH_ENABLE_DEPRECATED
+  // If the user did not explicitly pre-request something (or nothing)
+  // to be computed, then we throw an error here.
+  bool requested_ok =
+    this->calculate_nothing || this->calculate_phi || this->calculate_dphi ||
+    this->calculate_dphiref || this->calculate_curl_phi || this->calculate_div_phi ||
+    this->calculate_map;
+
 #ifdef LIBMESH_ENABLE_SECOND_DERIVATIVES
-  if (!this->calculate_nothing &&
-      !this->calculate_phi && !this->calculate_dphi &&
-      !this->calculate_dphiref &&
-      !this->calculate_d2phi && !this->calculate_curl_phi &&
-      !this->calculate_div_phi && !this->calculate_map)
-    {
-      libmesh_deprecated();
-      this->calculate_phi = this->calculate_dphi = this->calculate_d2phi = this->calculate_dphiref = true;
-      if (FEInterface::field_type(fe_type.family) == TYPE_VECTOR)
-        {
-          this->calculate_curl_phi = true;
-          this->calculate_div_phi  = true;
-        }
-    }
-#else
-  if (!this->calculate_nothing &&
-      !this->calculate_phi && !this->calculate_dphi &&
-      !this->calculate_dphiref &&
-      !this->calculate_curl_phi && !this->calculate_div_phi &&
-      !this->calculate_map)
-    {
-      libmesh_deprecated();
-      this->calculate_phi = this->calculate_dphi = this->calculate_dphiref = true;
-      if (FEInterface::field_type(fe_type.family) == TYPE_VECTOR)
-        {
-          this->calculate_curl_phi = true;
-          this->calculate_div_phi  = true;
-        }
-    }
-#endif // LIBMESH_ENABLE_SECOND_DERIVATIVES
-#else
-#ifdef LIBMESH_ENABLE_SECOND_DERIVATIVES
-  libmesh_assert (this->calculate_nothing ||
-      this->calculate_phi || this->calculate_dphi ||
-      this->calculate_d2phi ||
-      this->calculate_dphiref ||
-      this->calculate_curl_phi || this->calculate_div_phi ||
-      this->calculate_map);
-#else
-  libmesh_assert (this->calculate_nothing ||
-      this->calculate_phi || this->calculate_dphi ||
-      this->calculate_dphiref ||
-      this->calculate_curl_phi || this->calculate_div_phi ||
-      this->calculate_map);
-#endif // LIBMESH_ENABLE_SECOND_DERIVATIVES
-#endif // LIBMESH_ENABLE_DEPRECATED
+  requested_ok = requested_ok || this->calculate_d2phi;
+#endif
+
+  libmesh_error_msg_if(
+    !requested_ok,
+    "You must call one or more of the FE accessors "
+    "(e.g. get_phi(), get_dphi(), get_nothing()) "
+    "_before_ calling reinit()!");
 
   // Request whichever terms are necessary from the FEMap
   if (this->calculate_phi)
@@ -1586,7 +1572,7 @@ FEGenericBase<OutputType>::compute_proj_constraints (DofConstraints & constraint
 
   const Variable & var = dof_map.variable(variable_number);
   const FEType & base_fe_type = var.type();
-  const bool add_p_level = dof_map.should_p_refine_var(variable_number);
+  const bool add_p_level = base_fe_type.p_refinement;
 
   // Construct FE objects for this element and its neighbors.
   std::unique_ptr<FEGenericBase<OutputShape>> my_fe
@@ -1912,7 +1898,8 @@ compute_periodic_constraints (DofConstraints & constraints,
   // We don't need to constrain discontinuous elements
   if (cont == DISCONTINUOUS)
     return;
-  libmesh_assert (cont == C_ZERO || cont == C_ONE);
+  libmesh_assert (cont == C_ZERO || cont == C_ONE ||
+                  cont == SIDE_DISCONTINUOUS);
 
   // We'll use element size to generate relative tolerances later
   const Real primary_hmin = elem->hmin();
@@ -1935,7 +1922,7 @@ compute_periodic_constraints (DofConstraints & constraints,
   std::vector<dof_id_type> my_dof_indices, neigh_dof_indices;
   std::vector<unsigned int> my_side_dofs, neigh_side_dofs;
 
-  if (cont != C_ZERO)
+  if (cont == C_ONE)
     {
       const std::vector<Point> & ref_face_normals =
         my_fe->get_normals();
@@ -2085,7 +2072,7 @@ compute_periodic_constraints (DofConstraints & constraints,
                           Ke(is,js) += JxW[qp] *
                             TensorTools::inner_product(phi[i][qp],
                                                        phi[j][qp]);
-                          if (cont != C_ZERO)
+                          if (cont == C_ONE)
                             Ke(is,js) += JxW[qp] *
                               TensorTools::inner_product((*dphi)[i][qp] *
                                                          (*face_normals)[qp],
@@ -2109,7 +2096,7 @@ compute_periodic_constraints (DofConstraints & constraints,
                           Fe(js) += JxW[qp] *
                             TensorTools::inner_product(neigh_phi[i][qp],
                                                        phi[j][qp]);
-                          if (cont != C_ZERO)
+                          if (cont == C_ONE)
                             Fe(js) += JxW[qp] *
                               TensorTools::inner_product((*neigh_dphi)[i][qp] *
                                                          (*face_normals)[qp],

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -24,6 +24,8 @@
 #include "libmesh/unstructured_mesh.h"
 #include "libmesh/libmesh_logging.h"
 #include "libmesh/elem.h"
+#include "libmesh/elem_range.h"
+#include "libmesh/face_polygon.h"
 #include "libmesh/mesh_tools.h" // For n_levels
 #include "libmesh/parallel.h"
 #include "libmesh/remote_elem.h"
@@ -41,11 +43,16 @@
 
 // C++ includes
 #include <algorithm> // std::all_of
+#include <atomic>
 #include <fstream>
 #include <iomanip>
 #include <map>
 #include <sstream>
 #include <unordered_map>
+
+// for disjoint neighbors
+#include "libmesh/periodic_boundaries.h"
+#include "libmesh/periodic_boundary.h"
 
 namespace {
 
@@ -86,11 +93,16 @@ map_hi_order_node(unsigned int hon,
   return adj_vertices_to_ho_nodes.try_emplace(adjacent_vertices_ids, nullptr).first;
 }
 
+// With unique ids enabled, \p previous_max_unique_id is an upper bound on the
+// unique_id values in the mesh before the order increase. New node unique_id
+// values start above it. \p max_new_node_unique_id is updated to the largest
+// unique_id given to a new node.
 void transfer_elem(Elem & lo_elem,
                    std::unique_ptr<Elem> hi_elem,
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
-                   unique_id_type max_unique_id,
+                   unique_id_type previous_max_unique_id,
                    unique_id_type max_new_nodes_per_elem,
+                   unique_id_type & max_new_node_unique_id,
 #endif
                    UnstructuredMesh & mesh,
                    std::map<std::vector<dof_id_type>, Node *> & adj_vertices_to_ho_nodes,
@@ -111,6 +123,12 @@ void transfer_elem(Elem & lo_elem,
    */
   const unsigned int hon_begin = lo_elem.n_nodes();
   const unsigned int hon_end   = hi_elem->n_nodes();
+
+  libmesh_assert_less (hon_begin, hon_end);
+#ifdef LIBMESH_ENABLE_UNIQUE_ID
+  libmesh_assert_less_equal
+    (hon_end-hon_begin, max_new_nodes_per_elem);
+#endif
 
   for (unsigned int hon=hon_begin; hon<hon_end; hon++)
     {
@@ -166,11 +184,12 @@ void transfer_elem(Elem & lo_elem,
            * by the same process elsewhere.
            */
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
-          unique_id_type new_unique_id = max_unique_id +
+          unique_id_type new_unique_id = previous_max_unique_id +
             max_new_nodes_per_elem * lo_elem.id() +
             hon - hon_begin;
 
           hi_node->set_unique_id(new_unique_id);
+          max_new_node_unique_id = std::max(max_new_node_unique_id, new_unique_id);
 #endif
 
           /*
@@ -331,8 +350,7 @@ all_increased_order_range (UnstructuredMesh & mesh,
    * The mesh should at least be consistent enough for us to add new
    * nodes consistently.
    */
-  libmesh_assert(mesh.comm().verify(mesh.n_elem()));
-  libmesh_assert(mesh.comm().verify(mesh.max_elem_id()));
+  mesh.update_parallel_id_counts();
 
   /*
    * If the mesh is empty then we have nothing to do
@@ -396,7 +414,7 @@ all_increased_order_range (UnstructuredMesh & mesh,
    * enabled.
    */
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
-  unique_id_type max_unique_id = mesh.parallel_max_unique_id();
+  unique_id_type previous_max_unique_id = mesh.parallel_max_unique_id();
 #endif
 
   /**
@@ -405,8 +423,12 @@ all_increased_order_range (UnstructuredMesh & mesh,
    * completely-partitioned meshes (where we'll sync nodes later);
    * let's keep track to make sure we're not in any in-between state.
    */
-  dof_id_type n_unpartitioned_elem = 0,
-              n_partitioned_elem = 0;
+  dof_id_type n_unpartitioned_elem = 0;
+
+#ifdef LIBMESH_ENABLE_UNIQUE_ID
+  // The largest unique_id that this processor assigns to a new node
+  unique_id_type max_new_node_unique_id = previous_max_unique_id;
+#endif
 
   /**
    * Loop over the elements in the given range.  If any are
@@ -495,8 +517,6 @@ all_increased_order_range (UnstructuredMesh & mesh,
 
       if (lo_elem->processor_id() == DofObject::invalid_processor_id)
         ++n_unpartitioned_elem;
-      else
-        ++n_partitioned_elem;
 
       /*
        * Build the higher-order equivalent; add to
@@ -515,7 +535,8 @@ all_increased_order_range (UnstructuredMesh & mesh,
 
       transfer_elem(*lo_elem, std::move(ho_elem),
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
-                    max_unique_id, max_new_nodes_per_elem,
+                    previous_max_unique_id, max_new_nodes_per_elem,
+                    max_new_node_unique_id,
 #endif
                     mesh, adj_vertices_to_ho_nodes,
                     exterior_children_of);
@@ -525,9 +546,11 @@ all_increased_order_range (UnstructuredMesh & mesh,
   adj_vertices_to_ho_nodes.clear();
 
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
-  const unique_id_type new_max_unique_id = max_unique_id +
-    max_new_nodes_per_elem * mesh.n_elem();
-  mesh.set_next_unique_id(new_max_unique_id);
+  // make_nodes_parallel_consistent() can give a node the unique_id that
+  // another processor assigned, so the next unique_id must exceed the
+  // largest one assigned on any processor.
+  mesh.comm().max(max_new_node_unique_id);
+  mesh.set_next_unique_id(max_new_node_unique_id + 1);
 #endif
 
   // On a DistributedMesh our ghost node processor ids may be bad,
@@ -543,11 +566,11 @@ all_increased_order_range (UnstructuredMesh & mesh,
       if (max_unpartitioned_elem)
         {
           // We'd better be effectively serialized here.  In theory we
-          // could support more complicated cases but in practice we
+          // could support more complicated cases but for now we
           // only support "completely partitioned" and/or "serialized"
-          if (!mesh.comm().verify(n_unpartitioned_elem) ||
-              !mesh.comm().verify(n_partitioned_elem) ||
-              !mesh.is_serial())
+          if (mesh.is_serial())
+            libmesh_assert(mesh.comm().verify(n_unpartitioned_elem));
+          else
             libmesh_not_implemented();
         }
       else
@@ -646,9 +669,14 @@ void UnstructuredMesh::copy_nodes_and_elements(const MeshBase & other_mesh,
 #endif
                                                ,
                                                std::unordered_map<subdomain_id_type, subdomain_id_type> *
-                                                 id_remapping)
+                                                 id_remapping,
+                                               const bool skip_preparation)
 {
   LOG_SCOPE("copy_nodes_and_elements()", "UnstructuredMesh");
+
+  // If we're asked to skip all preparation, we should be skipping
+  // find_neighbors specifically.
+  libmesh_assert(!skip_preparation || skip_find_neighbors);
 
   std::pair<std::vector<unsigned int>, std::vector<unsigned int>>
     extra_int_maps = this->merge_extra_integer_names(other_mesh);
@@ -668,10 +696,12 @@ void UnstructuredMesh::copy_nodes_and_elements(const MeshBase & other_mesh,
 
   // We're assuming the other mesh has proper element number ordering,
   // so that we add parents before their children, and that the other
-  // mesh is consistently partitioned.
+  // mesh is consistently partitioned.  We're not assuming that node
+  // proc ids are topologically consistent, so we don't just
+  // libmesh_assert_valid_procids.
 #ifdef DEBUG
   MeshTools::libmesh_assert_valid_amr_elem_ids(other_mesh);
-  MeshTools::libmesh_assert_valid_procids<Node>(other_mesh);
+  MeshTools::libmesh_assert_parallel_consistent_procids<Node>(other_mesh);
 #endif
 
   //Copy in Nodes
@@ -731,7 +761,7 @@ void UnstructuredMesh::copy_nodes_and_elements(const MeshBase & other_mesh,
 
         // Hold off on trying to set the interior parent because we may actually
         // add lower dimensional elements before their interior parents
-        if (el->dim() < other_mesh.mesh_dimension() && old->interior_parent())
+        if (old->interior_parent())
           ip_map[old] = el.get();
 
 #ifdef LIBMESH_ENABLE_AMR
@@ -793,9 +823,58 @@ void UnstructuredMesh::copy_nodes_and_elements(const MeshBase & other_mesh,
           }
       }
 
-    for (auto & elem_pair : ip_map)
-      elem_pair.second->set_interior_parent(
-        this->elem_ptr(elem_pair.first->interior_parent()->id() + element_id_offset));
+    // If the other_mesh had some interior parents, we may need to
+    // copy those pointers (if they're to elements in a third mesh),
+    // or create new equivalent pointers (if they're to elements we
+    // just copied), or scream and die (if the other mesh had interior
+    // parents from a third mesh but we already have interior parents
+    // that aren't to that same third mesh.
+    if (!ip_map.empty())
+      {
+        std::atomic<bool> existing_interior_parents{false};
+
+        Threads::parallel_for
+          (this->element_stored_range(),
+           [&existing_interior_parents](const ElemRange & range)
+           {
+             for (Elem * elem : range)
+               if (elem->interior_parent())
+                 {
+                   existing_interior_parents = true;
+                   break;
+                 }
+           });
+
+        MeshBase * other_interior_mesh =
+          const_cast<MeshBase *>(&other_mesh.interior_mesh());
+
+        // If we don't already have interior parents, then we can just
+        // use whatever interior_mesh we need for the incoming
+        // elements.
+        if (!existing_interior_parents)
+          {
+            if (other_interior_mesh == &other_mesh)
+              this->set_interior_mesh(*this);
+            else
+              this->set_interior_mesh(*other_interior_mesh);
+          }
+
+        if (other_interior_mesh == &other_mesh &&
+            _interior_mesh == this)
+          for (auto & elem_pair : ip_map)
+            elem_pair.second->set_interior_parent(
+              this->elem_ptr(elem_pair.first->interior_parent()->id() + element_id_offset));
+        else if (other_interior_mesh == _interior_mesh)
+          for (auto & elem_pair : ip_map)
+            {
+              Elem * ip = const_cast<Elem *>(elem_pair.first->interior_parent());
+              libmesh_assert(ip == remote_elem ||
+                             ip == other_interior_mesh->elem_ptr(ip->id()));
+              elem_pair.second->set_interior_parent(ip);
+            }
+        else
+          libmesh_error_msg("Cannot copy boundary elements between meshes with different interior meshes");
+      }
 
     // Loop (again) over the elements to fill in the neighbors
     if (skip_find_neighbors)
@@ -821,39 +900,70 @@ void UnstructuredMesh::copy_nodes_and_elements(const MeshBase & other_mesh,
   this->set_next_unique_id(other_mesh.parallel_max_unique_id() + unique_id_offset + 1);
 #endif
 
-  // Finally, partially prepare the new Mesh for use.
-  // This is for backwards compatibility, so we don't want to prepare
-  // everything.
-  //
-  // Keep the same numbering and partitioning and distribution status
-  // for now, but save our original policies to restore later.
-  const bool allowed_renumbering = this->allow_renumbering();
-  const bool allowed_find_neighbors = this->allow_find_neighbors();
-  const bool allowed_elem_removal = this->allow_remote_element_removal();
-  this->allow_renumbering(false);
-  this->allow_remote_element_removal(false);
-  this->allow_find_neighbors(!skip_find_neighbors);
+  // Finally, partially prepare the new Mesh for use, if that isn't
+  // being skipped.
+  // Even the default behavior here is for backwards compatibility,
+  // and we don't want to prepare everything.
 
-  // We should generally be able to skip *all* partitioning here
-  // because we're only adding one already-consistent mesh to another.
-  const bool skipped_partitioning = this->skip_partitioning();
-  this->skip_partitioning(true);
+  if (!skip_preparation)
+    {
+      // Keep the same numbering and partitioning and distribution
+      // status for now, but save our original policies to restore
+      // later.
+      const bool allowed_renumbering = this->allow_renumbering();
+      const bool allowed_find_neighbors = this->allow_find_neighbors();
+      const bool allowed_elem_removal = this->allow_remote_element_removal();
+      const bool allowed_detect_detect_interior_parents = this->allow_detect_interior_parents();
+      this->allow_renumbering(false);
+      this->allow_remote_element_removal(false);
+      this->allow_find_neighbors(!skip_find_neighbors);
+      this->allow_detect_interior_parents(other_mesh.allow_detect_interior_parents());
 
-  const bool was_prepared = this->is_prepared();
-  this->prepare_for_use();
+      // We should generally be able to skip *all* partitioning here
+      // because we're only adding one already-consistent mesh to
+      // another.
+      const bool skipped_partitioning = this->skip_partitioning();
+      this->skip_partitioning(true);
 
-  //But in the long term, don't change our policies.
-  this->allow_find_neighbors(allowed_find_neighbors);
-  this->allow_renumbering(allowed_renumbering);
-  this->allow_remote_element_removal(allowed_elem_removal);
-  this->skip_partitioning(skipped_partitioning);
+      const Preparation old_preparation = this->preparation();
+      this->prepare_for_use();
 
-  // That prepare_for_use() call marked us as prepared, but we
-  // specifically avoided some important preparation, so we might not
-  // actually be prepared now.
-  if (skip_find_neighbors ||
-      !was_prepared || !other_mesh.is_prepared())
-    this->set_isnt_prepared();
+      //But in the long term, don't change our policies.
+      this->allow_find_neighbors(allowed_find_neighbors);
+      this->allow_renumbering(allowed_renumbering);
+      this->allow_remote_element_removal(allowed_elem_removal);
+      this->skip_partitioning(skipped_partitioning);
+      this->allow_detect_interior_parents(allowed_detect_detect_interior_parents);
+
+      // That prepare_for_use() call marked us as prepared, but we
+      // specifically avoided some important preparation, so we might not
+      // actually be prepared now.
+      if (skip_find_neighbors)
+        this->unset_has_neighbor_ptrs();
+
+      const Preparation other_preparation = other_mesh.preparation();
+      if (!old_preparation.is_partitioned ||
+          !other_preparation.is_partitioned)
+        this->unset_is_partitioned();
+      if (!old_preparation.has_removed_orphaned_nodes ||
+          !other_preparation.has_removed_orphaned_nodes)
+        this->unset_has_removed_orphaned_nodes();
+      if (!old_preparation.has_removed_remote_elements ||
+          !other_preparation.has_removed_remote_elements)
+        this->unset_has_removed_remote_elements();
+    }
+
+  // In general we've just invalidated just about everything, and we'd
+  // like to unset_is_prepared(), but specific use cases might know a
+  // priori that they're still partitioned well, or that they've
+  // copied in a disjoint mesh component and don't need new neighbor
+  // pointers, or that they're not adding anything that would change
+  // cached subdomain/element/boundary sets, etc., so we'll rely on
+  // users of the "advanced" skip_preparation option to also set what
+  // preparation they still need.
+
+  // else
+    // this->unset_is_prepared();
 }
 
 
@@ -867,10 +977,53 @@ UnstructuredMesh::~UnstructuredMesh ()
 
 
 
+namespace {
+/**
+ * \returns \p true if element sides \p a and \p b are the same elem,
+ * for the purpose of linking them as neighbors in find_neighbors().
+ *
+ * This is normally just Elem::operator==, which compares (sorted) node
+ * ids.  But operator== first requires the two sides to have the same
+ * element type, so it never matches a Polyhedron's polygonal side
+ * against the TRI3/QUAD4 side of an adjacent standard element (tet,
+ * hex, ...) even when they are geometrically the same face.  At such a
+ * mixed interface -- exactly one side is a polygon -- we fall back to
+ * comparing the vertex node ids, which is what low_order_key() already
+ * keys on.  Purely standard/standard and polygon/polygon pairs are left
+ * entirely to operator==.
+ */
+bool sides_are_the_same_elem(const Elem & a, const Elem & b)
+{
+  if (a == b)
+    return true;
+
+  // The check above would have been sufficient if they were both
+  // polygons or both not. If just one is a polygon, we need to check the nodes
+  if (!a.runtime_topology() && !b.runtime_topology())
+    return false;
+
+  const unsigned int nv = a.n_vertices();
+  if (nv != b.n_vertices())
+    return false;
+
+  std::vector<dof_id_type> a_ids(nv), b_ids(nv);
+  for (unsigned int v = 0; v != nv; ++v)
+    {
+      a_ids[v] = a.node_id(v);
+      b_ids[v] = b.node_id(v);
+    }
+  std::sort(a_ids.begin(), a_ids.end());
+  std::sort(b_ids.begin(), b_ids.end());
+  return a_ids == b_ids;
+}
+}
+
 
 
 void UnstructuredMesh::find_neighbors (const bool reset_remote_elements,
-                                       const bool reset_current_list)
+                                       const bool reset_current_list,
+                                       const bool assert_valid,
+                                       const bool check_non_remote)
 {
   // We might actually want to run this on an empty mesh
   // (e.g. the boundary mesh for a nonexistent bcid!)
@@ -884,10 +1037,14 @@ void UnstructuredMesh::find_neighbors (const bool reset_remote_elements,
 
   //TODO:[BSK] This should be removed later?!
   if (reset_current_list)
-    for (const auto & e : this->element_ptr_range())
-      for (auto s : e->side_index_range())
-        if (e->neighbor_ptr(s) != remote_elem || reset_remote_elements)
-          e->set_neighbor(s, nullptr);
+    Threads::parallel_for_each
+      (this->element_stored_range(),
+       [reset_remote_elements](Elem * e)
+       {
+         for (auto s : e->side_index_range())
+           if (e->neighbor_ptr(s) != remote_elem || reset_remote_elements)
+             e->set_neighbor(s, nullptr);
+       });
 
   // Find neighboring elements by first finding elements
   // with identical side keys and then check to see if they
@@ -912,7 +1069,10 @@ void UnstructuredMesh::find_neighbors (const bool reset_remote_elements,
             // If we haven't yet found a neighbor on this side, try.
             // Even if we think our neighbor is remote, that
             // information may be out of date.
-            if (element->neighbor_ptr(ms) == nullptr ||
+            //
+            // If we're only checking remote neighbors, after a
+            // redistribution, then we'll skip the non-remote ones
+            if ((element->neighbor_ptr(ms) == nullptr && check_non_remote) ||
                 element->neighbor_ptr(ms) == remote_elem)
               {
                 // Get the key for the side of this element.  Use the
@@ -949,7 +1109,7 @@ void UnstructuredMesh::find_neighbors (const bool reset_remote_elements,
                         // for matching level() to avoid setting our
                         // neighbor pointer to any of our neighbor's
                         // descendants.
-                        if ((*my_side == *their_side) &&
+                        if (sides_are_the_same_elem(*my_side, *their_side) &&
                             (element->level() == neighbor->level()))
                           {
                             // So share a side.  Is this a mixed pair
@@ -992,6 +1152,45 @@ void UnstructuredMesh::find_neighbors (const bool reset_remote_elements,
           }
       }
   }
+
+#ifdef LIBMESH_ENABLE_PERIODIC
+  // Get the disjoint neighbor boundary pairs object (from periodic BCs)
+  auto * db = this->get_disjoint_neighbor_boundary_pairs();
+
+  if (db)
+    {
+      // Obtain a point locator
+      std::unique_ptr<PointLocatorBase> point_locator = this->sub_point_locator();
+
+      for (const auto & element : this->element_ptr_range())
+        {
+          for (auto ms : element->side_index_range())
+            {
+              // Skip if this side already has a valid neighbor (including remote neighbors)
+              if (element->neighbor_ptr(ms) != nullptr &&
+                  element->neighbor_ptr(ms) != remote_elem)
+                continue;
+
+              for (const auto & [id, boundary_ptr] : *db)
+                {
+                  if (!this->get_boundary_info().has_boundary_id(element, ms, id))
+                    continue;
+
+                  unsigned int neigh_side;
+                  const Elem * neigh =
+                    db->neighbor(id, *point_locator, element, ms, &neigh_side);
+
+                  if (neigh && neigh != remote_elem && neigh != element)
+                    {
+                      auto neigh_changeable = this->elem_ptr(neigh->id());
+                      element->set_neighbor(ms, neigh_changeable);
+                      neigh_changeable->set_neighbor(neigh_side, element);
+                    }
+                }
+            }
+        }
+    }
+#endif // LIBMESH_ENABLE_PERIODIC
 
 #ifdef LIBMESH_ENABLE_AMR
 
@@ -1213,15 +1412,20 @@ void UnstructuredMesh::find_neighbors (const bool reset_remote_elements,
           libmesh_assert(current_elem->interior_parent());
         }
     }
-
 #endif // AMR
 
-
 #ifdef DEBUG
-  MeshTools::libmesh_assert_valid_neighbors(*this,
-                                            !reset_remote_elements);
-  MeshTools::libmesh_assert_valid_amr_interior_parents(*this);
+  if (assert_valid)
+    {
+      MeshTools::libmesh_assert_valid_neighbors(*this,
+                                                !reset_remote_elements);
+      MeshTools::libmesh_assert_valid_amr_interior_parents(*this);
+    }
+#else
+  libmesh_ignore(assert_valid);
 #endif
+
+  this->_preparation.has_neighbor_ptrs = true;
 }
 
 
@@ -1229,7 +1433,8 @@ void UnstructuredMesh::find_neighbors (const bool reset_remote_elements,
 void UnstructuredMesh::read (const std::string & name,
                              void *,
                              bool skip_renumber_nodes_and_elements,
-                             bool skip_find_neighbors)
+                             bool skip_find_neighbors,
+                             bool skip_detect_interior_parents)
 {
   // Set the skip_renumber_nodes_and_elements flag on all processors
   // if necessary.
@@ -1251,9 +1456,15 @@ void UnstructuredMesh::read (const std::string & name,
 
   // Done reading the mesh.  Now prepare it for use.
   const bool old_allow_find_neighbors = this->allow_find_neighbors();
+  const bool old_allow_detect_interior_parents = this->allow_detect_interior_parents();
+
   this->allow_find_neighbors(!skip_find_neighbors);
+  this->allow_detect_interior_parents(!skip_detect_interior_parents);
+
   this->prepare_for_use();
+
   this->allow_find_neighbors(old_allow_find_neighbors);
+  this->allow_detect_interior_parents(old_allow_detect_interior_parents);
 }
 
 
@@ -1689,9 +1900,9 @@ void UnstructuredMesh::all_complete_order_range(const SimpleRange<element_iterat
 
     case 2:
       /*
-       * in 2D, we typically refine from Tri6 to Tri7 (1.1667 times
-       * the nodes) but might refine from Quad4 to Quad9
-       * (2.25 times the nodes)
+       * in 2D, we typically refine from Tri3 or Tri6 to Tri7 (2.3333
+       * or 1.1667 times the nodes) but might refine from Quad4 to
+       * Quad9 (2.25 times the nodes)
        */
       max_new_nodes_per_elem = 9 - 4;
       this->reserve_nodes(static_cast<unsigned int>
@@ -1702,10 +1913,10 @@ void UnstructuredMesh::all_complete_order_range(const SimpleRange<element_iterat
     case 3:
       /*
        * in 3D, we typically refine from Tet10 to Tet14 (factor = 1.4)
-       * but may go Hex8 to Hex27 (something  > 3).  Since in 3D there
-       * _are_ already quite some nodes, and since we do not want to
-       * overburden the memory by a too conservative guess, use a
-       * moderate bound
+       * but may go Hex8 to Hex27 or Tet4 to Tet14 (something  > 3).
+       * Since in 3D there _are_ already quite some nodes, and since
+       * we do not want to overburden the memory by a too-conservative
+       * guess, use a moderate bound
        */
       max_new_nodes_per_elem = 27 - 8;
       this->reserve_nodes(static_cast<unsigned int>
@@ -1735,7 +1946,8 @@ UnstructuredMesh::stitch_meshes (const MeshBase & other_mesh,
                                  bool use_binary_search,
                                  bool enforce_all_nodes_match_on_boundaries,
                                  bool merge_boundary_nodes_all_or_nothing,
-                                 bool remap_subdomain_ids)
+                                 bool remap_subdomain_ids,
+                                 bool prepare_after_stitching)
 {
   LOG_SCOPE("stitch_meshes()", "UnstructuredMesh");
   return stitching_helper(&other_mesh,
@@ -1748,7 +1960,8 @@ UnstructuredMesh::stitch_meshes (const MeshBase & other_mesh,
                           enforce_all_nodes_match_on_boundaries,
                           true,
                           merge_boundary_nodes_all_or_nothing,
-                          remap_subdomain_ids);
+                          remap_subdomain_ids,
+                          prepare_after_stitching);
 }
 
 
@@ -1760,7 +1973,8 @@ UnstructuredMesh::stitch_surfaces (boundary_id_type boundary_id_1,
                                    bool verbose,
                                    bool use_binary_search,
                                    bool enforce_all_nodes_match_on_boundaries,
-                                   bool merge_boundary_nodes_all_or_nothing)
+                                   bool merge_boundary_nodes_all_or_nothing,
+                                   bool prepare_after_stitching)
 
 {
   return stitching_helper(nullptr,
@@ -1771,9 +1985,10 @@ UnstructuredMesh::stitch_surfaces (boundary_id_type boundary_id_1,
                           verbose,
                           use_binary_search,
                           enforce_all_nodes_match_on_boundaries,
-                          true,
+                          /* skip_find_neighbors = */ true,
                           merge_boundary_nodes_all_or_nothing,
-                          false);
+                          /* remap_subdomain_ids = */ false,
+                          prepare_after_stitching);
 }
 
 
@@ -1788,12 +2003,66 @@ UnstructuredMesh::stitching_helper (const MeshBase * other_mesh,
                                     bool enforce_all_nodes_match_on_boundaries,
                                     bool skip_find_neighbors,
                                     bool merge_boundary_nodes_all_or_nothing,
-                                    bool remap_subdomain_ids)
+                                    bool remap_subdomain_ids,
+                                    bool prepare_after_stitching)
 {
 #ifdef DEBUG
   // We rely on neighbor links here
   MeshTools::libmesh_assert_valid_neighbors(*this);
 #endif
+
+  bool is_valid_disjoint_pair_to_stitch = false;
+
+#ifdef LIBMESH_ENABLE_PERIODIC
+  auto * this_db  = this->get_disjoint_neighbor_boundary_pairs();
+  auto * other_db = (other_mesh ? other_mesh->get_disjoint_neighbor_boundary_pairs() : nullptr);
+  const bool have_disc_bdys =
+    (this_db && !this_db->empty()) || (other_db && !other_db->empty());
+
+  if (have_disc_bdys)
+    {
+      const boundary_id_type a = this_mesh_boundary_id;
+      const boundary_id_type b = other_mesh_boundary_id;
+
+      auto get_pb = [](const PeriodicBoundaries * db, boundary_id_type id)
+        {
+          return db ? db->boundary(id) : nullptr;
+        };
+
+      // this mesh
+      const auto * pb_this_a = get_pb(this_db, a);
+      const auto * pb_this_b = get_pb(this_db, b);
+      const bool in_this =
+        (pb_this_a && pb_this_a->pairedboundary == b) ||
+        (pb_this_b && pb_this_b->pairedboundary == a);
+
+      // other mesh
+      const auto * pb_other_b = get_pb(other_db, b);
+      const auto * pb_other_a = get_pb(other_db, a);
+      const bool in_other =
+        (pb_other_b && pb_other_b->pairedboundary == a) ||
+        (pb_other_a && pb_other_a->pairedboundary == b);
+
+      // Conflict conditions:
+      // Case 1: On "this" mesh, a or b exist but are not paired,
+      //         while the other mesh pairs them.
+      if (!in_this && (pb_this_a || pb_this_b) && in_other)
+        libmesh_error_msg("Disjoint neighbor boundary pairing mismatch: on 'this' mesh, "
+                          "boundary (" << a << " or " << b
+                          << ") exists but is not paired; on 'other' mesh the pair is present.");
+
+      // Case 2: On "other" mesh, a or b exist but are not paired,
+      //         while this mesh pairs them.
+      if (!in_other && (pb_other_a || pb_other_b) && in_this)
+        libmesh_error_msg("Disjoint neighbor boundary pairing mismatch: on 'other' mesh, "
+                          "boundary (" << a << " or " << b
+                          << ") exists but is not paired; on 'this' mesh the pair is present.");
+
+      // Legal conditions: either side has a correct pairing
+      if (in_this || in_other)
+        is_valid_disjoint_pair_to_stitch = true;
+    }
+#endif // LIBMESH_ENABLE_PERIODIC
 
   // We can't even afford any unset neighbor links here.
   if (!this->is_prepared())
@@ -1884,57 +2153,64 @@ UnstructuredMesh::stitching_helper (const MeshBase * other_mesh,
               {
                 // Now check whether elem has a face on the specified boundary
                 for (auto side_id : el->side_index_range())
-                  if (el->neighbor_ptr(side_id) == nullptr)
-                    {
-                      // Get *all* boundary IDs on this side, not just the first one!
-                      mesh_array[i]->get_boundary_info().boundary_ids (el, side_id, bc_ids);
+                  {
+                    bool should_stitch_this_side =
+                      (el->neighbor_ptr(side_id) == nullptr) ||
+                      (is_valid_disjoint_pair_to_stitch &&
+                      mesh_array[i]->get_boundary_info().has_boundary_id(el, side_id, id_array[i]));
 
-                      if (std::find(bc_ids.begin(), bc_ids.end(), id_array[i]) != bc_ids.end())
-                        {
-                          el->build_side_ptr(side, side_id);
-                          for (auto & n : side->node_ref_range())
-                            set_array[i]->insert(n.id());
+                    if (should_stitch_this_side)
+                      {
+                        // Get *all* boundary IDs on this side, not just the first one!
+                        mesh_array[i]->get_boundary_info().boundary_ids (el, side_id, bc_ids);
 
-                          h_min = std::min(h_min, side->hmin());
-                          h_min_updated = true;
+                        if (std::find(bc_ids.begin(), bc_ids.end(), id_array[i]) != bc_ids.end())
+                          {
+                            el->build_side_ptr(side, side_id);
+                            for (auto & n : side->node_ref_range())
+                              set_array[i]->insert(n.id());
 
-                          // This side is on the boundary, add its information to side_to_elem
-                          if (skip_find_neighbors && (i==0))
-                            {
-                              key_type key = el->low_order_key(side_id);
-                              val_type val;
-                              val.first = el;
-                              val.second = cast_int<unsigned char>(side_id);
+                            h_min = std::min(h_min, side->hmin());
+                            h_min_updated = true;
 
-                              key_val_pair kvp;
-                              kvp.first = key;
-                              kvp.second = val;
-                              side_to_elem_map.insert (kvp);
-                            }
-                        }
+                            // This side is on the boundary, add its information to side_to_elem
+                            if (skip_find_neighbors && (i==0))
+                              {
+                                key_type key = el->low_order_key(side_id);
+                                val_type val;
+                                val.first = el;
+                                val.second = cast_int<unsigned char>(side_id);
 
-                      // Also, check the edges on this side. We don't have to worry about
-                      // updating neighbor info in this case since elements don't store
-                      // neighbor info on edges.
-                      for (auto edge_id : el->edge_index_range())
-                        {
-                          if (el->is_edge_on_side(edge_id, side_id))
-                            {
-                              // Get *all* boundary IDs on this edge, not just the first one!
-                              mesh_array[i]->get_boundary_info().edge_boundary_ids (el, edge_id, bc_ids);
+                                key_val_pair kvp;
+                                kvp.first = key;
+                                kvp.second = val;
+                                side_to_elem_map.insert (kvp);
+                              }
+                          }
 
-                              if (std::find(bc_ids.begin(), bc_ids.end(), id_array[i]) != bc_ids.end())
-                                {
-                                  std::unique_ptr<const Elem> edge (el->build_edge_ptr(edge_id));
-                                  for (auto & n : edge->node_ref_range())
-                                    set_array[i]->insert( n.id() );
+                        // Also, check the edges on this side. We don't have to worry about
+                        // updating neighbor info in this case since elements don't store
+                        // neighbor info on edges.
+                        for (auto edge_id : el->edge_index_range())
+                          {
+                            if (el->is_edge_on_side(edge_id, side_id))
+                              {
+                                // Get *all* boundary IDs on this edge, not just the first one!
+                                mesh_array[i]->get_boundary_info().edge_boundary_ids (el, edge_id, bc_ids);
 
-                                  h_min = std::min(h_min, edge->hmin());
-                                  h_min_updated = true;
-                                }
-                            }
-                        } // end for (edge_id)
-                    } // end if (side == nullptr)
+                                if (std::find(bc_ids.begin(), bc_ids.end(), id_array[i]) != bc_ids.end())
+                                  {
+                                    std::unique_ptr<const Elem> edge (el->build_edge_ptr(edge_id));
+                                    for (auto & n : edge->node_ref_range())
+                                      set_array[i]->insert( n.id() );
+
+                                    h_min = std::min(h_min, edge->hmin());
+                                    h_min_updated = true;
+                                  }
+                              }
+                          } // end for (edge_id)
+                      } // end if (should_stitch_this_side)
+                  } // end for (side_id)
 
                 // Alternatively, is this a boundary NodeElem? If so,
                 // add it to a list of NodeElems that will later be
@@ -1951,7 +2227,7 @@ UnstructuredMesh::stitching_helper (const MeshBase * other_mesh,
                         // Debugging:
                         // libMesh::out << "Elem " << el->id() << " is a NodeElem on boundary " << id_array[i] << std::endl;
                       }
-                  }
+                  } // end if (el->type() == NODEELEM)
               } // end for (el)
 
             // Compute the minimum node separation distance amongst
@@ -1986,7 +2262,7 @@ UnstructuredMesh::stitching_helper (const MeshBase * other_mesh,
                        << "' (" << this_mesh_boundary_id  << ").\n"
                        << "Other mesh has " << other_boundary_node_ids.size()
                        << " nodes on boundary `"
-                       << this->get_boundary_info().get_sideset_name(other_mesh_boundary_id)
+                       << other_mesh->get_boundary_info().get_sideset_name(other_mesh_boundary_id)
                        << "' (" << other_mesh_boundary_id  << ").\n";
 
           if (h_min_updated)
@@ -2193,6 +2469,42 @@ UnstructuredMesh::stitching_helper (const MeshBase * other_mesh,
     {
       LOG_SCOPE("stitch_meshes copying", "UnstructuredMesh");
 
+#ifdef LIBMESH_ENABLE_PERIODIC
+        // Copy disjoint neighbor boundary pairs (PeriodicBoundary objects)
+        // from `other_mesh` to `this` mesh
+        if (other_db && !other_db->empty())
+          {
+            for (const auto & [bdy_id, pb_ptr] : *other_db)
+              {
+                const auto & pb = *pb_ptr;
+                const boundary_id_type a = pb.myboundary;
+                const boundary_id_type b = pb.pairedboundary;
+
+                if (this_db)
+                  {
+                    // Skip if identical pair already exists
+                    if (const auto * existing_pb = this_db->boundary(a))
+                      if ((existing_pb->myboundary == a && existing_pb->pairedboundary == b) ||
+                          (existing_pb->myboundary == b && existing_pb->pairedboundary == a))
+                        continue;
+
+                    // If both boundary ids exist on this mesh but aren't paired here, refuse to create a new pair
+                    const auto & bdy_ids = this->get_boundary_info().get_boundary_ids();
+                    const bool a_exists = bdy_ids.count(a);
+                    const bool b_exists = bdy_ids.count(b);
+                    // If a and b already exist on `this`, we should be screaming and dying
+                    // unless they already have PeriodicBoundary objects connecting them too
+                    if (a_exists && b_exists && !this_db->boundary(a))
+                      libmesh_error_msg("Conflict: boundaries " << a << " and " << b
+                                        << " already exist on this mesh but are not paired.");
+                  }
+
+                this->add_disjoint_neighbor_boundary_pairs(a, b, pb.get_corresponding_pos(Point(0.0,0.0,0.0)));
+              }
+          }
+#endif // LIBMESH_ENABLE_PERIODIC
+
+
       // Increment the node_to_node_map and node_to_elems_map
       // to account for id offsets
       for (auto & pr : node_to_node_map)
@@ -2305,12 +2617,12 @@ UnstructuredMesh::stitching_helper (const MeshBase * other_mesh,
                                             "Subdomain id overflow");
 
                       id_remapping[sid] = next_free_id++;
-                      this->subdomain_name(next_free_id) = sname;
+                      this->set_subdomain_name(next_free_id, sname);
                     }
                   // If we don't have this subdomain id, well, we're
                   // about to, so we should have its name too.
                   else
-                    this->subdomain_name(sid) = sname;
+                    this->set_subdomain_name(sid, sname);
                 }
             }
         }
@@ -2394,6 +2706,7 @@ UnstructuredMesh::stitching_helper (const MeshBase * other_mesh,
               this->add_elemset_code(elemset_code, other_id_set_to_fill);
             }
         }
+
     } // end if (other_mesh)
 
   // Finally, we need to "merge" the overlapping nodes
@@ -2473,7 +2786,12 @@ UnstructuredMesh::stitching_helper (const MeshBase * other_mesh,
                   fixed_elems.insert(elem_id);
                   for (auto s : el->side_index_range())
                     {
-                      if (el->neighbor_ptr(s) == nullptr)
+                      bool has_real_neighbor = (el->neighbor_ptr(s) != nullptr);
+                      bool has_disdjoint_neighbor = is_valid_disjoint_pair_to_stitch &&
+                      (this->get_boundary_info().has_boundary_id(el, s, this_mesh_boundary_id)
+                      || this->get_boundary_info().has_boundary_id(el, s, other_mesh_boundary_id));
+
+                      if (!has_real_neighbor || has_disdjoint_neighbor)
                         {
                           key_type key = el->low_order_key(s);
                           auto bounds = side_to_elem_map.equal_range(key);
@@ -2550,13 +2868,30 @@ UnstructuredMesh::stitching_helper (const MeshBase * other_mesh,
         }
     }
 
-  const bool old_allow_find_neighbors = this->allow_find_neighbors();
-  const bool old_allow_remote_element_removal = this->allow_remote_element_removal();
-  this->allow_find_neighbors(!skip_find_neighbors);
-  this->allow_remote_element_removal(false);
-  this->prepare_for_use();
-  this->allow_find_neighbors(old_allow_find_neighbors);
-  this->allow_remote_element_removal(old_allow_remote_element_removal);
+#ifdef LIBMESH_ENABLE_PERIODIC
+  // Remove only the disjoint pair that was actually stitched.
+  // Safe because `is_valid_disjoint_pair_to_stitch` is true
+  // only if this exact (a,b) pair exists in the registry.
+  // Other disjoint pairs remain untouched.
+  if (is_valid_disjoint_pair_to_stitch)
+    this->remove_disjoint_boundary_pair(this_mesh_boundary_id, other_mesh_boundary_id);
+#endif
+
+  if (prepare_after_stitching)
+    {
+      // We set our new neighbor pointers already
+      const bool old_allow_find_neighbors = this->allow_find_neighbors();
+      this->allow_find_neighbors(!skip_find_neighbors);
+
+      // We haven't newly remoted any elements
+      const bool old_allow_remote_element_removal = this->allow_remote_element_removal();
+      this->allow_remote_element_removal(false);
+
+      this->prepare_for_use();
+
+      this->allow_find_neighbors(old_allow_find_neighbors);
+      this->allow_remote_element_removal(old_allow_remote_element_removal);
+    }
 
   // After the stitching, we may want to clear boundary IDs from element
   // faces that are now internal to the mesh

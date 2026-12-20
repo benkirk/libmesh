@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -35,17 +35,21 @@
 #include <cstddef>
 #include <string>
 #include <memory>
+#include <optional>
+
+#include "libmesh/vector_value.h"
 
 namespace libMesh
 {
-
-// forward declarations
+// Forward declarations
+class BoundaryInfo;
 class Elem;
 class GhostingFunctor;
 class Node;
 class Point;
 class Partitioner;
-class BoundaryInfo;
+class PeriodicBoundary;
+class PeriodicBoundaries;
 
 template <typename T>
 class SparseMatrix;
@@ -56,6 +60,8 @@ enum ElemMappingType : unsigned char;
 template <class MT>
 class MeshInput;
 
+template <typename iterator_type, typename object_type>
+class StoredRange;
 
 /**
  * This is the \p MeshBase class. This class provides all the data necessary
@@ -125,7 +131,7 @@ public:
    * ids).
    *
    * Though this method is non-virtual, its implementation calls the
-   * virtual function \p subclass_locally_equals() to test for
+   * virtual function \p subclass_first_difference_from() to test for
    * equality of subclass-specific data as well.
    */
   bool operator== (const MeshBase & other_mesh) const;
@@ -134,6 +140,14 @@ public:
   {
     return !(*this == other_mesh);
   }
+
+  /**
+   * This behaves like libmesh_assert(*this == other_mesh), but gives
+   * a more useful accounting of the first difference found, if the
+   * assertion fails.
+   */
+  void assert_equal_to (const MeshBase & other_mesh,
+                        std::string_view failure_context) const;
 
   /**
    * This behaves the same as operator==, but only for the local and
@@ -155,7 +169,7 @@ public:
   virtual ~MeshBase ();
 
   /**
-   * A partitioner to use at each prepare_for_use()
+   * A partitioner to use at each partitioning
    */
   virtual std::unique_ptr<Partitioner> & partitioner() { return _partitioner; }
 
@@ -184,7 +198,7 @@ public:
    * No Node is removed from the mesh, however even NodeElem elements
    * are deleted, so the remaining Nodes will be considered "unused"
    * and cleared unless they are reconnected to new elements before
-   * the next \p prepare_for_use()
+   * the next preparation step.
    *
    * This does not affect BoundaryInfo data; any boundary information
    * associated elements should already be cleared.
@@ -192,17 +206,158 @@ public:
   virtual void clear_elems () = 0;
 
   /**
-   * \returns \p true if the mesh has been prepared via a call
-   * to \p prepare_for_use, \p false otherwise.
+   * \returns \p true if the mesh is marked as having undergone all of
+   * the preparation done in a call to \p prepare_for_use, \p false
+   * otherwise.
    */
-  bool is_prepared () const
-  { return _is_prepared; }
+  bool is_prepared () const;
 
   /**
-   * Tells this we have done some operation where we should no longer consider ourself prepared
+   * \returns the \p Preparation structure with details about in what
+   * ways \p this mesh is currently prepared or unprepared.  This
+   * structure may change in the future when cache designs change.
+   */
+  struct Preparation;
+
+  Preparation preparation () const
+  { return _preparation; }
+
+#ifdef LIBMESH_ENABLE_DEPRECATED
+  /**
+   * Tells this we have done some operation where we should no longer
+   * consider ourself prepared.  This is a very coarse setting; it is
+   * generally more efficient to mark finer-grained settings instead.
+   *
+   * This method name is now deprecated, in part to match the less
+   * awkward unset_has_ names of the more fine-grained methods, in
+   * part as a way to prompt older user codes to use the more
+   * fine-grained methods where they can, to speed up the
+   * complete_preparation() calls afterward.
    */
   void set_isnt_prepared()
-  { _is_prepared = false; }
+  { libmesh_deprecated(); _preparation = false; }
+#endif // LIBMESH_ENABLE_DEPRECATED
+
+  /**
+   * Tells this we have done some operation where we should no longer
+   * consider ourself prepared.  This is a very coarse setting; it is
+   * generally more efficient to mark finer-grained settings instead.
+   */
+  void unset_is_prepared();
+
+  /**
+   * Tells this we have done some operation creating unpartitioned
+   * elements.
+   *
+   * User code which adds elements to this mesh must either partition
+   * them too or call this method.
+   */
+  void unset_is_partitioned()
+  { _preparation.is_partitioned = false; }
+
+  /**
+   * Tells this we have done some operation (e.g. adding objects to a
+   * distributed mesh on one processor only) which can lose
+   * synchronization of id counts.
+   *
+   * User code which does distributed additions of nodes or elements
+   * must call either this method or \p update_parallel_id_counts().
+   */
+  void unset_has_synched_id_counts()
+  { _preparation.has_synched_id_counts = false; }
+
+  /**
+   * Tells this we have done some operation (e.g. adding elements
+   * without setting their neighbor pointers, or adding disjoint
+   * neighbor boundary pairs) which requires neighbor pointers to be
+   * determined later.
+   *
+   * User code which adds new elements to this mesh must call this
+   * function or manually set neighbor pointer from and to those
+   * elements.
+   */
+  void unset_has_neighbor_ptrs()
+  { _preparation.has_neighbor_ptrs = false; }
+
+  /**
+   * Tells this we have done some operation (e.g. adding elements with
+   * a new dimension or subdomain value) which may invalidate cached
+   * summaries of element data.
+   *
+   * User code which adds new elements to this mesh must call this
+   * function.
+   */
+  void unset_has_cached_elem_data()
+  { _preparation.has_cached_elem_data = false; }
+
+  /**
+   * Tells this we have done some operation (e.g. refining elements
+   * with interior parents) which requires interior parent pointers to
+   * be found later.
+   *
+   * Most user code will not need to call this method; any user code
+   * that manipulates interior parents or their boundary elements may
+   * be an exception.
+   */
+  void unset_has_interior_parent_ptrs()
+  { _preparation.has_interior_parent_ptrs = false; }
+
+  /**
+   * Tells this we have done some operation (e.g. repartitioning)
+   * which may have left elements as ghosted which on a distributed
+   * mesh should be remote.
+   *
+   * User code should probably never need to use this; we can set it
+   * in Partitioner.  Any user code which manually repartitions
+   * elements on distributed meshes may need to call this manually, in
+   * addition to manually communicating elements with newly-created
+   * ghosting requirements.
+   */
+  void unset_has_removed_remote_elements()
+  { _preparation.has_removed_remote_elements = false; }
+
+  /**
+   * Tells this we have done some operation (e.g. coarsening)
+   * which may have left orphaned nodes in need of removal.
+   *
+   * Most user code should probably never need to use this; we can set
+   * it in MeshRefinement.  User code which deletes elements without
+   * carefully deleting orphaned nodes should call this manually.
+   */
+  void unset_has_removed_orphaned_nodes()
+  { _preparation.has_removed_orphaned_nodes = false; }
+
+  /**
+   * Tells this we have done some operation (e.g. adding or removing
+   * elements) which may require a reinit() of custom ghosting
+   * functors.
+   *
+   * User code which adds or removes elements should call this method.
+   * User code which moves nodes ... should probably call this method,
+   * in case ghosting functors depending on position exist?
+   */
+  void unset_has_reinit_ghosting_functors()
+  { _preparation.has_reinit_ghosting_functors = false; }
+
+  /**
+   * Tells this we have done some operation which may have invalidated
+   * our cached boundary id sets.
+   *
+   * User code which removes elements, or which adds or removes
+   * boundary entries, should call this method.
+   */
+  void unset_has_boundary_id_sets()
+  { _preparation.has_boundary_id_sets = false; }
+
+  /**
+   * Tells this we have done some operation which may have left the
+   * subdomain id to name map inconsistent across processors.
+   *
+   * User code which adds or changes subdomain names should call this
+   * method.
+   */
+  void unset_has_synched_subdomain_name_map()
+  { _preparation.has_synched_subdomain_name_map = false; }
 
   /**
    * \returns \p true if all elements and nodes of the mesh
@@ -250,7 +405,9 @@ public:
    * except for "ghosts" which touch a local element, and deletes
    * all nodes which are not part of a local or ghost element
    */
-  virtual void delete_remote_elements () {}
+  virtual void delete_remote_elements () {
+    _preparation.has_removed_remote_elements = true;
+  }
 
   /**
    * Loops over ghosting functors and calls mesh_reinit()
@@ -279,23 +436,20 @@ public:
    * \returns A const reference to a std::set of element dimensions
    * present in the mesh.
    */
-  const std::set<unsigned char> & elem_dimensions() const
-  { return _elem_dims; }
+  const std::set<unsigned char> & elem_dimensions() const;
 
   /**
    * \returns A const reference to a std::set of element default
    * orders present in the mesh.
    */
-  const std::set<Order> & elem_default_orders() const
-  { return _elem_default_orders; }
+  const std::set<Order> & elem_default_orders() const;
 
   /**
    * \returns The smallest supported_nodal_order() of any element
    * present in the mesh, which is thus the maximum supported nodal
    * order on the mesh as a whole.
    */
-  Order supported_nodal_order() const
-  { return _supported_nodal_order; }
+  Order supported_nodal_order() const;
 
   /**
    * Most of the time you should not need to call this, as the element
@@ -390,16 +544,17 @@ public:
    * higher dimensions is checked.  Also, x-z and y-z planar meshes are
    * considered to have spatial dimension == 3.
    *
-   * The spatial dimension is updated during prepare_for_use() based
+   * The spatial dimension is updated during mesh preparation based
    * on the dimensions of the various elements present in the Mesh,
-   * but is *never automatically decreased* by this function.
+   * but is *never automatically decreased*.
    *
    * For example, if the user calls set_spatial_dimension(2) and then
    * later inserts 3D elements into the mesh,
    * Mesh::spatial_dimension() will return 3 after the next call to
-   * prepare_for_use().  On the other hand, if the user calls
-   * set_spatial_dimension(3) and then inserts only x-aligned 1D
-   * elements into the Mesh, mesh.spatial_dimension() will remain 3.
+   * prepare_for_use() or complete_preparation().  On the other hand,
+   * if the user calls set_spatial_dimension(3) and then inserts only
+   * x-aligned 1D elements into the Mesh, mesh.spatial_dimension()
+   * will remain 3.
    */
   unsigned int spatial_dimension () const;
 
@@ -458,7 +613,7 @@ public:
   /**
    * \returns The next unique id to be used.
    */
-  unique_id_type next_unique_id() { return _next_unique_id; }
+  unique_id_type next_unique_id() const { return _next_unique_id; }
 
   /**
    * Sets the next available unique id to be used.  On a
@@ -706,26 +861,6 @@ public:
    */
   virtual Node * add_node (std::unique_ptr<Node> n) = 0;
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  /**
-   * This method is deprecated. Please use \p add_node instead
-   * Insert \p Node \p n into the Mesh at a location consistent with
-   * n->id(), allocating extra storage if necessary.  Will error
-   * rather than overwriting an existing Node. Only use if you know what
-   * you are doing...
-   */
-  virtual Node * insert_node(Node * n) = 0;
-
-  /**
-   * This method is deprecated. Please use \p add_node instead
-   * Version of insert_node() taking a std::unique_ptr by value. This API is
-   * intended to indicate that ownership of the Node is transferred to the Mesh
-   * when this function is called, and it should play more nicely with the
-   * Node::build() API which has always returned a std::unique_ptr.
-   */
-  virtual Node * insert_node(std::unique_ptr<Node> n) = 0;
-#endif
-
   /**
    * Removes the Node n from the mesh.
    */
@@ -752,7 +887,7 @@ public:
    * To ensure a specific element id, call e->set_id() before adding it;
    * only do this in parallel if you are manually keeping ids consistent.
    *
-   * Users should call MeshBase::prepare_for_use() after elements are
+   * Users should call MeshBase::complete_preparation() after elements are
    * added to and/or deleted from the mesh.
    */
   virtual Elem * add_elem (Elem * e) = 0;
@@ -771,7 +906,7 @@ public:
    * Insert elem \p e to the element array, preserving its id
    * and replacing/deleting any existing element with the same id.
    *
-   * Users should call MeshBase::prepare_for_use() after elements are
+   * Users should call MeshBase::complete_preparation() after elements are
    * added to and/or deleted from the mesh.
    */
   virtual Elem * insert_elem (Elem * e) = 0;
@@ -790,8 +925,8 @@ public:
    * Removes element \p e from the mesh. This method must be
    * implemented in derived classes in such a way that it does not
    * invalidate element iterators.  Users should call
-   * MeshBase::prepare_for_use() after elements are added to and/or
-   * deleted from the mesh.
+   * MeshBase::complete_preparation() after elements are added to
+   * and/or deleted from the mesh.
    *
    * \note Calling this method may produce isolated nodes, i.e. nodes
    * not connected to any element.
@@ -847,18 +982,31 @@ public:
    * After this routine is called all the elements with a \p nullptr neighbor
    * pointer are guaranteed to be on the boundary.  Thus this routine is
    * useful for automatically determining the boundaries of the domain.
-   * If reset_remote_elements is left to false, remote neighbor links are not
-   * reset and searched for in the local mesh.  If reset_current_list is
-   * left as true, then any existing links will be reset before initiating
-   * the algorithm, while honoring the value of the reset_remote_elements
-   * flag.
+   *
+   * If \p reset_remote_elements is left to false, remote neighbor
+   * links are not reset and searched for in the local mesh.
+   *
+   * If \p reset_current_list is left as true, then any existing links
+   * will be reset before initiating the algorithm, while honoring the
+   * value of the \p reset_remote_elements flag.
+   *
+   * If \p assert_valid is left as true, then in dbg mode extensive
+   * consistency checking is performed before returning.
+   *
+   * If \p check_non_remote is set to false, then only sides which
+   * currently have remote neighbor_ptr links are checked for possible
+   * semilocal side-neighbors.  This is intended to handle a corner case
+   * where ancestor neighbors are redistributed to a processor only by
+   * other processors who do not see that neighbor link.
    */
   virtual void find_neighbors (const bool reset_remote_elements = false,
-                               const bool reset_current_list    = true) = 0;
+                               const bool reset_current_list    = true,
+                               const bool assert_valid          = true,
+                               const bool check_non_remote      = true) = 0;
 
   /**
    * Removes any orphaned nodes, nodes not connected to any elements.
-   * Typically done automatically in prepare_for_use
+   * Typically done automatically in a preparation step
    */
   void remove_orphaned_nodes ();
 
@@ -1132,12 +1280,26 @@ public:
                                           const std::vector<T> * default_values = nullptr);
 
   /**
-   * Prepare a newly ecreated (or read) mesh for use.
-   * This involves 4 steps:
-   *  1.) call \p find_neighbors()
-   *  2.) call \p partition()
-   *  3.) call \p renumber_nodes_and_elements()
-   *  4.) call \p cache_elem_data()
+   * Prepare a newly created (or read) mesh for use.
+   * This involves several steps:
+   *  1.) renumbering (if enabled)
+   *  2.) removing any orphaned nodes
+   *  3.) updating parallel id counts
+   *  4.) finding neighbor links
+   *  5.) caching summarized element data
+   *  6.) finding interior parent links
+   *  7.) clearing any old point locator
+   *  8.) calling reinit() on ghosting functors
+   *  9.) repartitioning (if enabled)
+   *  10.) removing any remote elements (if enabled)
+   *  11.) regenerating summarized boundary id sets
+   *
+   * For backwards compatibility, prepare_for_use() performs *all* those
+   * steps, regardless of the official preparation() state of the
+   * mesh.  In codes which have maintained a valid preparation() state
+   * via methods such as unset_has_synched_id_counts(), calling
+   * complete_preparation() will result in a fully-prepared mesh at
+   * less cost.
    *
    * The argument to skip renumbering is now deprecated - to prevent a
    * mesh from being renumbered, set allow_renumbering(false). The argument to skip
@@ -1153,6 +1315,15 @@ public:
   void prepare_for_use (const bool skip_renumber_nodes_and_elements);
 #endif // LIBMESH_ENABLE_DEPRECATED
   void prepare_for_use ();
+
+  /*
+   * Prepare a newly created or modified mesh for use.
+   *
+   * Unlike \p prepare_for_use(), \p complete_preparation() performs
+   * *only* those preparatory steps that have been marked as
+   * necessary in the MeshBase::Preparation state.
+   */
+  void complete_preparation();
 
   /**
    * Call the default partitioner (currently \p metis_partition()).
@@ -1171,10 +1342,11 @@ public:
   virtual void redistribute ();
 
   /**
-   * Recalculate any cached data after elements and nodes have been
+   * Recalculate any cached data (or invalidate any caches that are
+   * computed on the fly) after elements and nodes have been
    * repartitioned.
    */
-  virtual void update_post_partitioning () {}
+  virtual void update_post_partitioning ();
 
   /**
    * If false is passed in then this mesh will no longer be renumbered
@@ -1204,6 +1376,13 @@ public:
   bool allow_find_neighbors() const { return !_skip_find_neighbors; }
 
   /**
+   * If \p false is passed then this mesh will no longer work to detect
+   * interior parents when being prepared for use
+   */
+  void allow_detect_interior_parents(bool allow) { _skip_detect_interior_parents = !allow; }
+  bool allow_detect_interior_parents() const { return !_skip_detect_interior_parents; }
+
+  /**
    * If false is passed in then this mesh will no longer have remote
    * elements deleted when being prepared for use; i.e. even a
    * DistributedMesh will remain (if it is already) serialized.
@@ -1211,6 +1390,22 @@ public:
    */
   void allow_remote_element_removal(bool allow) { _allow_remote_element_removal = allow; }
   bool allow_remote_element_removal() const { return _allow_remote_element_removal; }
+
+  /**
+   * If \p true is passed, then this mesh will no longer require
+   * unique_ids to be unique across the set of all DofObjects. That
+   * is, although no two Elems (resp. Nodes) will share the same
+   * unique_id, a given Elem and Node might share the same unique_id.
+   */
+  void allow_node_and_elem_unique_id_overlap(bool allow) { _allow_node_and_elem_unique_id_overlap = allow; }
+  bool allow_node_and_elem_unique_id_overlap() const { return _allow_node_and_elem_unique_id_overlap; }
+
+  /**
+   * \returns \p true while this mesh redistributes elements to match
+   * new processor ids. During that time a processor may own an
+   * element whose neighbors have not arrived yet.
+   */
+  bool is_redistributing() const { return _is_redistributing; }
 
   /**
    * If true is passed in then the elements on this mesh will no
@@ -1290,11 +1485,15 @@ public:
    * here.
    */
   typedef std::vector<GhostingFunctor *>::const_iterator GhostingFunctorIterator;
+  typedef std::vector<GhostingFunctor *>::iterator NonConstGhostingFunctorIterator;
 
   /**
    * Beginning of range of ghosting functors
    */
   GhostingFunctorIterator ghosting_functors_begin() const
+  { return _ghosting_functors.begin(); }
+
+  NonConstGhostingFunctorIterator ghosting_functors_begin()
   { return _ghosting_functors.begin(); }
 
   /**
@@ -1303,8 +1502,16 @@ public:
   GhostingFunctorIterator ghosting_functors_end() const
   { return _ghosting_functors.end(); }
 
+  NonConstGhostingFunctorIterator ghosting_functors_end()
+  { return _ghosting_functors.end(); }
+
   /**
    * Default ghosting functor
+   *
+   * Periodic constraints on a distributed mesh currently need every
+   * element point neighbor of a periodic vertex and its image.  The
+   * default ghosting functor ghosts those elements, using every set
+   * registered with add_periodic_boundaries().
    */
   GhostingFunctor & default_ghosting() { return *_default_ghosting; }
 
@@ -1391,7 +1598,8 @@ public:
   virtual void read  (const std::string & name,
                       void * mesh_data=nullptr,
                       bool skip_renumber_nodes_and_elements=false,
-                      bool skip_find_neighbors=false) = 0;
+                      bool skip_find_neighbors=false,
+                      bool skip_detect_interior_parents=false) = 0;
   virtual void write (const std::string & name) const = 0;
 
   /**
@@ -1521,12 +1729,32 @@ public:
    */
   virtual void libmesh_assert_valid_parallel_ids() const {}
 
+#ifdef LIBMESH_ENABLE_DEPRECATED
   /**
-   * \returns A writable reference for getting/setting an optional
-   * name for a subdomain.
+   * \deprecated
+   * \returns A writable reference for setting an optional name for a
+   * subdomain.  This method is deprecated; use set_subdomain_name()
+   * instead.
    */
   std::string & subdomain_name(subdomain_id_type id);
+#endif // LIBMESH_ENABLE_DEPRECATED
+
+  /**
+   * \returns A reference for getting an optional name for a
+   * subdomain.
+   */
   const std::string & subdomain_name(subdomain_id_type id) const;
+
+  /**
+   * Sets the \p name for the provided \p id
+   * @param id The subdomain id to set the name for
+   * @param name The subdomain name
+   * @param synchronous Whether this method is being called across all mesh ranks. If this is true,
+   * then we don't have to register this collective container as being out of sync
+   */
+  void set_subdomain_name(subdomain_id_type id,
+                          const std::string & name,
+                          bool synchronous = false);
 
   /**
    * \returns The id of the named subdomain if it exists,
@@ -1692,11 +1920,73 @@ public:
   // solution can be evaluated for all variables of all given DoF maps
   ABSTRACT_NODE_ITERATORS(multi_evaluable_,std::vector<const DofMap *> dof_maps)
 
+  // Technically these define libMesh::MeshBase::*Range, but since
+  // those don't conflict with libMesh::*Range they're as good as
+  // a real forward declaration, which we can't do here.
+  typedef StoredRange<MeshBase::element_iterator,             Elem *>      ElemRange;
+  typedef StoredRange<MeshBase::const_element_iterator, const Elem *> ConstElemRange;
+  typedef StoredRange<MeshBase::node_iterator,             Node *>         NodeRange;
+  typedef StoredRange<MeshBase::const_node_iterator, const Node *>    ConstNodeRange;
+
+  /**
+   * \returns A reference to a cached vector copy of a range of
+   * pointers to all semilocal elements, suitable for threading.
+   */
+  const ElemRange & element_stored_range();
+  const ConstElemRange & element_stored_range() const;
+  const ConstElemRange & const_element_stored_range() const;
+
+  /**
+   * \returns A reference to a cached vector copy of a range of
+   * pointers to all active local elements, suitable for threading.
+   */
+  const ElemRange & active_local_element_stored_range();
+  const ConstElemRange & active_local_element_stored_range() const;
+  const ConstElemRange & const_active_local_element_stored_range() const;
+
+  /**
+   * \returns A reference to a cached vector copy of a range of
+   * pointers to all local elements, suitable for threading.
+   */
+  const ElemRange & local_element_stored_range();
+  const ConstElemRange & local_element_stored_range() const;
+  const ConstElemRange & const_local_element_stored_range() const;
+
+  /**
+   * \returns A reference to a cached vector copy of a range of
+   * pointers to all semilocal nodes, suitable for threading.
+   */
+  const NodeRange & node_stored_range();
+  const ConstNodeRange & node_stored_range() const;
+  const ConstNodeRange & const_node_stored_range() const;
+
+  /**
+   * \returns A reference to a cached vector copy of a range of
+   * pointers to all local nodes, suitable for threading.
+   */
+  const NodeRange & local_node_stored_range();
+  const ConstNodeRange & local_node_stored_range() const;
+  const ConstNodeRange & const_local_node_stored_range() const;
+
+  /**
+   * \returns A reference to a cached vector copy of a range of
+   * pointers to all unpartitioned nodes, suitable for threading.
+   */
+  const NodeRange & unpartitioned_node_stored_range();
+  const ConstNodeRange & unpartitioned_node_stored_range() const;
+  const ConstNodeRange & const_unpartitioned_node_stored_range() const;
+
+  /**
+   * Clears stored ranges, to indicate that the mesh has changed and
+   * they should be regenerated when next needed.
+   */
+  void clear_stored_ranges();
+
   /**
    * \returns A writable reference to the whole subdomain name map
    */
   std::map<subdomain_id_type, std::string> & set_subdomain_name_map ()
-  { return _block_id_to_name; }
+  { this->unset_has_synched_subdomain_name_map(); return _block_id_to_name; }
   const std::map<subdomain_id_type, std::string> & get_subdomain_name_map () const
   { return _block_id_to_name; }
 
@@ -1704,14 +1994,23 @@ public:
   typedef std::map<const Node *, constraint_rows_mapped_type> constraint_rows_type;
 
   /**
-   * Constraint rows accessors
+   * Constraint rows accessors.
    */
+#ifdef LIBMESH_ENABLE_DEPRECATED
   constraint_rows_type & get_constraint_rows()
-  { return _constraint_rows; }
+  { libmesh_deprecated(); return _constraint_rows; }
+#endif
 
   const constraint_rows_type & get_constraint_rows() const
   { return _constraint_rows; }
 
+  constraint_rows_type & set_constraint_rows()
+  { _preparation.has_cached_elem_data = false; return _constraint_rows; }
+
+  /**
+   * Returns how many total constraint rows we have.  This is cached data,
+   * so it can be called from individual ranks.
+   */
   dof_id_type n_constraint_rows() const;
 
   /**
@@ -1788,6 +2087,17 @@ public:
   void cache_elem_data();
 
   /**
+   * libMesh often expects all processors to know about names of all
+   * subdomain ids, but distributed mesh generators may only know
+   * about part of a mesh when creating names.  This method can
+   * synchronize the subdomain id to name map across processors,
+   * assuming no conflicts exist.  It is called automatically during
+   * complete_preparation() unless the map is already known to be
+   * synchronized.
+   */
+  void sync_subdomain_name_map();
+
+  /**
    * Search the mesh for elements that have a neighboring element
    * of dim+1 and set that element as the interior parent
    */
@@ -1817,9 +2127,117 @@ public:
    * should contain all the subdomain ids across processors. Relies on the mesh
    * being prepared
    */
-  const std::set<subdomain_id_type> & get_mesh_subdomains() const
-  { libmesh_assert(this->is_prepared()); return _mesh_subdomains; }
+  const std::set<subdomain_id_type> & get_mesh_subdomains() const;
 
+#ifdef LIBMESH_ENABLE_PERIODIC
+  /**
+   * Register a pair of boundaries as disjoint neighbor boundary pairs.
+   */
+  void add_disjoint_neighbor_boundary_pairs(const boundary_id_type b1,
+                                   const boundary_id_type b2,
+                                   const RealVectorValue & translation);
+
+  PeriodicBoundaries * get_disjoint_neighbor_boundary_pairs();
+
+  const PeriodicBoundaries * get_disjoint_neighbor_boundary_pairs() const;
+
+  void remove_disjoint_boundary_pair(const boundary_id_type b1,
+                                     const boundary_id_type b2);
+
+  /**
+   * Registers a set of periodic boundaries, e.g. a DofMap's.  The
+   * caller keeps ownership of \p periodic_bcs and must remove the
+   * set from the mesh before the set is destroyed.  The caller should
+   * call \p invalidate_periodic_boundary_sets() after it changes the
+   * contents of the set.
+   */
+  void add_periodic_boundaries(const PeriodicBoundaries & periodic_bcs);
+
+  /**
+   * Removes a periodic boundary set registered with
+   * add_periodic_boundaries().
+   */
+  void remove_periodic_boundaries(const PeriodicBoundaries & periodic_bcs);
+
+  /**
+   * Marks \p _reduced_periodic_boundary_sets as out of date. Call
+   * this after the contents of a registered set change.
+   */
+  void invalidate_periodic_boundary_sets()
+  { _reduced_periodic_boundary_sets.reset(); }
+
+  /**
+   * \returns The sets registered with \p add_periodic_boundaries(),
+   * reduced by \p PeriodicBoundaries::remove_redundant_sets(), recorded
+   * in the cache data member \p _reduced_periodic_boundary_sets.
+   *
+   * The list is rebuilt after it is invalidated.  The rebuild is not
+   * thread-safe, so the first call after a change must happen outside
+   * of threaded code.
+   */
+  const std::vector<const PeriodicBoundaries *> & periodic_boundary_sets() const;
+#endif
+
+  /**
+   * Flags indicating in what ways a mesh has been prepared for use.
+   */
+  struct Preparation
+  {
+    /**
+     * Constructor. Initializes all flags to false.
+     */
+    Preparation();
+
+    /**
+     * Returns true iff all the flags are true.
+     */
+    explicit operator bool() const;
+
+    /**
+     * Set all flags to the "set_all" value.
+     */
+    Preparation & operator= (bool set_all);
+
+    /**
+     * Two Preparation objects are equivalent iff all the flags match,
+     * regardless of the true/false status of any given flag.
+     */
+    bool operator== (const Preparation & other) const;
+    bool operator!= (const Preparation & other) const;
+
+    // Assert that a Preparation object is identical across processors
+    void libmesh_assert_consistent (const Parallel::Communicator & libmesh_dbg_var(comm));
+
+    bool is_partitioned;
+    bool has_synched_id_counts;
+    bool has_neighbor_ptrs;
+    bool has_cached_elem_data;
+    bool has_interior_parent_ptrs;
+    bool has_removed_remote_elements;
+    bool has_removed_orphaned_nodes;
+    bool has_boundary_id_sets;
+    bool has_reinit_ghosting_functors;
+    bool has_synched_subdomain_name_map;
+  };
+
+protected:
+
+#ifdef LIBMESH_ENABLE_PERIODIC
+  /// @brief The disjoint neighbor boundary id pairs.
+  std::unique_ptr<PeriodicBoundaries> _disjoint_neighbor_boundary_pairs;
+
+  /**
+   * The periodic boundary sets registered with add_periodic_boundaries().
+   */
+  std::vector<const PeriodicBoundaries *> _periodic_boundary_sets;
+
+  /**
+   * \p _periodic_boundary_sets reduced by
+   * PeriodicBoundaries::remove_redundant_sets(), built on demand by
+   * \p periodic_boundary_sets().  It has no value when it is out of date.
+   */
+  mutable std::optional<std::vector<const PeriodicBoundaries *>> _reduced_periodic_boundary_sets;
+#endif
 
   /**
    * This class holds the boundary information.  It can store nodes, edges,
@@ -1830,13 +2248,8 @@ public:
    * be removed in future libMesh versions.  Use the \p get_boundary_info()
    * accessor instead.
    */
-#ifndef LIBMESH_ENABLE_DEPRECATED
-protected:
-#endif
   std::unique_ptr<BoundaryInfo> boundary_info;
 
-
-protected:
   /**
    * Moves any superclass data (e.g. GhostingFunctors that might rely
    * on element and nodal data (which is managed by subclasses!)
@@ -1856,14 +2269,28 @@ protected:
   /**
    * Shim to allow operator == (&) to behave like a virtual function
    * without having to be one.
+   *
+   * \returns a string describing the first difference found when
+   * comparing subclass-specific data between \p this and \p
+   * other_mesh, or an empty string if no differences are found.
    */
-  virtual bool subclass_locally_equals (const MeshBase & other_mesh) const = 0;
+  virtual std::string_view subclass_first_difference_from (const MeshBase & other_mesh) const = 0;
 
   /**
    * Tests for equality of all elements and nodes in the mesh.  Helper
    * function for subclass_equals() in unstructured mesh subclasses.
    */
   bool nodes_and_elements_equal(const MeshBase & other_mesh) const;
+
+  /**
+   * \returns A string describing the first difference found on this
+   * rank, in either \p MeshBase data or subclass-specific data,
+   * between \p this and \p other_mesh, or an empty string if no
+   * differences are found.  Used by \p operator== to determine whether
+   * differences exist, and by \p assert_equal_to to give debugging
+   * feedback.
+   */
+  std::string_view first_difference_from(const MeshBase & other_mesh) const;
 
   /**
    * \returns A writable reference to the number of partitions.
@@ -1897,9 +2324,104 @@ protected:
   unsigned char _default_mapping_data;
 
   /**
-   * Flag indicating if the mesh has been prepared for use.
+   * Flags indicating in what ways \p this mesh has been prepared.
    */
-  bool _is_prepared;
+  Preparation _preparation;
+
+  /**
+   * A cached \p ElemRange for threaded mutation of all semilocal
+   * elements of this mesh.
+   *
+   * This will not actually be built unless needed.  We do need this
+   * to be mutable so that we can build it on the fly if a const elem
+   * range (using it) is requested
+   */
+  mutable std::unique_ptr<ElemRange> _element_stored_range;
+
+  /**
+   * A shim to _element_stored_range
+   */
+  mutable std::unique_ptr<ConstElemRange> _const_element_stored_range;
+
+  /**
+   * A cached \p ElemRange for threaded calculation on all active
+   * local elements of this mesh.
+   *
+   * This will not actually be built unless needed.  We do need this
+   * to be mutable so that we can build it on the fly if a const elem
+   * range (using it) is requested
+   */
+  mutable std::unique_ptr<ElemRange>
+    _active_local_element_stored_range;
+
+  /**
+   * A shim to _active_local_element_stored_range
+   */
+  mutable std::unique_ptr<ConstElemRange>
+    _const_active_local_element_stored_range;
+
+  /**
+   * A cached \p ElemRange for threaded calculation on all
+   * local elements of this mesh.
+   *
+   * This will not actually be built unless needed.  We do need this
+   * to be mutable so that we can build it on the fly if a const elem
+   * range (using it) is requested
+   */
+  mutable std::unique_ptr<ElemRange>
+    _local_element_stored_range;
+
+  /**
+   * A shim to _local_element_stored_range
+   */
+  mutable std::unique_ptr<ConstElemRange>
+    _const_local_element_stored_range;
+
+  /**
+   * A cached \p NodeRange for threaded mutation of all semilocal
+   * nodes of this mesh, or (via a temporary shim) for read-only
+   * iteration over all nodes.
+   *
+   * This will not actually be built unless needed.  We do need this
+   * to be mutable so that we can build it on the fly if a const node
+   * range (using it) is requested
+   */
+  mutable std::unique_ptr<NodeRange> _node_stored_range;
+
+  /**
+   * A shim to _node_stored_range
+   */
+  mutable std::unique_ptr<ConstNodeRange> _const_node_stored_range;
+
+  /**
+   * A cached \p NodeRange for threaded mutation of all local
+   * nodes of this mesh.
+   *
+   * This will not actually be built unless needed.  We do need this
+   * to be mutable so that we can build it on the fly if a const node
+   * range (using it) is requested
+   */
+  mutable std::unique_ptr<NodeRange> _local_node_stored_range;
+
+  /**
+   * A shim to _local_node_stored_range
+   */
+  mutable std::unique_ptr<ConstNodeRange> _const_local_node_stored_range;
+
+  /**
+   * A cached \p NodeRange for threaded mutation of all unpartitioned
+   * nodes of this mesh.
+   *
+   * This will not actually be built unless needed.  We do need this
+   * to be mutable so that we can build it on the fly if a const node
+   * range (using it) is requested
+   */
+  mutable std::unique_ptr<NodeRange> _unpartitioned_node_stored_range;
+
+  /**
+   * A shim to _unpartitioned_node_stored_range
+   */
+  mutable std::unique_ptr<ConstNodeRange> _const_unpartitioned_node_stored_range;
 
   /**
    * A \p PointLocator class for this mesh.
@@ -1961,12 +2483,36 @@ protected:
   bool _skip_find_neighbors;
 
   /**
+   * If this is \p true then we will skip \p detect_interior_parents in \p prepare_for_use
+   */
+  bool _skip_detect_interior_parents;
+
+  /**
    * If this is false then even on DistributedMesh remote elements
    * will not be deleted during mesh preparation.
    *
    * This is true by default.
    */
   bool _allow_remote_element_removal;
+
+  /**
+   * The Exodus reader (and potentially other readers in the future?)
+   * now supports setting Node and Elem unique_ids based on values
+   * from within the Exodus file itself, rather than generating them
+   * automatically in LibMesh. In this case, the unique_ids will not
+   * necessarily be unique across the set of all _DofObjects_,
+   * although they should still be unique within the individual sets
+   * of Elems and Nodes. The reader can therefore set this Mesh flag
+   * (which defaults to false) to indicate we should be less strict
+   * when checking the "uniqueness" of unique_ids.
+   */
+  bool _allow_node_and_elem_unique_id_overlap;
+
+  /**
+   * True while \p MeshCommunication::redistribute() moves elements
+   * to match new processor ids.
+   */
+  bool _is_redistributing;
 
   /**
    * This structure maintains the mapping of named blocks
@@ -2108,6 +2654,13 @@ protected:
   // _constraint_rows[constrained_node][i].second is that node's
   // constraint coefficient.
   constraint_rows_type _constraint_rows;
+
+  dof_id_type _n_constraint_rows;
+
+  /**
+   * Helper function for subclasses to use to set _n_constraint_rows
+   */
+  dof_id_type count_constraint_rows();
 
   /**
    * If nonzero, we will call PointLocatorBase::set_close_to_point_tol()
@@ -2291,6 +2844,58 @@ MeshBase::const_node_iterator : MeshBase::const_node_filter_iter
   const_node_iterator (const MeshBase::node_iterator & rhs) :
     const_node_filter_iter(rhs) {}
 };
+
+
+// ------------------------------------------------------------
+// Elem class member functions
+inline
+const std::set<unsigned char> & MeshBase::elem_dimensions() const
+{
+  libmesh_assert(_preparation.has_cached_elem_data);
+  return _elem_dims;
+}
+
+
+inline
+const std::set<Order> & MeshBase::elem_default_orders() const
+{
+  libmesh_assert(_preparation.has_cached_elem_data);
+  return _elem_default_orders;
+}
+
+
+inline
+Order MeshBase::supported_nodal_order() const
+{
+  libmesh_assert(_preparation.has_cached_elem_data);
+  return _supported_nodal_order;
+}
+
+
+inline
+const std::set<subdomain_id_type> & MeshBase::get_mesh_subdomains() const
+{
+  libmesh_assert(_preparation.has_cached_elem_data);
+  return _mesh_subdomains;
+}
+
+
+inline
+unsigned int MeshBase::spatial_dimension () const
+{
+  libmesh_assert(_preparation.has_cached_elem_data);
+
+  return cast_int<unsigned int>(_spatial_dimension);
+}
+
+
+inline
+dof_id_type MeshBase::n_constraint_rows () const
+{
+  libmesh_assert(_preparation.has_synched_id_counts);
+
+  return _n_constraint_rows;
+}
 
 
 template <typename T>

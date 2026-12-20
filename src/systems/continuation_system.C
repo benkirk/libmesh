@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -70,7 +70,7 @@ ContinuationSystem::ContinuationSystem (EquationSystems & es,
   else
     linear_solver->init();
 
-  linear_solver->init_names(*this);
+  linear_solver->init_systems(*this);
 }
 
 
@@ -358,6 +358,12 @@ void ContinuationSystem::initialize_tangent()
 // our custom Newton iterations and perform most of the solves.
 void ContinuationSystem::continuation_solve()
 {
+  // The continuation solves below update full vectors without enforcing constraints, and they do
+  // not attach the static condensation preconditioner
+  if (this->has_static_condensation() || this->has_constraint_elimination())
+    libmesh_not_implemented_msg(
+        "ContinuationSystem does not support static condensation nor constraint elimination");
+
   // Be sure the user has set the continuation parameter pointer
   libmesh_error_msg_if(!continuation_parameter,
                        "You must set the continuation_parameter pointer "

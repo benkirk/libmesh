@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -22,6 +22,7 @@
 
 // Local includes
 #include "libmesh/libmesh_common.h"
+#include "libmesh/libmesh_device.h"
 #include "libmesh/compare_types.h"
 #include "libmesh/tensor_tools.h"
 #include "libmesh/int_range.h"
@@ -88,13 +89,13 @@ protected:
    */
   template <typename Scalar1, typename Scalar2, typename Scalar3>
   TypeVector (typename
-              boostcopy::enable_if_c<ScalarTraits<Scalar1>::value,
+              std::enable_if<ScalarTraits<Scalar1>::value,
               const Scalar1>::type & x,
               typename
-              boostcopy::enable_if_c<ScalarTraits<Scalar2>::value,
+              std::enable_if<ScalarTraits<Scalar2>::value,
               const Scalar2>::type & y=0,
               typename
-              boostcopy::enable_if_c<ScalarTraits<Scalar3>::value,
+              std::enable_if<ScalarTraits<Scalar3>::value,
               const Scalar3>::type & z=0);
 
   /**
@@ -106,7 +107,7 @@ protected:
   template <typename Scalar>
   TypeVector (const Scalar & x,
               typename
-              boostcopy::enable_if_c<ScalarTraits<Scalar>::value,
+              std::enable_if<ScalarTraits<Scalar>::value,
               const Scalar>::type * sfinae = nullptr);
 
 public:
@@ -141,13 +142,15 @@ public:
    * Assign to this vector without creating a temporary.
    */
   template <typename T2>
+  LIBMESH_DEVICE_INLINE
   void assign (const TypeVector<T2> &);
 
   /**
    * Assignment-from-scalar operator.  Used only to zero out vectors.
    */
   template <typename Scalar>
-  typename boostcopy::enable_if_c<
+  LIBMESH_DEVICE_INLINE
+  typename std::enable_if<
     ScalarTraits<Scalar>::value,
     TypeVector &>::type
   operator = (const Scalar & libmesh_dbg_var(p))
@@ -157,12 +160,14 @@ public:
    * \returns A const reference to the \f$ i^{th} \f$ entry of the vector.
    */
   const T & operator () (const unsigned int i) const;
+  LIBMESH_DEVICE_INLINE
   const T & slice (const unsigned int i) const { return (*this)(i); }
 
   /**
    * \returns A writable reference to the \f$ i^{th} \f$ entry of the vector.
    */
   T & operator () (const unsigned int i);
+  LIBMESH_DEVICE_INLINE
   T & slice (const unsigned int i) { return (*this)(i); }
 
   /**
@@ -192,6 +197,7 @@ public:
    * Add a scaled value to this vector without creating a temporary.
    */
   template <typename T2>
+  LIBMESH_DEVICE_INLINE
   void add_scaled (const TypeVector<T2> &, const T &);
 
   /**
@@ -222,6 +228,7 @@ public:
    * temporary.
    */
   template <typename T2>
+  LIBMESH_DEVICE_INLINE
   void subtract_scaled (const TypeVector<T2> &, const T &);
 
   /**
@@ -235,7 +242,7 @@ public:
    * \returns A copy of the result, this vector is unchanged.
    */
   template <typename Scalar>
-  typename boostcopy::enable_if_c<
+  typename std::enable_if<
     ScalarTraits<Scalar>::value,
     TypeVector<typename CompareTypes<T, Scalar>::supertype>>::type
   operator * (const Scalar &) const;
@@ -253,7 +260,7 @@ public:
    * \returns A copy of the result, this vector is unchanged.
    */
   template <typename Scalar>
-  typename boostcopy::enable_if_c<
+  typename std::enable_if<
     ScalarTraits<Scalar>::value,
     TypeVector<typename CompareTypes<T, Scalar>::supertype>>::type
   operator / (const Scalar &) const;
@@ -279,6 +286,7 @@ public:
    * \returns The result of TypeVector::operator*().
    */
   template <typename T2>
+  LIBMESH_DEVICE_INLINE
   typename CompareTypes<T, T2>::supertype
   contract (const TypeVector<T2> &) const;
 
@@ -292,33 +300,37 @@ public:
   /**
    * \returns A unit vector in the direction of *this.
    */
+  LIBMESH_DEVICE_INLINE
   TypeVector<T> unit() const;
 
   /**
    * \returns The magnitude of the vector, i.e. the square-root of the
    * sum of the elements squared.
    */
-  auto norm() const -> decltype(std::norm(T()));
+  auto norm() const;
 
   /**
    * \returns The magnitude of the vector squared, i.e. the sum of the
    * element magnitudes squared.
    */
-  auto norm_sq() const -> decltype(std::norm(T()));
+  auto norm_sq() const;
 
   /**
    * \returns The L1 norm of the vector
    */
+  LIBMESH_DEVICE_INLINE
   auto l1_norm() const;
 
   /**
    * \returns True if all values in the vector are zero
    */
+  LIBMESH_DEVICE_INLINE
   bool is_zero() const;
 
   /**
    * Set all entries of the vector to 0.
    */
+  LIBMESH_DEVICE_INLINE
   void zero();
 
   /**
@@ -342,11 +354,13 @@ public:
    * \note For floating point types T, the function \p absolute_fuzzy_equals()
    * may be a more appropriate choice.
    */
+  LIBMESH_DEVICE_INLINE
   bool operator == (const TypeVector<T> & rhs) const;
 
   /**
    * \returns !(*this == rhs)
    */
+  LIBMESH_DEVICE_INLINE
   bool operator != (const TypeVector<T> & rhs) const;
 
   /**
@@ -425,7 +439,7 @@ protected:
 // Inline functions
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 TypeVector<T>::TypeVector ()
 {
   _coords[0] = {};
@@ -442,7 +456,7 @@ TypeVector<T>::TypeVector ()
 
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 TypeVector<T>::TypeVector (const T & x,
                            const T & y,
                            const T & z)
@@ -467,15 +481,15 @@ TypeVector<T>::TypeVector (const T & x,
 
 template <typename T>
 template <typename Scalar1, typename Scalar2, typename Scalar3>
-inline
+LIBMESH_DEVICE_INLINE
 TypeVector<T>::TypeVector (typename
-                           boostcopy::enable_if_c<ScalarTraits<Scalar1>::value,
+                           std::enable_if<ScalarTraits<Scalar1>::value,
                            const Scalar1>::type & x,
                            typename
-                           boostcopy::enable_if_c<ScalarTraits<Scalar2>::value,
+                           std::enable_if<ScalarTraits<Scalar2>::value,
                            const Scalar2>::type & y,
                            typename
-                           boostcopy::enable_if_c<ScalarTraits<Scalar3>::value,
+                           std::enable_if<ScalarTraits<Scalar3>::value,
                            const Scalar3>::type & z)
 {
   _coords[0] = x;
@@ -497,10 +511,10 @@ TypeVector<T>::TypeVector (typename
 
 template <typename T>
 template <typename Scalar>
-inline
+LIBMESH_DEVICE_INLINE
 TypeVector<T>::TypeVector (const Scalar & x,
                            typename
-                           boostcopy::enable_if_c<ScalarTraits<Scalar>::value,
+                           std::enable_if<ScalarTraits<Scalar>::value,
                            const Scalar>::type * /*sfinae*/)
 {
   _coords[0] = x;
@@ -518,7 +532,7 @@ TypeVector<T>::TypeVector (const Scalar & x,
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 TypeVector<T>::TypeVector (const TypeVector<T2> & p)
 {
   // copy the nodes from vector p to me
@@ -530,7 +544,7 @@ TypeVector<T>::TypeVector (const TypeVector<T2> & p)
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 void TypeVector<T>::assign (const TypeVector<T2> & p)
 {
   for (unsigned int i=0; i<LIBMESH_DIM; i++)
@@ -540,7 +554,7 @@ void TypeVector<T>::assign (const TypeVector<T2> & p)
 
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 const T & TypeVector<T>::operator () (const unsigned int i) const
 {
   libmesh_assert_less (i, LIBMESH_DIM);
@@ -551,7 +565,7 @@ const T & TypeVector<T>::operator () (const unsigned int i) const
 
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 T & TypeVector<T>::operator () (const unsigned int i)
 {
   libmesh_assert_less (i, LIBMESH_DIM);
@@ -563,7 +577,7 @@ T & TypeVector<T>::operator () (const unsigned int i)
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 TypeVector<typename CompareTypes<T, T2>::supertype>
 TypeVector<T>::operator + (const TypeVector<T2> & p) const
 {
@@ -589,7 +603,7 @@ TypeVector<T>::operator + (const TypeVector<T2> & p) const
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 const TypeVector<T> & TypeVector<T>::operator += (const TypeVector<T2> & p)
 {
   this->add (p);
@@ -601,7 +615,7 @@ const TypeVector<T> & TypeVector<T>::operator += (const TypeVector<T2> & p)
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 void TypeVector<T>::add (const TypeVector<T2> & p)
 {
 #if LIBMESH_DIM == 1
@@ -625,7 +639,7 @@ void TypeVector<T>::add (const TypeVector<T2> & p)
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 void TypeVector<T>::add_scaled (const TypeVector<T2> & p, const T & factor)
 {
 #if LIBMESH_DIM == 1
@@ -649,7 +663,7 @@ void TypeVector<T>::add_scaled (const TypeVector<T2> & p, const T & factor)
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 TypeVector<typename CompareTypes<T, T2>::supertype>
 TypeVector<T>::operator - (const TypeVector<T2> & p) const
 {
@@ -676,7 +690,7 @@ TypeVector<T>::operator - (const TypeVector<T2> & p) const
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 const TypeVector<T> & TypeVector<T>::operator -= (const TypeVector<T2> & p)
 {
   this->subtract (p);
@@ -688,7 +702,7 @@ const TypeVector<T> & TypeVector<T>::operator -= (const TypeVector<T2> & p)
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 void TypeVector<T>::subtract (const TypeVector<T2> & p)
 {
   for (unsigned int i=0; i<LIBMESH_DIM; i++)
@@ -699,7 +713,7 @@ void TypeVector<T>::subtract (const TypeVector<T2> & p)
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 void TypeVector<T>::subtract_scaled (const TypeVector<T2> & p, const T & factor)
 {
   for (unsigned int i=0; i<LIBMESH_DIM; i++)
@@ -709,7 +723,7 @@ void TypeVector<T>::subtract_scaled (const TypeVector<T2> & p, const T & factor)
 
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 TypeVector<T> TypeVector<T>::operator - () const
 {
 
@@ -734,8 +748,8 @@ TypeVector<T> TypeVector<T>::operator - () const
 
 template <typename T>
 template <typename Scalar>
-inline
-typename boostcopy::enable_if_c<
+LIBMESH_DEVICE_INLINE
+typename std::enable_if<
   ScalarTraits<Scalar>::value,
   TypeVector<typename CompareTypes<T, Scalar>::supertype>>::type
 TypeVector<T>::operator * (const Scalar & factor) const
@@ -761,8 +775,8 @@ TypeVector<T>::operator * (const Scalar & factor) const
 
 
 template <typename T, typename Scalar>
-inline
-typename boostcopy::enable_if_c<
+LIBMESH_DEVICE_INLINE
+typename std::enable_if<
   ScalarTraits<Scalar>::value,
   TypeVector<typename CompareTypes<T, Scalar>::supertype>>::type
 operator * (const Scalar & factor,
@@ -774,7 +788,7 @@ operator * (const Scalar & factor,
 
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 const TypeVector<T> & TypeVector<T>::operator *= (const T & factor)
 {
 #if LIBMESH_DIM == 1
@@ -799,15 +813,16 @@ const TypeVector<T> & TypeVector<T>::operator *= (const T & factor)
 
 template <typename T>
 template <typename Scalar>
-inline
-typename boostcopy::enable_if_c<
+LIBMESH_DEVICE_INLINE
+typename std::enable_if<
   ScalarTraits<Scalar>::value,
   TypeVector<typename CompareTypes<T, Scalar>::supertype>>::type
 TypeVector<T>::operator / (const Scalar & factor) const
 {
-  libmesh_assert_not_equal_to (factor, static_cast<T>(0.));
-
   typedef typename CompareTypes<T, Scalar>::supertype TS;
+
+  libmesh_assert_not_equal_to (static_cast<TS>(factor),
+                               static_cast<TS>(0.));
 
 #if LIBMESH_DIM == 1
   return TypeVector<TS>(_coords[0]/factor);
@@ -830,7 +845,7 @@ TypeVector<T>::operator / (const Scalar & factor) const
 
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 const TypeVector<T> &
 TypeVector<T>::operator /= (const T & factor)
 {
@@ -847,7 +862,7 @@ TypeVector<T>::operator /= (const T & factor)
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 typename CompareTypes<T, T2>::supertype
 TypeVector<T>::operator * (const TypeVector<T2> & p) const
 {
@@ -869,7 +884,7 @@ TypeVector<T>::operator * (const TypeVector<T2> & p) const
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 typename CompareTypes<T, T2>::supertype
 TypeVector<T>::contract(const TypeVector<T2> & p) const
 {
@@ -880,6 +895,7 @@ TypeVector<T>::contract(const TypeVector<T2> & p) const
 
 template <typename T>
 template <typename T2>
+LIBMESH_DEVICE_INLINE
 TypeVector<typename CompareTypes<T, T2>::supertype>
 TypeVector<T>::cross(const TypeVector<T2> & p) const
 {
@@ -903,16 +919,28 @@ TypeVector<T>::cross(const TypeVector<T2> & p) const
 
 
 template <typename T>
-inline
-auto TypeVector<T>::norm() const -> decltype(std::norm(T()))
+LIBMESH_DEVICE_INLINE
+auto TypeVector<T>::norm() const
 {
-  return std::sqrt(this->norm_sq());
+  using portable_math::sqrt;
+
+  // The norm is not differentiable at the origin: the directional
+  // derivative there depends on the direction of approach, so there is no
+  // well-defined gradient, and computing sqrt(norm_sq()) directly would
+  // divide by zero in the derivative terms of AD types. We return a zero
+  // derivative in this case, consistent with the MetaPhysicL convention for
+  // other functions with the same kind of non-differentiable point (e.g.
+  // abs()).
+  if (this->is_zero())
+    return decltype(sqrt(this->norm_sq())){};
+
+  return sqrt(this->norm_sq());
 }
 
 
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 void TypeVector<T>::zero()
 {
   for (unsigned int i=0; i<LIBMESH_DIM; i++)
@@ -922,8 +950,8 @@ void TypeVector<T>::zero()
 
 
 template <typename T>
-inline
-auto TypeVector<T>::norm_sq() const -> decltype(std::norm(T()))
+LIBMESH_DEVICE_INLINE
+auto TypeVector<T>::norm_sq() const
 {
 #if LIBMESH_DIM == 1
   return (TensorTools::norm_sq(_coords[0]));
@@ -941,9 +969,50 @@ auto TypeVector<T>::norm_sq() const -> decltype(std::norm(T()))
 #endif
 }
 
+// float, double, and long double have no derivatives to regularize, and
+// sqrt(0) is already exactly 0 for them, so skip the zero check in the
+// generic norm() above for these scalar types to avoid the extra branch in
+// the common case.
+template <>
+LIBMESH_DEVICE_INLINE
+auto TypeVector<float>::norm() const
+{
+  using portable_math::sqrt;
+  return sqrt(this->norm_sq());
+}
+
+template <>
+LIBMESH_DEVICE_INLINE
+auto TypeVector<double>::norm() const
+{
+  using portable_math::sqrt;
+  return sqrt(this->norm_sq());
+}
+
+template <>
+LIBMESH_DEVICE_INLINE
+auto TypeVector<long double>::norm() const
+{
+  using portable_math::sqrt;
+  return sqrt(this->norm_sq());
+}
+
+#ifdef LIBMESH_DEFAULT_QUADRUPLE_PRECISION
+// In quadruple precision builds Real is a distinct type from float, double,
+// and long double, so it needs its own specialization to get the same
+// unbranched treatment as the other scalar types above.
+template <>
+LIBMESH_DEVICE_INLINE
+auto TypeVector<Real>::norm() const
+{
+  using portable_math::sqrt;
+  return sqrt(this->norm_sq());
+}
+#endif
+
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 bool TypeVector<T>::is_zero() const
 {
   for (const auto & val : _coords)
@@ -957,12 +1026,14 @@ auto
 TypeVector<bool>::l1_norm() const;
 
 template <typename T>
+LIBMESH_DEVICE_INLINE
 auto
 TypeVector<T>::l1_norm() const
 {
-  decltype(std::abs(T())) ret{};
+  using portable_math::abs;
+  decltype(abs(T())) ret{};
   for (const auto i : make_range(libmesh_dim))
-    ret += std::abs(_coords[i]);
+    ret += abs(_coords[i]);
 
   return ret;
 }
@@ -986,7 +1057,7 @@ bool TypeVector<T>::relative_fuzzy_equals(const TypeVector<T> & rhs, Real tol) c
 
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 bool TypeVector<T>::operator == (const TypeVector<T> & rhs) const
 {
 #if LIBMESH_DIM == 1
@@ -1008,7 +1079,7 @@ bool TypeVector<T>::operator == (const TypeVector<T> & rhs) const
 
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 bool TypeVector<T>::operator != (const TypeVector<T> & rhs) const
 {
   return (!(*this == rhs));
@@ -1025,7 +1096,7 @@ bool TypeVector<T>::operator != (const TypeVector<T> & rhs) const
 // [b0, b1, b2]
 // [c0, c1, c2]
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 T triple_product(const TypeVector<T> & a,
                  const TypeVector<T> & b,
                  const TypeVector<T> & c)
@@ -1047,11 +1118,13 @@ T triple_product(const TypeVector<T> & a,
 // to be positive if the vectors are obey the right-hand rule, or
 // negative for a left-hand orientation.
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 T solid_angle(const TypeVector<T> & v01,
               const TypeVector<T> & v02,
               const TypeVector<T> & v03)
 {
+  using portable_math::atan;
+
   const Real norm01 = v01.norm(),
              norm02 = v02.norm(),
              norm03 = v03.norm();
@@ -1060,9 +1133,40 @@ T solid_angle(const TypeVector<T> & v01,
     ((v01*v02)*norm03 + (v01*v03)*norm02 + (v02*v03)*norm01 +
      norm01*norm02*norm03);
 
-  return Real(2)*std::atan(tan_half_angle);
+  return Real(2)*atan(tan_half_angle);
 }
 
+
+
+// Compute the (possibly 3D) circumcenter of three non-collinear points
+//
+// If perfectly collinear points are provided, this algorithm computes
+// NaN.  If near-collinear points are provided, the algorithm may be
+// numerically unstable.
+template <typename T>
+inline
+TypeVector<T> circumcenter(const TypeVector<T> & p0,
+                           const TypeVector<T> & p1,
+                           const TypeVector<T> & p2)
+{
+  // smallest subchords in Edge3 order, but this works for any order
+  const TypeVector<T> e02 = p2 - p0;
+  const TypeVector<T> e21 = p1 - p2;
+
+  const TypeVector<T> scaled_vec = e02.norm_sq()*e21 + e21.norm_sq()*e02;
+#if LIBMESH_DIM == 3
+  const TypeVector<T> numerator =
+    (e02.cross(e21)).cross(scaled_vec);
+#else
+  const T e02_cross_e21_z = e02(0)*e21(1)-e02(1)*e21(0);
+  const TypeVector<T> numerator {-e02_cross_e21_z*scaled_vec(1),
+                         e02_cross_e21_z*scaled_vec(0)};
+#endif
+  const TypeVector<T> e2C =
+    numerator*T(0.5)/cross_norm_sq(e02,e21);
+
+  return p2 + e2C;
+}
 
 
 
@@ -1071,7 +1175,7 @@ T solid_angle(const TypeVector<T> & v01,
  * calling b.cross(c).norm_sq().
  */
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 T cross_norm_sq(const TypeVector<T> & b,
                 const TypeVector<T> & c)
 {
@@ -1092,15 +1196,16 @@ T cross_norm_sq(const TypeVector<T> & b,
  * Calls cross_norm_sq() and takes the square root of the result.
  */
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 T cross_norm(const TypeVector<T> & b,
              const TypeVector<T> & c)
 {
-  return std::sqrt(cross_norm_sq(b,c));
+  using portable_math::sqrt;
+  return sqrt(cross_norm_sq(b,c));
 }
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 TypeVector<T> TypeVector<T>::unit() const
 {
 
@@ -1149,6 +1254,64 @@ void TypeVector<T>::print(std::ostream & os) const
 #endif
 }
 
+
+// A vector is finite iff every component is
+template <typename T>
+bool isfinite (const TypeVector<T> & var)
+{
+  using std::isfinite;
+  using libMesh::isfinite; // for T==complex
+  for (auto i : make_range(LIBMESH_DIM))
+    if (!isfinite(var(i)))
+      return false;
+  return true;
+}
+
+
+// A vector is infinite iff some component is infinite but no
+// component is NaN.
+//
+// This is arguably inconsistent with our std::complex overload (and
+// the C99 Annex G recommendations for _Complex, and C++ std::complex
+// arithmetic), which treats mixed (inf,NaN) pairs as infinite, but
+// this is probably safer for users.
+template <typename T>
+bool isinf (const TypeVector<T> & var)
+{
+  using std::isinf;
+  using libMesh::isinf; // for T==complex
+  using std::isnan;
+  using libMesh::isnan;
+  bool has_inf = false;
+  for (auto i : make_range(LIBMESH_DIM))
+    {
+      // NaN anywhere makes us NaN, not inf
+      if (isnan(var(i)))
+        return false;
+      has_inf = has_inf || isinf(var(i));
+    }
+  return has_inf;
+}
+
+
+// A vector is NaN iff some component is NaN
+//
+// This is arguably inconsistent with our std::complex overload (and
+// the C99 Annex G recommendations for _Complex, and C++ std::complex
+// arithmetic), which treats mixed (inf,NaN) pairs as infinite, but
+// this is probably safer for users.
+template <typename T>
+bool isnan (const TypeVector<T> & var)
+{
+  using std::isnan;
+  using libMesh::isnan; // for T==complex
+  for (auto i : make_range(LIBMESH_DIM))
+    if (isnan(var(i)))
+      return true;
+  return false;
+}
+
+
 template <typename T>
 struct CompareTypes<TypeVector<T>, TypeVector<T>>
 {
@@ -1162,6 +1325,7 @@ struct CompareTypes<TypeVector<T>, TypeVector<T2>>
 };
 
 template <typename T, typename T2, typename std::enable_if<ScalarTraits<T>::value, int>::type = 0>
+LIBMESH_DEVICE_INLINE
 TypeVector<typename CompareTypes<T, T2>::supertype>
 outer_product(const T & a, const TypeVector<T2> & b)
 {
@@ -1173,6 +1337,7 @@ outer_product(const T & a, const TypeVector<T2> & b)
 }
 
 template <typename T, typename T2, typename std::enable_if<ScalarTraits<T2>::value, int>::type = 0>
+LIBMESH_DEVICE_INLINE
 TypeVector<typename CompareTypes<T, T2>::supertype>
 outer_product(const TypeVector<T> & a, const T2 & b)
 {
@@ -1203,6 +1368,7 @@ l1_norm_diff(const TypeVector<T> & vec1, const TypeVector<T2> & vec2)
 namespace std
 {
 template <typename T>
+LIBMESH_DEVICE_INLINE
 auto norm(const libMesh::TypeVector<T> & vector) -> decltype(std::norm(T()))
 {
   // Yea I agree it's dumb that the standard returns the square of the Euclidean norm

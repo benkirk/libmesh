@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -364,11 +364,6 @@ int main (int argc, char ** argv)
   // system and call the linear solver.
   const Real dt = 0.025;
   system.time = init_timestep*dt;
-
-  // Tell the MeshRefinement object about the periodic boundaries so
-  // that it can get heuristics like level-one conformity and
-  // unrefined island elimination right.
-  mesh_refinement.set_periodic_boundaries_ptr(dof_map.get_periodic_boundaries());
 
   // We do 25 timesteps both before and after writing out the
   // intermediate solution

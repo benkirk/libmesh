@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -239,6 +239,8 @@ int main(int argc, char ** argv)
                   EquationSystems::READ_ADDITIONAL_DATA |
                   EquationSystems::READ_BASIC_ONLY);
 
+      libMesh::out << "Input system:\n\n";
+
       old_es.print_info();
 
       const unsigned int sysnum =
@@ -268,8 +270,6 @@ int main(int argc, char ** argv)
 
       old_es.init();
 
-      old_es.print_info();
-
       goal_function =
         std::make_unique<WrappedFunctor<Number>>(ParsedFunction<Number>(calcfunc));
     }
@@ -293,13 +293,32 @@ int main(int argc, char ** argv)
 
   if (!libMesh::on_command_line("--integral"))
     {
-      // Create a new mesh and a new EquationSystems
-      Mesh new_mesh(init.comm(), requested_dim);
-      new_mesh.read(meshname);
+      // Create a new mesh and a new EquationSystems.
+      // Copying the old mesh is faster than rereading it, and gets us
+      // any constraint rows from an input extraction operator matrix.
+      Mesh new_mesh(old_mesh);
 
       EquationSystems new_es(new_mesh);
 
       HilbertSystem & new_sys = new_es.add_system<HilbertSystem>(current_sys_name);
+
+      if (libMesh::on_command_line("--print_solutions"))
+        new_sys.print_solutions = true;
+
+      if (libMesh::on_command_line("--print_residuals"))
+        new_sys.print_residuals = true;
+
+      if (libMesh::on_command_line("--print_jacobians"))
+        new_sys.print_jacobians = true;
+
+      if (libMesh::on_command_line("--print_element_solutions"))
+        new_sys.print_element_solutions = true;
+
+      if (libMesh::on_command_line("--print_element_residuals"))
+        new_sys.print_element_residuals = true;
+
+      if (libMesh::on_command_line("--print_element_jacobians"))
+        new_sys.print_element_jacobians = true;
 
       new_sys.hilbert_order() = libMesh::command_line_next("--hilbert", 0u);
 
@@ -321,6 +340,10 @@ int main(int argc, char ** argv)
         new_sys.input_system = &old_es.get_system(current_sys_name);
 
       new_es.init();
+
+      libMesh::out << "New system:\n\n";
+
+      new_es.print_info();
 
       DiffSolver & solver = *(new_sys.time_solver->diff_solver().get());
       solver.quiet = false;
@@ -361,7 +384,7 @@ int main(int argc, char ** argv)
                     new_sys.calculate_norm(*new_sys.solution, v, H1) <<
                     std::endl;
 
-                  libMesh::out << "L2 error in " << var_name << ": " <<
+                  libMesh::out << "H1 error in " << var_name << ": " <<
                       exact_sol.h1_error(current_sys_name, var_name) <<
                       std::endl;
                 }
@@ -416,7 +439,12 @@ int main(int argc, char ** argv)
               for (auto cell_error : error_per_cell)
                 total_error += cell_error;
 
-              libMesh::out << "H" << jump_error_hilbert << " error estimate for " << var_name << ": " <<
+              if (jump_error_hilbert == 0)
+                libMesh::out << "L2";
+              else
+                libMesh::out << "H" << jump_error_hilbert;
+
+              libMesh::out << " error estimate for " << var_name << ": " <<
                 total_error << std::endl;
             }
         }
@@ -432,13 +460,12 @@ int main(int argc, char ** argv)
       // If we aren't doing a projection, then we just do an integral
       System & old_sys = old_es.get_system<System>(current_sys_name);
 
-      ConstElemRange active_local_elem_range
-        (old_mesh.active_local_elements_begin(),
-         old_mesh.active_local_elements_end());
-
       Integrate integrate(old_sys, *goal_function);
 
-      Threads::parallel_reduce (active_local_elem_range,
+      // Be sure to give integrate a const range
+      const MeshBase & const_old_mesh = old_mesh;
+
+      Threads::parallel_reduce (const_old_mesh.active_local_element_stored_range(),
                                 integrate);
 
       Number integral = integrate.integral();

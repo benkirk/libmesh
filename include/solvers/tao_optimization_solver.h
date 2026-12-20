@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -53,6 +53,9 @@ extern "C"
   PetscErrorCode __libmesh_tao_inequality_constraints(Tao tao, Vec x, Vec cineq, void * ctx);
   PetscErrorCode __libmesh_tao_inequality_constraints_jacobian(Tao tao, Vec x, Mat J, Mat Jpre, void * ctx);
 }
+
+// forward declarations
+enum PreconditionerType : int;
 
 /**
  * This class provides an interface to the Tao optimization solvers.
@@ -122,6 +125,11 @@ public:
    * Refer to Tao docs for the meaning of different TaoConvergedReason.
    */
   virtual int get_converged_reason() override;
+
+  /**
+   * Sets the type of preconditioner to use.
+   */
+  void set_preconditioner_type (const PreconditionerType pct);
 
 protected:
 

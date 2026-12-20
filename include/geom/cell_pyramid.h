@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -198,6 +198,15 @@ public:
    */
   static const unsigned int edge_sides_map[8][2];
 
+  /**
+   * \returns The suggested quality bounds for the pyramid based on
+   * quality measure \p q.  These are the values suggested by the
+   * CUBIT User's Manual, where available; no such ranges are yet
+   * established for pyramids, so this always returns the (-1, -1)
+   * sentinel.
+   */
+  virtual std::pair<Real, Real> qual_bounds (const ElemQuality q) const override;
+
   virtual bool on_reference_element(const Point & p,
                                     const Real eps = TOLERANCE) const override final;
 
@@ -211,7 +220,7 @@ protected:
   /**
    * Master element node locations
    */
-  static const Real _master_points[14][3];
+  static const Real _master_points[18][3];
 
 #ifdef LIBMESH_ENABLE_AMR
 

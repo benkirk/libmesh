@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -172,6 +172,10 @@ int main (int argc, char ** argv)
               elem->is_edge_on_side(e, side_min_y))
             mesh.get_boundary_info().add_edge(elem, e, edge_boundary_id);
     }
+
+  // We're all done adding to the boundary_info; let's make sure its
+  // caches know about it.
+  mesh.get_boundary_info().regenerate_id_sets();
 
   // Create an equation systems object.
   EquationSystems equation_systems (mesh);

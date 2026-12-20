@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -16,11 +16,6 @@
 // Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 
 
-// C++ includes
-#include <cstdlib> // *must* precede <cmath> for proper std:abs() on PGI, Sun Studio CC
-#include <cmath> // for isnan(), when it's defined
-#include <limits>
-
 // Local includes
 #include "libmesh/libmesh_config.h"
 
@@ -28,6 +23,7 @@
 #ifdef LIBMESH_ENABLE_AMR
 
 #include "libmesh/boundary_info.h"
+#include "libmesh/elem_range.h"
 #include "libmesh/error_vector.h"
 #include "libmesh/libmesh_logging.h"
 #include "libmesh/mesh_base.h"
@@ -49,6 +45,12 @@
 #include "libmesh/periodic_boundaries.h"
 #endif
 
+// C++ includes
+#include <algorithm>
+#include <atomic>
+#include <cstdlib> // *must* precede <cmath> for proper std:abs() on PGI, Sun Studio CC
+#include <cmath> // for isnan(), when it's defined
+#include <limits>
 
 
 // Anonymous namespace for helper functions
@@ -117,9 +119,10 @@ MeshRefinement::MeshRefinement (MeshBase & m) :
 
 
 
-#ifdef LIBMESH_ENABLE_PERIODIC
+#if defined(LIBMESH_ENABLE_PERIODIC) && defined(LIBMESH_ENABLE_DEPRECATED)
 void MeshRefinement::set_periodic_boundaries_ptr(PeriodicBoundaries * pb_ptr)
 {
+  libmesh_deprecated();
   _periodic_boundaries = pb_ptr;
 }
 #endif
@@ -142,7 +145,7 @@ Node * MeshRefinement::add_node(Elem & parent,
                                 unsigned int node,
                                 processor_id_type proc_id)
 {
-  LOG_SCOPE("add_node()", "MeshRefinement");
+  LOG_ONE_ENTITY_SCOPE("add_node()", "MeshRefinement");
 
   unsigned int parent_n = parent.as_parent_node(child, node);
 
@@ -283,24 +286,26 @@ void MeshRefinement::create_parent_error_vector(const ErrorVector & error_per_ce
   // calculate local contributions to the parents' errors squared
   // first, then sum across processors and take the square roots
   // second.
-  for (auto & elem : _mesh.active_local_element_ptr_range())
-    {
-      Elem * parent = elem->parent();
+  Threads::parallel_for_each
+    (_mesh.active_local_element_stored_range(),
+     [&error_per_cell, &error_per_parent](const Elem * elem)
+     {
+       const Elem * parent = elem->parent();
 
-      // Calculate each contribution to parent cells
-      if (parent)
-        {
-          const dof_id_type parentid  = parent->id();
-          libmesh_assert_less (parentid, error_per_parent.size());
+       // Calculate each contribution to parent cells
+       if (parent)
+         {
+           const dof_id_type parentid  = parent->id();
+           libmesh_assert_less (parentid, error_per_parent.size());
 
-          // If the parent has grandchildren we won't be able to
-          // coarsen it, so forget it.  Otherwise, add this child's
-          // contribution to the sum of the squared child errors
-          if (error_per_parent[parentid] != -1.0)
-            error_per_parent[parentid] += (error_per_cell[elem->id()] *
-                                           error_per_cell[elem->id()]);
-        }
-    }
+           // If the parent has grandchildren we won't be able to
+           // coarsen it, so forget it.  Otherwise, add this child's
+           // contribution to the sum of the squared child errors
+           if (error_per_parent[parentid] != -1.0)
+             error_per_parent[parentid] += (error_per_cell[elem->id()] *
+                                            error_per_cell[elem->id()]);
+         }
+     });
 
   // Sum the vector across all processors
   this->comm().sum(static_cast<std::vector<ErrorVectorReal> &>(error_per_parent));
@@ -357,57 +362,74 @@ bool MeshRefinement::test_level_one (bool libmesh_dbg_var(libmesh_assert_pass)) 
 
   // We may need a PointLocator for topological_neighbor() tests
   // later, which we need to make sure gets constructed on all
-  // processors at once.
-  std::unique_ptr<PointLocatorBase> point_locator;
-
+  // ranks at once, before we split into threads.
+  const std::vector<const PeriodicBoundaries *> periodic_bcs =
+    this->periodic_boundaries_used();
+  bool has_periodic_boundaries = false;
 #ifdef LIBMESH_ENABLE_PERIODIC
-  bool has_periodic_boundaries =
-    _periodic_boundaries && !_periodic_boundaries->empty();
+  has_periodic_boundaries = !periodic_bcs.empty();
   libmesh_assert(this->comm().verify(has_periodic_boundaries));
 
+  // Make sure we have a master point locator if needed
   if (has_periodic_boundaries)
-    point_locator = _mesh.sub_point_locator();
+    _mesh.sub_point_locator();
 #endif
 
-  bool failure = false;
+  std::atomic<bool> failure = false;
 
 #ifndef NDEBUG
-  Elem * failed_elem = nullptr;
-  Elem * failed_neighbor = nullptr;
+  std::atomic<const Elem *> failed_elem = nullptr;
+  std::atomic<const Elem *> failed_neighbor = nullptr;
 #endif // !NDEBUG
 
-  for (auto & elem : _mesh.active_local_element_ptr_range())
-    for (auto n : elem->side_index_range())
-      {
-        Elem * neighbor =
-          topological_neighbor(elem, point_locator.get(), n);
-
-        if (!neighbor || !neighbor->active() ||
-            neighbor == remote_elem)
-          continue;
-
-        if ((neighbor->level() + 1 < elem->level()) ||
-            (neighbor->p_level() + 1 < elem->p_level()) ||
-            (neighbor->p_level() > elem->p_level() + 1))
-          {
-            failure = true;
+  Threads::parallel_for
+    (_mesh.active_local_element_stored_range(),
+     [this, &failure,
 #ifndef NDEBUG
-            failed_elem = elem;
-            failed_neighbor = neighbor;
+     &failed_elem, &failed_neighbor,
+#endif
+     &periodic_bcs, has_periodic_boundaries]
+     (const ElemRange & range)
+     {
+       std::unique_ptr<PointLocatorBase> point_locator;
+
+       if (has_periodic_boundaries)
+         point_locator = _mesh.sub_point_locator();
+
+       std::vector<Elem *> neighbors;
+
+       for (Elem * elem : range)
+         for (Elem * neighbor :
+                topological_neighbors(elem, point_locator.get(), periodic_bcs, neighbors))
+           {
+             if (!neighbor || !neighbor->active() ||
+                 neighbor == remote_elem)
+               continue;
+
+             if ((neighbor->level() + 1 < elem->level()) ||
+                 (neighbor->p_level() + 1 < elem->p_level()) ||
+                 (neighbor->p_level() > elem->p_level() + 1))
+               {
+                 failure = true;
+#ifndef NDEBUG
+                 failed_elem = elem;
+                 failed_neighbor = neighbor;
 #endif // !NDEBUG
-            break;
-          }
-      }
+                 break;
+               }
+           }
+     });
 
   // If any processor failed, we failed globally
-  this->comm().max(failure);
+  bool some_failure = failure;
+  this->comm().max(some_failure);
 
-  if (failure)
+  if (some_failure)
     {
       // We didn't pass the level one test, so libmesh_assert that
       // we're allowed not to
 #ifndef NDEBUG
-      if (libmesh_assert_pass)
+      if (libmesh_assert_pass && failed_elem)
         {
           libMesh::out << "MeshRefinement Level one failure, element: "
                        << *failed_elem
@@ -416,6 +438,8 @@ bool MeshRefinement::test_level_one (bool libmesh_dbg_var(libmesh_assert_pass)) 
                        << *failed_neighbor
                        << std::endl;
         }
+      if (libmesh_assert_pass)
+        this->comm().barrier(); // Wait for output
 #endif // !NDEBUG
       libmesh_assert(!libmesh_assert_pass);
       return false;
@@ -430,38 +454,50 @@ bool MeshRefinement::test_unflagged (bool libmesh_dbg_var(libmesh_assert_pass)) 
   // This function must be run on all processors at once
   parallel_object_only();
 
-  bool found_flag = false;
+  std::atomic<bool> found_flag = false;
 
 #ifndef NDEBUG
-  Elem * failed_elem = nullptr;
+  std::atomic<const Elem *> failed_elem = nullptr;
 #endif
 
   // Search for local flags
-  for (auto & elem : _mesh.active_local_element_ptr_range())
-    if (elem->refinement_flag() == Elem::REFINE ||
-        elem->refinement_flag() == Elem::COARSEN ||
-        elem->p_refinement_flag() == Elem::REFINE ||
-        elem->p_refinement_flag() == Elem::COARSEN)
-      {
-        found_flag = true;
+  Threads::parallel_for
+    (_mesh.active_local_element_stored_range(),
+     [&found_flag
 #ifndef NDEBUG
-        failed_elem = elem;
+     , &failed_elem
 #endif
-        break;
-      }
+     ] (const ElemRange & range)
+     {
+       for (Elem * elem : range)
+         if (elem->refinement_flag() == Elem::REFINE ||
+             elem->refinement_flag() == Elem::COARSEN ||
+             elem->p_refinement_flag() == Elem::REFINE ||
+             elem->p_refinement_flag() == Elem::COARSEN)
+           {
+             found_flag = true;
+#ifndef NDEBUG
+             failed_elem = elem;
+#endif
+             break;
+           }
+     });
 
   // If we found a flag on any processor, it counts
-  this->comm().max(found_flag);
+  bool found_some_flag = found_flag;
+  this->comm().max(found_some_flag);
 
-  if (found_flag)
+  if (found_some_flag)
     {
 #ifndef NDEBUG
-      if (libmesh_assert_pass)
+      if (libmesh_assert_pass && failed_elem)
         {
           libMesh::out <<
             "MeshRefinement test_unflagged failure, element: " <<
             *failed_elem << std::endl;
         }
+      if (libmesh_assert_pass)
+        this->comm().barrier(); // Wait for output
 #endif
       // We didn't pass the "elements are unflagged" test,
       // so libmesh_assert that we're allowed not to
@@ -485,42 +521,45 @@ bool MeshRefinement::refine_and_coarsen_elements ()
   // Possibly clean up the refinement flags from
   // a previous step.  While we're at it, see if this method should be
   // a no-op.
-  bool elements_flagged = false;
+  std::atomic<bool> elements_flagged{false};
 
-  for (auto & elem : _mesh.element_ptr_range())
-    {
-      // This might be left over from the last step
-      const Elem::RefinementState flag = elem->refinement_flag();
+  Threads::parallel_for_each
+    (_mesh.element_stored_range(),
+     [&elements_flagged](Elem * elem)
+     {
+       // This might be left over from the last step
+       const Elem::RefinementState flag = elem->refinement_flag();
 
-      // Set refinement flag to INACTIVE if the
-      // element isn't active
-      if ( !elem->active())
-        {
-          elem->set_refinement_flag(Elem::INACTIVE);
-          elem->set_p_refinement_flag(Elem::INACTIVE);
-        }
-      else if (flag == Elem::JUST_REFINED)
-        elem->set_refinement_flag(Elem::DO_NOTHING);
-      else if (!elements_flagged)
-        {
-          if (flag == Elem::REFINE || flag == Elem::COARSEN)
-            elements_flagged = true;
-          else
-            {
-              const Elem::RefinementState pflag =
-                elem->p_refinement_flag();
-              if (pflag == Elem::REFINE || pflag == Elem::COARSEN)
-                elements_flagged = true;
-            }
-        }
-    }
+       // Set refinement flag to INACTIVE if the
+       // element isn't active
+       if (!elem->active())
+         {
+           elem->set_refinement_flag(Elem::INACTIVE);
+           elem->set_p_refinement_flag(Elem::INACTIVE);
+         }
+       else if (flag == Elem::JUST_REFINED)
+         elem->set_refinement_flag(Elem::DO_NOTHING);
+       else if (!elements_flagged)
+         {
+           if (flag == Elem::REFINE || flag == Elem::COARSEN)
+             elements_flagged = true;
+           else
+             {
+               const Elem::RefinementState pflag =
+                 elem->p_refinement_flag();
+               if (pflag == Elem::REFINE || pflag == Elem::COARSEN)
+                 elements_flagged = true;
+             }
+         }
+     });
 
   // Did *any* processor find elements flagged for AMR/C?
-  _mesh.comm().max(elements_flagged);
+  bool any_elements_flagged = elements_flagged;
+  _mesh.comm().max(any_elements_flagged);
 
   // If we have nothing to do, let's not bother verifying that nothing
   // is compatible with nothing.
-  if (!elements_flagged)
+  if (!any_elements_flagged)
     return false;
 
   // Parallel consistency has to come first, or coarsening
@@ -616,20 +655,22 @@ bool MeshRefinement::coarsen_elements ()
 
   // Possibly clean up the refinement flags from
   // a previous step
-  for (auto & elem : _mesh.element_ptr_range())
-    {
-      // Set refinement flag to INACTIVE if the
-      // element isn't active
-      if (!elem->active())
-        {
-          elem->set_refinement_flag(Elem::INACTIVE);
-          elem->set_p_refinement_flag(Elem::INACTIVE);
-        }
+  Threads::parallel_for_each
+    (_mesh.element_stored_range(),
+     [](Elem * elem)
+     {
+       // Set refinement flag to INACTIVE if the
+       // element isn't active
+       if (!elem->active())
+         {
+           elem->set_refinement_flag(Elem::INACTIVE);
+           elem->set_p_refinement_flag(Elem::INACTIVE);
+         }
 
-      // This might be left over from the last step
-      if (elem->refinement_flag() == Elem::JUST_REFINED)
-        elem->set_refinement_flag(Elem::DO_NOTHING);
-    }
+       // This might be left over from the last step
+       if (elem->refinement_flag() == Elem::JUST_REFINED)
+         elem->set_refinement_flag(Elem::DO_NOTHING);
+     });
 
   // Parallel consistency has to come first, or coarsening
   // along processor boundaries might occasionally be falsely
@@ -655,20 +696,22 @@ bool MeshRefinement::coarsen_elements ()
   const bool mesh_changed =
     this->_coarsen_elements ();
 
+  // We can't contract the mesh ourselves anymore - a System might
+  // need to restrict old coefficient vectors first
+  // _mesh.contract();
+
+  // Finally, the new mesh may need to be prepared for use.  This
+  // also clears the point locator, which periodic neighbor checks
+  // below need to be current.
+  if (mesh_changed)
+    _mesh.prepare_for_use ();
+
   if (_face_level_mismatch_limit)
     libmesh_assert(test_level_one(true));
   libmesh_assert(this->make_coarsening_compatible());
   // FIXME: This won't pass unless we add a redundant find_neighbors()
   // call or replace find_neighbors() with on-the-fly neighbor updating
   // libmesh_assert(!this->eliminate_unrefined_patches());
-
-  // We can't contract the mesh ourselves anymore - a System might
-  // need to restrict old coefficient vectors first
-  // _mesh.contract();
-
-  // Finally, the new mesh may need to be prepared for use
-  if (mesh_changed)
-    _mesh.prepare_for_use ();
 
   return mesh_changed;
 }
@@ -684,25 +727,43 @@ bool MeshRefinement::refine_elements ()
   // This function must be run on all processors at once
   parallel_object_only();
 
+  // Prevent refinement when the mesh has disjoint neighbor boundary pairs.
+  //
+  // Disjoint neighbor boundary interfaces violate the topological continuity
+  // assumed by the refinement algorithm. Refinement on such meshes can
+  // produce invalid neighbor relationships (for example reverse indices
+  // equal to invalid_uint), which may trigger assertions like
+  // `rev < neigh->n_neighbors()` or corrupt neighbor data.
+  //
+  // For safety, refinement is disabled while disjoint neighbor boundary pairs are
+  // present.
+  if (_mesh.get_disjoint_neighbor_boundary_pairs())
+    {
+      libmesh_not_implemented_msg(
+        "Mesh refinement is not yet implemented for meshes with disjoint neighbor boundary interfaces.\n");
+    }
+
   if (_face_level_mismatch_limit)
     libmesh_assert(test_level_one(true));
 
   // Possibly clean up the refinement flags from
   // a previous step
-  for (auto & elem : _mesh.element_ptr_range())
-    {
-      // Set refinement flag to INACTIVE if the
-      // element isn't active
-      if (!elem->active())
-        {
-          elem->set_refinement_flag(Elem::INACTIVE);
-          elem->set_p_refinement_flag(Elem::INACTIVE);
-        }
+  Threads::parallel_for_each
+    (_mesh.element_stored_range(),
+     [](Elem * elem)
+     {
+       // Set refinement flag to INACTIVE if the
+       // element isn't active
+       if (!elem->active())
+         {
+           elem->set_refinement_flag(Elem::INACTIVE);
+           elem->set_p_refinement_flag(Elem::INACTIVE);
+         }
 
-      // This might be left over from the last step
-      if (elem->refinement_flag() == Elem::JUST_REFINED)
-        elem->set_refinement_flag(Elem::DO_NOTHING);
-    }
+       // This might be left over from the last step
+       if (elem->refinement_flag() == Elem::JUST_REFINED)
+         elem->set_refinement_flag(Elem::DO_NOTHING);
+     });
 
   // Parallel consistency has to come first, or coarsening
   // along processor boundaries might occasionally be falsely
@@ -729,6 +790,12 @@ bool MeshRefinement::refine_elements ()
   const bool mesh_changed =
     this->_refine_elements();
 
+  // Finally, the new mesh needs to be prepared for use.  This also
+  // clears the point locator, which periodic neighbor checks below
+  // need to be current.
+  if (mesh_changed)
+    _mesh.prepare_for_use ();
+
   if (_face_level_mismatch_limit)
     libmesh_assert(test_level_one(true));
   libmesh_assert(this->make_refinement_compatible());
@@ -736,10 +803,6 @@ bool MeshRefinement::refine_elements ()
   // FIXME: This won't pass unless we add a redundant find_neighbors()
   // call or replace find_neighbors() with on-the-fly neighbor updating
   // libmesh_assert(!this->eliminate_unrefined_patches());
-
-  // Finally, the new mesh needs to be prepared for use
-  if (mesh_changed)
-    _mesh.prepare_for_use ();
 
   return mesh_changed;
 }
@@ -783,10 +846,12 @@ bool MeshRefinement::make_coarsening_compatible()
   // later, which we need to make sure gets constructed on all
   // processors at once.
   std::unique_ptr<PointLocatorBase> point_locator;
+  const std::vector<const PeriodicBoundaries *> periodic_bcs =
+    this->periodic_boundaries_used();
+  std::vector<Elem *> neighbors;
 
 #ifdef LIBMESH_ENABLE_PERIODIC
-  bool has_periodic_boundaries =
-    _periodic_boundaries && !_periodic_boundaries->empty();
+  bool has_periodic_boundaries = !periodic_bcs.empty();
   libmesh_assert(this->comm().verify(has_periodic_boundaries));
 
   if (has_periodic_boundaries)
@@ -869,11 +934,9 @@ bool MeshRefinement::make_coarsening_compatible()
                 {
                   const unsigned int my_level = elem->level();
 
-                  for (auto n : elem->side_index_range())
+                  for (const Elem * neighbor :
+                         topological_neighbors(elem, point_locator.get(), periodic_bcs, neighbors))
                     {
-                      const Elem * neighbor =
-                        topological_neighbor(elem, point_locator.get(), n);
-
                       if (neighbor != nullptr &&      // I have a
                           neighbor != remote_elem) // neighbor here
                         {
@@ -905,11 +968,9 @@ bool MeshRefinement::make_coarsening_compatible()
                 {
                   const unsigned int my_p_level = elem->p_level();
 
-                  for (auto n : elem->side_index_range())
+                  for (const Elem * neighbor :
+                         topological_neighbors(elem, point_locator.get(), periodic_bcs, neighbors))
                     {
-                      const Elem * neighbor =
-                        topological_neighbor(elem, point_locator.get(), n);
-
                       if (neighbor != nullptr &&      // I have a
                           neighbor != remote_elem) // neighbor here
                         {
@@ -937,7 +998,8 @@ bool MeshRefinement::make_coarsening_compatible()
                               for (auto & subneighbor : neighbor->child_ref_range())
                                 if (&subneighbor != remote_elem &&
                                     subneighbor.active() &&
-                                    has_topological_neighbor(&subneighbor, point_locator.get(), elem))
+                                    has_topological_neighbor(&subneighbor, point_locator.get(),
+                                                             periodic_bcs, elem))
                                   if ((subneighbor.p_level() > my_p_level &&
                                        subneighbor.p_refinement_flag() != Elem::COARSEN)
                                       || (subneighbor.p_level() == my_p_level &&
@@ -965,11 +1027,9 @@ bool MeshRefinement::make_coarsening_compatible()
               // our change has to propagate to neighboring
               // processors.
               if (my_flag_changed && !_mesh.is_serial())
-                for (auto n : elem->side_index_range())
+                for (Elem * neigh :
+                       topological_neighbors(elem, point_locator.get(), periodic_bcs, neighbors))
                   {
-                    Elem * neigh =
-                      topological_neighbor(elem, point_locator.get(), n);
-
                     if (!neigh)
                       continue;
                     if (neigh == remote_elem ||
@@ -1163,10 +1223,12 @@ bool MeshRefinement::make_refinement_compatible()
   // later, which we need to make sure gets constructed on all
   // processors at once.
   std::unique_ptr<PointLocatorBase> point_locator;
+  const std::vector<const PeriodicBoundaries *> periodic_bcs =
+    this->periodic_boundaries_used();
+  std::vector<Elem *> neighbors;
 
 #ifdef LIBMESH_ENABLE_PERIODIC
-  bool has_periodic_boundaries =
-    _periodic_boundaries && !_periodic_boundaries->empty();
+  bool has_periodic_boundaries = !periodic_bcs.empty();
   libmesh_assert(this->comm().verify(has_periodic_boundaries));
 
   if (has_periodic_boundaries)
@@ -1193,19 +1255,14 @@ bool MeshRefinement::make_refinement_compatible()
 
           for (auto & elem : _mesh.active_element_ptr_range())
             {
-              const unsigned short n_sides = elem->n_sides();
-
               if (elem->refinement_flag() == Elem::REFINE)  // If the element is active and the
                 // h refinement flag is set
                 {
                   const unsigned int my_level = elem->level();
 
-                  for (unsigned short side = 0; side != n_sides;
-                       ++side)
+                  for (Elem * neighbor :
+                         topological_neighbors(elem, point_locator.get(), periodic_bcs, neighbors))
                     {
-                      Elem * neighbor =
-                        topological_neighbor(elem, point_locator.get(), side);
-
                       if (neighbor != nullptr        && // I have a
                           neighbor != remote_elem && // neighbor here
                           neighbor->active()) // and it is active
@@ -1259,11 +1316,9 @@ bool MeshRefinement::make_refinement_compatible()
                 {
                   const unsigned int my_p_level = elem->p_level();
 
-                  for (unsigned int side=0; side != n_sides; side++)
+                  for (Elem * neighbor :
+                         topological_neighbors(elem, point_locator.get(), periodic_bcs, neighbors))
                     {
-                      Elem * neighbor =
-                        topological_neighbor(elem, point_locator.get(), side);
-
                       if (neighbor != nullptr &&      // I have a
                           neighbor != remote_elem) // neighbor here
                         {
@@ -1289,7 +1344,8 @@ bool MeshRefinement::make_refinement_compatible()
                               libmesh_assert(neighbor->has_children());
                               for (auto & subneighbor : neighbor->child_ref_range())
                                 if (&subneighbor != remote_elem && subneighbor.active() &&
-                                    has_topological_neighbor(&subneighbor, point_locator.get(), elem))
+                                    has_topological_neighbor(&subneighbor, point_locator.get(),
+                                                             periodic_bcs, elem))
                                   {
                                     if (subneighbor.p_level() < my_p_level &&
                                         subneighbor.p_refinement_flag() != Elem::REFINE)
@@ -1429,9 +1485,12 @@ bool MeshRefinement::_coarsen_elements ()
 
   this->comm().max(mesh_p_changed);
 
-  // And we may need to update DistributedMesh values reflecting the changes
+  // And we may need to update cached values reflecting the changes
   if (mesh_changed)
-    _mesh.update_parallel_id_counts();
+    {
+      _mesh.clear_stored_ranges();
+      _mesh.update_parallel_id_counts();
+    }
 
   // Node processor ids may need to change if an element of that id
   // was coarsened away
@@ -1562,9 +1621,12 @@ bool MeshRefinement::_refine_elements ()
   this->comm().max(mesh_changed);
   this->comm().max(mesh_p_changed);
 
-  // And we may need to update DistributedMesh values reflecting the changes
+  // And we may need to update cached values reflecting the changes
   if (mesh_changed)
-    _mesh.update_parallel_id_counts();
+    {
+      _mesh.clear_stored_ranges();
+      _mesh.update_parallel_id_counts();
+    }
 
   if (mesh_changed && !_mesh.is_replicated())
     {
@@ -1792,31 +1854,62 @@ void MeshRefinement::uniformly_coarsen (unsigned int n)
 
 
 
-Elem * MeshRefinement::topological_neighbor(Elem * elem,
-                                            const PointLocatorBase * point_locator,
-                                            const unsigned int side) const
+std::vector<const PeriodicBoundaries *> MeshRefinement::periodic_boundaries_used() const
 {
+  std::vector<const PeriodicBoundaries *> sets;
 #ifdef LIBMESH_ENABLE_PERIODIC
-  if (_periodic_boundaries && !_periodic_boundaries->empty())
-    {
-      libmesh_assert(point_locator);
-      return elem->topological_neighbor(side, _mesh, *point_locator, _periodic_boundaries);
-    }
+  sets = _mesh.periodic_boundary_sets();
+  sets.push_back(_periodic_boundaries);
+  PeriodicBoundaries::remove_redundant_sets(sets);
 #endif
-  return elem->neighbor_ptr(side);
+  return sets;
+}
+
+
+
+const std::vector<Elem *> &
+MeshRefinement::topological_neighbors(Elem * elem,
+                                      const PointLocatorBase * point_locator,
+                                      const std::vector<const PeriodicBoundaries *> & periodic_bcs,
+                                      std::vector<Elem *> & neighbors) const
+{
+  neighbors.clear();
+  auto add_neighbor = [&neighbors](Elem * neigh)
+    {
+      if (neigh && std::find(neighbors.begin(), neighbors.end(), neigh) == neighbors.end())
+        neighbors.push_back(neigh);
+    };
+
+  for (auto s : elem->side_index_range())
+    {
+      if (elem->neighbor_ptr(s))
+        add_neighbor(elem->neighbor_ptr(s));
+#ifdef LIBMESH_ENABLE_PERIODIC
+      else
+        for (const auto pbs : periodic_bcs)
+          {
+            libmesh_assert(point_locator);
+            add_neighbor(elem->topological_neighbor(s, _mesh, *point_locator, pbs));
+          }
+#endif
+    }
+
+  return neighbors;
 }
 
 
 
 bool MeshRefinement::has_topological_neighbor(const Elem * elem,
                                               const PointLocatorBase * point_locator,
+                                              const std::vector<const PeriodicBoundaries *> & periodic_bcs,
                                               const Elem * neighbor) const
 {
 #ifdef LIBMESH_ENABLE_PERIODIC
-  if (_periodic_boundaries && !_periodic_boundaries->empty())
+  for (const auto pbs : periodic_bcs)
     {
       libmesh_assert(point_locator);
-      return elem->has_topological_neighbor(neighbor, _mesh, *point_locator, _periodic_boundaries);
+      if (elem->has_topological_neighbor(neighbor, _mesh, *point_locator, pbs))
+        return true;
     }
 #endif
   return elem->has_neighbor(neighbor);

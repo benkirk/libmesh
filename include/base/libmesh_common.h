@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -29,6 +29,10 @@
 
 // The library configuration options
 #include "libmesh/libmesh_config.h"
+
+// Device compilation support — must be included before assert macros
+// so that LIBMESH_DEVICE_ASSERT is available for the Kokkos path.
+#include "libmesh/libmesh_device.h"
 
 // Use actual timestamps or constant dummies (to aid ccache)
 #ifdef LIBMESH_ENABLE_TIMESTAMPS
@@ -181,11 +185,14 @@ typedef std::complex<Real> Complex;
 typedef std::complex<Real> COMPLEX;
 
 
-// Helper functions for complex/real numbers
-// to clean up #ifdef LIBMESH_USE_COMPLEX_NUMBERS elsewhere
-template<typename T> inline T libmesh_real(T a) { return a; }
-template<typename T> inline T libmesh_imag(T /*a*/) { return 0; }
-template<typename T> inline T libmesh_conj(T a) { return a; }
+// Helper functions for complex/real number components, to clean up
+// #ifdef LIBMESH_USE_COMPLEX_NUMBERS elsewhere
+//
+// Some of these are just backwards compatibility shims for old code
+// that predated C++11
+template<typename T> LIBMESH_DEVICE_INLINE T libmesh_real(T a) { return a; }
+template<typename T> LIBMESH_DEVICE_INLINE T libmesh_imag(T /*a*/) { return 0; }
+template<typename T> LIBMESH_DEVICE_INLINE T libmesh_conj(T a) { return a; }
 
 template<typename T>
 inline T libmesh_real(std::complex<T> a) { return std::real(a); }
@@ -196,21 +203,52 @@ inline T libmesh_imag(std::complex<T> a) { return std::imag(a); }
 template<typename T>
 inline std::complex<T> libmesh_conj(std::complex<T> a) { return std::conj(a); }
 
-// std::isnan() is in <cmath> as of C++11.
-template <typename T>
-inline bool libmesh_isnan(T x) { return std::isnan(x); }
+// Helper functions for complex/real number classification, because
+// for some reason std:: never added isfinite/isinf/isnan overloads
+// for std::complex.
 
 template <typename T>
-inline bool libmesh_isnan(std::complex<T> a)
-{ return (std::isnan(std::real(a)) || std::isnan(std::imag(a))); }
+LIBMESH_DEVICE_INLINE bool libmesh_isinf(T x) { using portable_math::isinf; return isinf(x); }
 
-// std::isinf() is in <cmath> as of C++11.
 template <typename T>
-inline bool libmesh_isinf(T x) { return std::isinf(x); }
+LIBMESH_DEVICE_INLINE bool libmesh_isnan(T x) { using portable_math::isnan; return isnan(x); }
 
+// You'd think we'd treat inf,NaN pairs as NaN rather than infinite,
+// but that's not what the C/C++ standards recommend (ever since C99
+// Annex G), so we'll follow their lead.
+//
+// Anyone who doesn't care about these subtle NaN/inf distinctions
+// should just test isfinite() in their code, and can also probably
+// speed up their arithmetic greatly by using -fcx-limited-range
+// and/or -fcx-fortran-rules
 template <typename T>
 inline bool libmesh_isinf(std::complex<T> a)
 { return (std::isinf(std::real(a)) || std::isinf(std::imag(a))); }
+
+// Treats inf,NaN pairs as infinite rather than NaN
+template <typename T>
+inline bool libmesh_isnan(std::complex<T> a)
+{ return ((std::isnan(std::real(a)) || std::isnan(std::imag(a))) &&
+          !std::isinf(std::real(a)) && !std::isinf(std::imag(a))); }
+
+template <typename T>
+inline bool isfinite(std::complex<T> a)
+{
+  return (std::isfinite(std::real(a)) && std::isfinite(std::imag(a)));
+}
+
+template <typename T>
+inline bool isinf(std::complex<T> a)
+{
+  return (std::isinf(std::real(a)) || std::isinf(std::imag(a)));
+}
+
+template <typename T>
+inline bool isnan(std::complex<T> a)
+{
+{ return ((std::isnan(std::real(a)) || std::isnan(std::imag(a))) &&
+          !std::isinf(std::real(a)) && !std::isinf(std::imag(a))); }
+}
 
 // Define the value type for unknowns in simulations.
 // This is either Real or Complex, depending on how
@@ -271,7 +309,7 @@ extern bool warned_about_auto_ptr;
   } while (0)
 
 // The libmesh_dbg_var() macro indicates that an argument to a function
-// is used only in debug mode (i.e., when NDEBUG is not defined).
+// is used only in debug and devel modes (i.e., when NDEBUG is not defined).
 #ifndef NDEBUG
 #define libmesh_dbg_var(var) var
 #else
@@ -287,7 +325,13 @@ extern bool warned_about_auto_ptr;
 #endif
 
 // The libmesh_assert() macro acts like C's assert(), but throws a
-// libmesh_error() (including stack trace, etc) instead of just exiting
+// libmesh_error() (including stack trace, etc) instead of just exiting.
+//
+// In .K translation units (ACSM_KOKKOS_COMPILATION defined),
+// LIBMESH_DEVICE_ASSERT is provided by libmesh_device.h using
+// printf + Kokkos::abort() — device-safe across CUDA/HIP/SYCL.
+// The assert macros delegate to it so that both host and device
+// code in the same file get assertion checking.
 #ifdef NDEBUG
 
 #define libmesh_assert_msg(asserted, msg)  ((void) 0)
@@ -299,6 +343,18 @@ extern bool warned_about_auto_ptr;
 #define libmesh_assert_less_equal_msg(expr1,expr2, msg)  ((void) 0)
 #define libmesh_assert_greater_equal_msg(expr1,expr2, msg)  ((void) 0)
 
+#elif defined(ACSM_KOKKOS_COMPILATION)
+
+// Kokkos compilation: use the device-safe assert from libmesh_device.h.
+#define libmesh_assert_msg(asserted, msg)  LIBMESH_DEVICE_ASSERT(asserted)
+#define libmesh_exceptionless_assert_msg(asserted, msg) LIBMESH_DEVICE_ASSERT(asserted)
+#define libmesh_assert_equal_to_msg(expr1,expr2, msg)  LIBMESH_DEVICE_ASSERT((expr1) == (expr2))
+#define libmesh_assert_not_equal_to_msg(expr1,expr2, msg)  LIBMESH_DEVICE_ASSERT((expr1) != (expr2))
+#define libmesh_assert_less_msg(expr1,expr2, msg)  LIBMESH_DEVICE_ASSERT((expr1) < (expr2))
+#define libmesh_assert_greater_msg(expr1,expr2, msg)  LIBMESH_DEVICE_ASSERT((expr1) > (expr2))
+#define libmesh_assert_less_equal_msg(expr1,expr2, msg)  LIBMESH_DEVICE_ASSERT((expr1) <= (expr2))
+#define libmesh_assert_greater_equal_msg(expr1,expr2, msg)  LIBMESH_DEVICE_ASSERT((expr1) >= (expr2))
+
 #else
 
 #define libmesh_assertion_types(expr1,expr2)                            \
@@ -308,7 +364,7 @@ extern bool warned_about_auto_ptr;
 #define libmesh_assert_msg(asserted, msg)                               \
   do {                                                                  \
     if (!(asserted)) {                                                  \
-      libmesh_error_msg(msg);                                           \
+      libmesh_error_msg("Assertion `" #asserted "' failed.\n" << msg);                                           \
     } } while (0)
 
 #define libmesh_exceptionless_assert_msg(asserted, msg)                 \
@@ -398,6 +454,18 @@ struct casting_compare {
 //
 // The libmesh_convergence_failure() macro
 // throws a ConvergenceFailure exception
+//
+// The libmesh_degenerate_mapping() macro prints a message into and
+// throws a DegenerateMap exception
+//
+// The libmesh_terminate() macro prints a message and throws a
+// TerminationException exception
+#if LIBMESH_IN_DEVICE_CODE
+#define libmesh_error_msg(msg)                                          \
+  do {                                                                  \
+    LIBMESH_DEVICE_ERROR_MSG(msg);                                      \
+  } while (0)
+#else
 #define libmesh_error_msg(msg)                                          \
   do {                                                                  \
     std::stringstream message_stream;                                   \
@@ -405,6 +473,7 @@ struct casting_compare {
     libMesh::MacroFunctions::report_error(__FILE__, __LINE__, LIBMESH_DATE, LIBMESH_TIME, message_stream); \
     LIBMESH_THROW(libMesh::LogicError(message_stream.str()));           \
   } while (0)
+#endif
 
 #define libmesh_error() libmesh_error_msg("")
 
@@ -449,6 +518,20 @@ struct casting_compare {
 #define libmesh_convergence_failure()                   \
   do {                                                  \
     LIBMESH_THROW(libMesh::ConvergenceFailure());       \
+  } while (0)
+
+#define libmesh_degenerate_mapping_msg(msg)                          \
+  do {                                                               \
+    std::stringstream message_stream;                                \
+    message_stream << msg << '\n';                                   \
+    LIBMESH_THROW(libMesh::DegenerateMap(message_stream.str())); \
+  } while (0)
+
+#define libmesh_degenerate_mapping(filename) libmesh_degenerate_mapping_msg("")
+
+#define libmesh_terminate()                         \
+  do {                                              \
+    LIBMESH_THROW(libMesh::TerminationException()); \
   } while (0)
 
 // The libmesh_example_requires() macro prints a message and calls
@@ -515,8 +598,7 @@ struct casting_compare {
 template<class ...Args> inline void libmesh_ignore( const Args&... ) { }
 
 
-// A workaround for the lack of C++17 merge() support in some
-// compilers
+// Workaround for incomplete C++17 support in some compilers/libs
 
 #ifdef LIBMESH_HAVE_CXX17_SPLICING
 template <typename T>
@@ -629,6 +711,31 @@ inline Tnew libmesh_cast_int (Told oldvar)
   return cast_int<Tnew>(oldvar);
 }
 
+
+/**
+ * restrict_int checks that the value of the castee is within the
+ * bounds which are exactly representable by the output type, even in
+ * optimized modes.
+ *
+ * Use this cast when you suspect that the input may not succeed in
+ * correct code (e.g. when an input file is being read from a format
+ * that may allow wider integer types than the current libMesh
+ * configuration).
+ */
+template <typename Tnew, typename Told>
+inline Tnew restrict_int (Told oldvar)
+{
+  if constexpr (!std::is_same_v<Tnew, Told>)
+    {
+      const Tnew returnval = static_cast<Tnew>(oldvar);
+
+      libmesh_error_msg_if (oldvar != static_cast<Told>(returnval),
+                            "restrict_int failed: " << oldvar << " does not fit in type " << typeid(returnval).name());
+    }
+
+  return oldvar;
+}
+
 /**
  * This is a helper variable template for cases when we want to use a default compile-time
  * error with constexpr-based if conditions. The templating delays the triggering
@@ -666,6 +773,12 @@ static constexpr std::size_t libmesh_dim = LIBMESH_DIM;
 #define libmesh_fallthrough() ((void) 0)
 #endif
 
+template <typename T>
+class PassKey
+{
+  friend T;
+  constexpr PassKey() = default;
+};
 } // namespace libMesh
 
 

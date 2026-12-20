@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -19,6 +19,10 @@
 #include "libmesh/libmesh_config.h"
 
 #ifdef LIBMESH_HAVE_POLY2TRI
+
+// We'd like reproduceability here even when different FP rounding can
+// lead to different triangle splitting decisions
+#include "libmesh/enforce_ieee754.h"
 
 // libmesh includes
 #include "libmesh/poly2tri_triangulator.h"
@@ -64,24 +68,29 @@ p2t::Point to_p2t(const libMesh::Point & p)
   return {double(p(0)), double(p(1))};
 }
 
-Real distance_from_circumcircle(const Elem & elem,
-                                const Point & p)
-{
-  libmesh_assert_equal_to(elem.n_vertices(), 3);
-
-  const Point circumcenter = elem.quasicircumcenter();
-  const Real radius = (elem.point(0) - circumcenter).norm();
-  const Real p_dist = (p - circumcenter).norm();
-
-  return p_dist - radius;
-}
-
-
+// The tolerance is relative to the circumradius.  The rounding error
+// in the distance from a circumcircle grows with the radius, so with
+// a fixed tolerance, points on a common circle in a large enough mesh
+// would call for a swap of both diagonals, and restore_delaunay()
+// would swap them back and forth forever.
 bool in_circumcircle(const Elem & elem,
                      const Point & p,
                      const Real tol = 0)
 {
-  return (distance_from_circumcircle(elem, p) < tol);
+  libmesh_assert_equal_to(elem.n_vertices(), 3);
+
+  // Work relative to a vertex.  The absolute circumcenter carries a
+  // rounding error proportional to its distance from the origin,
+  // which for a small triangle far from the origin exceeds a
+  // tolerance relative to the circumradius.
+  const Point p0 = elem.point(0);
+  const Point circumcenter_minus_p0 =
+    circumcenter(Point(), elem.point(1) - p0, elem.point(2) - p0);
+
+  const Real radius = circumcenter_minus_p0.norm();
+  const Real p_dist = ((p - p0) - circumcenter_minus_p0).norm();
+
+  return (p_dist - radius < tol * radius);
 
   /*
   libmesh_assert_equal_to(elem.n_vertices(), 3);
@@ -268,6 +277,12 @@ void restore_delaunay(Container & check_delaunay_on,
           elem.set_neighbor((n+2)%3, neigh);
           neigh->set_neighbor((nn+2)%3, &elem);
 
+          // The new diagonal should not call for a swap back.
+          libmesh_error_msg_if
+            (can_delaunay_swap(elem, (n+2)%3, -TOLERANCE*TOLERANCE).first,
+             "Poly2TriTriangulator would swap the diagonal shared by two "
+             "triangles back and forth forever");
+
           // Start over after this much change, don't just loop to the
           // next neighbor
           break;
@@ -429,7 +444,7 @@ void Poly2TriTriangulator::triangulate()
   // To the naked eye, a few smoothing iterations usually looks better,
   // so we do this by default unless the user says not to.
   if (this->_smooth_after_generating)
-    LaplaceMeshSmoother(_mesh).smooth(2);
+    LaplaceMeshSmoother(_mesh, 2).smooth();
 
   // The user might have requested TRI6 or higher instead of TRI3.  We
   // can do this before prepare_for_use() because all we need for it
@@ -790,11 +805,6 @@ bool Poly2TriTriangulator::insert_refinement_points()
   UnstructuredMesh & mesh = dynamic_cast<UnstructuredMesh &>(this->_mesh);
   mesh.find_neighbors();
 
-  if (this->desired_area() == 0 &&
-      this->get_desired_area_function() == nullptr &&
-      !this->has_auto_area_function())
-    return false;
-
   BoundaryInfo & boundary_info = _mesh.get_boundary_info();
 
   // We won't immediately add these, lest we invalidate iterators on a
@@ -840,6 +850,11 @@ bool Poly2TriTriangulator::insert_refinement_points()
 
     libmesh_assert_delaunay(mesh, new_elems);
   }
+
+  if (this->desired_area() == 0 &&
+      this->get_desired_area_function() == nullptr &&
+      !this->has_auto_area_function())
+    return false;
 
   // Map of which points follow which in the boundary polylines.  If
   // we have to add new boundary points, we'll use this to construct
@@ -1522,9 +1537,9 @@ bool Poly2TriTriangulator::should_refine_elem(Elem & elem)
 } // namespace libMesh
 
 
-
-
-
+// Unnecessary at end of file, *except* maybe we'll do a unity build
+// someday, and in the meantime test coverage is nice.
+#include "libmesh/restore_ieee754.h"
 
 
 #endif // LIBMESH_HAVE_POLY2TRI

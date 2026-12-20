@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -221,7 +221,7 @@ void UCDIO::read_implementation (std::istream & in)
         elems_of_dimension[elem->dim()] = true;
 
         // Set the element's subdomain ID based on the material_id.
-        elem->subdomain_id() = cast_int<subdomain_id_type>(material_id);
+        elem->subdomain_id() = restrict_int<subdomain_id_type>(material_id);
 
         // Add the element to the mesh
         elem->set_id(i);
@@ -389,7 +389,7 @@ void UCDIO::write_soln(std::ostream & out_stream,
   // Now, for each node, write out the solution variables.
   // We use a 1-based node numbering for UCD.
   std::size_t nv = names.size();
-  for (auto n : IntRange<std::size_t>(1, mesh.n_nodes()))
+  for (auto n : IntRange<std::size_t>(1, mesh.n_nodes()+1))
     {
       libmesh_assert (out_stream.good());
       out_stream << n;

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -23,6 +23,8 @@
 // Local includes
 #include "libmesh/libmesh_common.h"
 #include "libmesh/face_quad.h"
+#include "libmesh/face_quad4.h"
+#include "libmesh/fe_reference_element_traits.h"
 
 namespace libMesh
 {
@@ -199,9 +201,12 @@ public:
 
   /**
    * This maps the \f$ j^{th} \f$ node of the \f$ i^{th} \f$ side to
-   * element node numbers.
+   * element node numbers.  It is derived from the first-order
+   * Quad4 tables; see fe_reference_element_traits.h.
    */
-  static const unsigned int side_nodes_map[num_sides][nodes_per_side];
+  static constexpr NodeMapTable<num_sides, nodes_per_side>
+  _side_nodes = derived_side_nodes<Quad4, num_sides>();
+  static constexpr const unsigned int (&side_nodes_map)[num_sides][nodes_per_side] = _side_nodes.values;
 
   /**
    * An optimized method for approximating the area of a

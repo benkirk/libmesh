@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -180,6 +180,11 @@ void NewmarkSystem::compute_matrix ()
 void NewmarkSystem::update_rhs ()
 {
   LOG_SCOPE("update_rhs ()", "NewmarkSystem");
+
+  // The rhs is reduced under constraint elimination, but the force vector and the matrix-vector
+  // products below act on the full space
+  if (this->has_constraint_elimination())
+    libmesh_not_implemented_msg("NewmarkSystem does not support constraint elimination");
 
   // zero the rhs-vector
   NumericVector<Number> & the_rhs = *this->rhs;

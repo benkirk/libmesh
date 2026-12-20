@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -77,6 +77,11 @@ public:
    * method with line search.
    */
   virtual unsigned int solve () override;
+
+  /**
+   * Attaches \p preconditioner to the linear solver of the Newton steps
+   */
+  virtual void attach_preconditioner(Preconditioner<Number> * preconditioner) override;
 
   LinearSolver<Number> & get_linear_solver()
   { libmesh_assert(_linear_solver);

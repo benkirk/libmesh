@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -22,6 +22,7 @@
 #include "libmesh/boundary_info.h"
 #include "libmesh/fe_type.h"
 #include "libmesh/fe_interface.h"
+#include "libmesh/tensor_value.h"
 #include "libmesh/node_elem.h"
 #include "libmesh/edge_edge2.h"
 #include "libmesh/edge_edge3.h"
@@ -39,6 +40,7 @@
 #include "libmesh/face_quad8_shell.h"
 #include "libmesh/face_quad9.h"
 #include "libmesh/face_quad9_shell.h"
+#include "libmesh/face_quad16.h"
 #include "libmesh/face_inf_quad4.h"
 #include "libmesh/face_inf_quad6.h"
 #include "libmesh/cell_tet4.h"
@@ -96,8 +98,6 @@ namespace libMesh
 
 Threads::spin_mutex parent_indices_mutex;
 Threads::spin_mutex parent_bracketing_nodes_mutex;
-
-const subdomain_id_type Elem::invalid_subdomain_id = std::numeric_limits<subdomain_id_type>::max();
 
 // Initialize static member variables
 const unsigned int Elem::type_to_dim_map [] =
@@ -159,70 +159,11 @@ const unsigned int Elem::type_to_dim_map [] =
 
     2,  // C0POLYGON
     3,  // C0POLYHEDRON
+
+    2,  // QUAD16
   };
 
 const unsigned int Elem::max_n_nodes;
-
-const unsigned int Elem::type_to_n_nodes_map [] =
-  {
-    2,  // EDGE2
-    3,  // EDGE3
-    4,  // EDGE4
-
-    3,  // TRI3
-    6,  // TRI6
-
-    4,  // QUAD4
-    8,  // QUAD8
-    9,  // QUAD9
-
-    4,  // TET4
-    10, // TET10
-
-    8,  // HEX8
-    20, // HEX20
-    27, // HEX27
-
-    6,  // PRISM6
-    15, // PRISM15
-    18, // PRISM18
-
-    5,  // PYRAMID5
-    13, // PYRAMID13
-    14, // PYRAMID14
-
-    2,  // INFEDGE2
-
-    4,  // INFQUAD4
-    6,  // INFQUAD6
-
-    8,  // INFHEX8
-    16, // INFHEX16
-    18, // INFHEX18
-
-    6,  // INFPRISM6
-    12, // INFPRISM12
-
-    1,  // NODEELEM
-
-    0,  // REMOTEELEM
-
-    3,  // TRI3SUBDIVISION
-    3,  // TRISHELL3
-    4,  // QUADSHELL4
-    8,  // QUADSHELL8
-
-    7,  // TRI7
-    14, // TET14
-    20, // PRISM20
-    21, // PRISM21
-    18, // PYRAMID18
-
-    9,  // QUADSHELL9
-
-    invalid_uint,  // C0POLYGON
-    invalid_uint,  // C0POLYHEDRON
-  };
 
 const unsigned int Elem::type_to_n_sides_map [] =
   {
@@ -283,6 +224,8 @@ const unsigned int Elem::type_to_n_sides_map [] =
 
     invalid_uint,  // C0POLYGON
     invalid_uint,  // C0POLYHEDRON
+
+    4,  // QUAD16
   };
 
 const unsigned int Elem::type_to_n_edges_map [] =
@@ -344,6 +287,8 @@ const unsigned int Elem::type_to_n_edges_map [] =
 
     invalid_uint,  // C0POLYGON
     invalid_uint,  // C0POLYHEDRON
+
+    4,   // QUAD16
   };
 
 const Order Elem::type_to_default_order_map [] =
@@ -405,6 +350,8 @@ const Order Elem::type_to_default_order_map [] =
 
     FIRST,    // C0POLYGON
     FIRST,    // C0POLYHEDRON
+
+    THIRD,   // QUAD16
   };
 
 // ------------------------------------------------------------
@@ -481,6 +428,8 @@ std::unique_ptr<Elem> Elem::build(const ElemType type,
       return std::make_unique<Quad9>(p);
     case QUADSHELL9:
       return std::make_unique<QuadShell9>(p);
+    case QUAD16:
+      return std::make_unique<Quad16>(p);
 
     // Well, a hexagon is *a* polygon...
     case C0POLYGON:
@@ -571,23 +520,6 @@ const Elem * Elem::reference_elem () const
 {
   return &(ReferenceElem::get(this->type()));
 }
-
-
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-Point Elem::centroid() const
-{
-  libmesh_do_once(libMesh::err
-                  << "Elem::centroid() has been deprecated. Replace with either "
-                  << "Elem::vertex_average() to maintain existing behavior, or "
-                  << "the more expensive Elem::true_centroid() "
-                  << "in cases where the true 'geometric' centroid is required."
-                  << std::endl);
-  libmesh_deprecated();
-
-  return Elem::vertex_average();
-}
-#endif // LIBMESH_ENABLE_DEPRECATED
 
 
 
@@ -701,10 +633,14 @@ Point Elem::vertex_average() const
 
 Real Elem::hmin() const
 {
-  Real h_min=std::numeric_limits<Real>::max();
-
   // Avoid calling a virtual a lot of times
   const auto n_vertices = this->n_vertices();
+
+  // Special case for NodeElem
+  if (!n_vertices)
+    return 0;
+
+  Real h_min=std::numeric_limits<Real>::max();
 
   for (unsigned int n_outer=0; n_outer<n_vertices; n_outer++)
     for (unsigned int n_inner=n_outer+1; n_inner<n_vertices; n_inner++)
@@ -917,17 +853,6 @@ unsigned int Elem::which_side_am_i (const Elem * e) const
   // Didn't find any matching side
   return libMesh::invalid_uint;
 }
-
-
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-unsigned int Elem::which_node_am_i(unsigned int side,
-                                   unsigned int side_node) const
-{
-  libmesh_deprecated();
-  return local_side_node(side, side_node);
-}
-#endif // LIBMESH_ENABLE_DEPRECATED
 
 
 
@@ -1460,8 +1385,11 @@ void Elem::make_links_to_me_local(unsigned int n, unsigned int nn)
   libmesh_assert(neigh);
   libmesh_assert(!neigh->is_remote());
 
+  const unsigned int this_level = this->level();
+  const unsigned int neigh_level = neigh->level();
+
   // We never have neighbors more refined than us
-  libmesh_assert_less_equal (neigh->level(), this->level());
+  libmesh_assert_less_equal (neigh_level, this_level);
 
   // We never have subactive neighbors of non subactive elements
   libmesh_assert(!neigh->subactive() || this->subactive());
@@ -1469,15 +1397,9 @@ void Elem::make_links_to_me_local(unsigned int n, unsigned int nn)
   // If we have a neighbor less refined than us then it must not
   // have any more refined descendants we could have pointed to
   // instead.
-  libmesh_assert((neigh->level() == this->level()) ||
+  libmesh_assert((neigh_level == this_level) ||
                  (neigh->active() && !this->subactive()) ||
                  (!neigh->has_children() && this->subactive()));
-
-  // If neigh is at our level, then its family might have
-  // remote_elem neighbor links which need to point to us
-  // instead, but if not, then we're done.
-  if (neigh->level() != this->level())
-    return;
 
   // What side of neigh are we on?  nn.
   //
@@ -1489,20 +1411,31 @@ void Elem::make_links_to_me_local(unsigned int n, unsigned int nn)
   // not-technically-neighbors until they're
   // not-even-geometrically-neighbors.
 
-  // Find any elements that ought to point to elem
+  // Find any elements that might need to point to elem
   std::vector<Elem *> neigh_family;
 #ifdef LIBMESH_ENABLE_AMR
-  if (this->active())
-    neigh->family_tree_by_side(neigh_family, nn);
-  else
+  neigh->total_family_tree_by_side(neigh_family, nn);
+#else
+  neigh_family.push_back(neigh);
 #endif
-    neigh_family.push_back(neigh);
+
+  // Pull objects out of the loop to reduce heap operations
+  std::unique_ptr<Elem> my_side, neigh_side;
 
   // And point them to elem
   for (auto & neigh_family_member : neigh_family)
     {
       // Only subactive elements point to other subactive elements
-      if (this->subactive() && !neigh_family_member->subactive())
+      const bool member_subactive = neigh_family_member->subactive();
+      if (this->subactive() && !member_subactive)
+        continue;
+
+      // neigh (and possibly some of its family) might be at a lower
+      // level than us, with a neighbor at that lower level.  We
+      // would exit early if neigh was at a lower level, except we do
+      // want to handle neighbor links from subactive descendents.
+      const unsigned int member_level = neigh_family_member->level();
+      if (member_level < this_level)
         continue;
 
       // Ideally, the neighbor link ought to either be correct
@@ -1515,6 +1448,7 @@ void Elem::make_links_to_me_local(unsigned int n, unsigned int nn)
 #ifdef LIBMESH_ENABLE_AMR
       libmesh_assert((neigh_family_member->neighbor_ptr(nn) &&
                       (neigh_family_member->neighbor_ptr(nn)->active() ||
+                       this->is_ancestor_of(neigh_family_member->neighbor_ptr(nn)) ||
                        neigh_family_member->neighbor_ptr(nn)->is_ancestor_of(this))) ||
                      (neigh_family_member->neighbor_ptr(nn) == remote_elem) ||
                      ((this->refinement_flag() == JUST_REFINED) &&
@@ -1524,6 +1458,32 @@ void Elem::make_links_to_me_local(unsigned int n, unsigned int nn)
       libmesh_assert((neigh_family_member->neighbor_ptr(nn) == this) ||
                      (neigh_family_member->neighbor_ptr(nn) == remote_elem));
 #endif
+
+      // Some of neigh's family might be at a higher (finer) level
+      // than us, and might need to point back to one of our children
+      // rather than to us.
+      if (member_level > this_level)
+        {
+          if (this->ancestor())
+            continue;
+
+          if (member_subactive && this->has_children())
+            continue;
+        }
+
+      // If neigh is at a coarser level than us, some of neigh's
+      // subactive family just won't line up with us!
+      if (neigh_level < this_level &&
+          member_level > neigh_level)
+        {
+          libmesh_assert(member_subactive);
+
+          this->side_ptr(my_side, n);
+          neigh_family_member->side_ptr(neigh_side, nn);
+
+          if (*my_side != *neigh_side)
+            continue;
+        }
 
       neigh_family_member->set_neighbor(nn, this);
     }
@@ -1987,6 +1947,168 @@ Real Elem::quality (const ElemQuality q) const
         return min_node_area;
       }
 
+      // Relative size metric: min over the corner nodes of min(tau,
+      // 1/tau), where tau is the ratio of the corner's nodal Jacobian
+      // determinant to that of the ideal (regular) element of the same
+      // volume -- ReferenceElem::ideal_target(), rescaled to this
+      // element's volume via the volume ratio. tau = 1 at every corner
+      // of an element whose Jacobian is uniform (any affine element:
+      // parallelogram, box, or regular simplex, at any scale), so the
+      // metric is 1; non-uniform (tapered/sheared) elements score below
+      // 1, and a degenerate corner drives it to 0.
+    case SIZE:
+      {
+        // 1D elements don't have interior corners, so this metric does
+        // not really apply to them.
+        const auto N = this->dim();
+        if (N < 2)
+          return 1.;
+
+        const Real vol = this->volume();
+        if (vol == 0.)
+          return 0.;
+
+        // Ideal (regular) element of the same type; its Jacobian is
+        // uniform. We compare nodal determinants after rescaling it to
+        // this element's volume, i.e. multiply by ideal_vol / this_vol.
+        const auto ideal_pair = ReferenceElem::ideal_target(this->type());
+        const Elem & ideal = *ideal_pair.first;
+        const Real vol_ratio = ideal.volume() / vol;
+
+        // Nodal Jacobian determinant at node n of element el (the same
+        // construction as the JACOBIAN metric above).
+        auto nodal_det = [](const Elem & el, const unsigned int n,
+                            const std::vector<unsigned int> & edge_ids,
+                            const unsigned int dim)
+        {
+          std::vector<Point> e(dim);
+          for (unsigned int i = 0; i != dim; ++i)
+            {
+              auto n0 = el.local_edge_node(edge_ids[i], 0);
+              auto n1 = el.local_edge_node(edge_ids[i], 1);
+              if (n0 != n)
+                std::swap(n0, n1);
+              e[i] = el.point(n1) - el.point(n0);
+            }
+          return (dim == 2) ? cross_norm(e[0], e[1])
+                            : std::abs(triple_product(e[0], e[1], e[2]));
+        };
+
+        Real size = 1.;
+        bool have_corner = false;
+        for (auto n : this->node_index_range())
+          {
+            // Skip any nodes that don't have dim() adjacent edges (see
+            // the JACOBIAN metric above for the Pyramid apex caveat).
+            const auto adjacent_edge_ids = this->edges_adjacent_to_node(n);
+            if (adjacent_edge_ids.size() != N)
+              continue;
+            have_corner = true;
+
+            const Real a  = nodal_det(*this, n, adjacent_edge_ids, N);
+            const Real aw = nodal_det(ideal, n, adjacent_edge_ids, N);
+
+            // Degenerate corner: worst quality.
+            if (a == 0. || aw == 0.)
+              return 0.;
+
+            const Real tau = (a / aw) * vol_ratio;
+            size = std::min(size, std::min(tau, Real(1) / tau));
+          }
+
+        return have_corner ? size : 0.;
+      }
+
+      // Maximum condition number of the nodal Jacobian over the corner
+      // nodes, measured against the ideal (regular) element rather than
+      // the reference element. At each corner the physical nodal
+      // Jacobian A and the ideal nodal Jacobian W (taken from the same
+      // corner of ReferenceElem::ideal_target) give the weighted
+      // Jacobian A W^{-1}, whose Frobenius condition number, via the
+      // corner metric tensors T_A = A^T A and T_W = W^T W (which also
+      // handles a lower-dimensional element embedded in 3D), is
+      //   kappa = sqrt(tr(T_A T_W^{-1}) * tr(T_W T_A^{-1})) / N.
+      // This is 1 for a corner similar to the ideal one -- so an
+      // equilateral triangle or regular tetrahedron scores 1, not just
+      // a right-angled corner -- and grows with distortion. A
+      // degenerate corner has an infinite condition number, reported as
+      // 0 (0 stands in for infinity, cf. EDGE_LENGTH_RATIO).
+    case CONDITION:
+      {
+        // 1D elements don't have interior corners, so this metric does
+        // not really apply to them.
+        const auto N = this->dim();
+        if (N < 2)
+          return 1.;
+
+        // Ideal (regular) element of the same type; W is its nodal
+        // Jacobian. Its scale is irrelevant here (the condition number
+        // is scale invariant), so the reference-volume sizing is fine.
+        const auto ideal_pair = ReferenceElem::ideal_target(this->type());
+        const Elem & ideal = *ideal_pair.first;
+
+        // Corner metric tensor T = A^T A at node n of element el, padded
+        // with the identity in unused dimensions so that RealTensor's
+        // 3x3 inverse yields the correct NxN inverse.
+        auto metric_tensor = [](const Elem & el, const unsigned int n,
+                                const std::vector<unsigned int> & edge_ids,
+                                const unsigned int dim)
+        {
+          std::vector<Point> e(dim);
+          for (unsigned int i = 0; i != dim; ++i)
+            {
+              auto n0 = el.local_edge_node(edge_ids[i], 0);
+              auto n1 = el.local_edge_node(edge_ids[i], 1);
+              if (n0 != n)
+                std::swap(n0, n1);
+              e[i] = el.point(n1) - el.point(n0);
+            }
+          RealTensor T(1, 0, 0,  0, 1, 0,  0, 0, 1);
+          for (unsigned int i = 0; i != dim; ++i)
+            for (unsigned int j = 0; j != dim; ++j)
+              T(i, j) = e[i] * e[j];
+          return T;
+        };
+
+        // kappa >= 1 for every matrix, so 1 is both the ideal value and
+        // a safe floor for the running maximum.
+        Real max_cond = 1.;
+
+        for (auto n : this->node_index_range())
+          {
+            // Skip any nodes that don't have dim() adjacent edges (see
+            // the JACOBIAN metric above for the Pyramid apex caveat).
+            const auto adjacent_edge_ids = this->edges_adjacent_to_node(n);
+            if (adjacent_edge_ids.size() != N)
+              continue;
+
+            const RealTensor Ta = metric_tensor(*this, n, adjacent_edge_ids, N);
+
+            // Degenerate corner: infinite condition number.
+            if (Ta.det() == 0.)
+              return 0.;
+
+            const RealTensor Tw = metric_tensor(ideal, n, adjacent_edge_ids, N);
+            const RealTensor Ta_inv = Ta.inverse();
+            const RealTensor Tw_inv = Tw.inverse();
+
+            // num1 = tr(T_A T_W^{-1}), num2 = tr(T_W T_A^{-1}) over the
+            // NxN blocks (both symmetric, so summed as elementwise dot
+            // products).
+            Real num1 = 0., num2 = 0.;
+            for (auto i : make_range(N))
+              for (auto j : make_range(N))
+                {
+                  num1 += Ta(i, j) * Tw_inv(i, j);
+                  num2 += Tw(i, j) * Ta_inv(i, j);
+                }
+
+            max_cond = std::max(max_cond, std::sqrt(num1 * num2) / N);
+          }
+
+        return max_cond;
+      }
+
       // Return 1 if we made it here
     default:
       {
@@ -2000,7 +2122,7 @@ Real Elem::quality (const ElemQuality q) const
                          << "Returning 1."
                          << std::endl; );
 
-        return 1.;
+        return NAN;
       }
     }
 }
@@ -2160,6 +2282,24 @@ void Elem:: family_tree_by_side (std::vector<Elem *> & family,
                                  bool reset)
 {
   ElemInternal::family_tree_by_side(this, family, side, reset);
+}
+
+
+
+void Elem::total_family_tree_by_side (std::vector<const Elem *> & family,
+                                      unsigned int side,
+                                      bool reset) const
+{
+  ElemInternal::total_family_tree_by_side(this, family, side, reset);
+}
+
+
+
+void Elem::total_family_tree_by_side (std::vector<Elem *> & family,
+                                      unsigned int side,
+                                      bool reset)
+{
+  ElemInternal::total_family_tree_by_side(this, family, side, reset);
 }
 
 
@@ -2694,29 +2834,35 @@ Elem::bracketing_nodes(unsigned int child,
           // This only doesn't break horribly because we add children
           // and nodes in straightforward + hierarchical orders...
           for (unsigned int c=0; c <= child; ++c)
-            for (auto n : make_range(this->n_nodes_in_child(c)))
-              {
-                if (c == child && n == child_node)
-                  break;
+            {
+              libmesh_assert(this->child_ptr(c));
+              if (this->child_ptr(c) == remote_elem)
+                continue;
 
-                if (pb.first == full_elem->as_parent_node(c,n))
-                  {
-                    // We should be consistent
-                    if (pt1 != DofObject::invalid_id)
-                      libmesh_assert_equal_to(pt1, this->child_ptr(c)->node_id(n));
+              for (auto n : make_range(this->n_nodes_in_child(c)))
+                {
+                  if (c == child && n == child_node)
+                    break;
 
-                    pt1 = this->child_ptr(c)->node_id(n);
-                  }
+                  if (pb.first == full_elem->as_parent_node(c,n))
+                    {
+                      // We should be consistent
+                      if (pt1 != DofObject::invalid_id)
+                        libmesh_assert_equal_to(pt1, this->child_ptr(c)->node_id(n));
 
-                if (pb.second == full_elem->as_parent_node(c,n))
-                  {
-                    // We should be consistent
-                    if (pt2 != DofObject::invalid_id)
-                      libmesh_assert_equal_to(pt2, this->child_ptr(c)->node_id(n));
+                      pt1 = this->child_ptr(c)->node_id(n);
+                    }
 
-                    pt2 = this->child_ptr(c)->node_id(n);
-                  }
-              }
+                  if (pb.second == full_elem->as_parent_node(c,n))
+                    {
+                      // We should be consistent
+                      if (pt2 != DofObject::invalid_id)
+                        libmesh_assert_equal_to(pt2, this->child_ptr(c)->node_id(n));
+
+                      pt2 = this->child_ptr(c)->node_id(n);
+                    }
+                }
+            }
 
           // We should *usually* find all bracketing nodes by the time
           // we query them (again, because of the child & node add
@@ -3131,6 +3277,313 @@ ElemType Elem::first_order_equivalent_type (const ElemType et)
 }
 
 
+// Most of our elements have the same topology on every side, but the
+// prisms and pyramids have both triangular and quadrilateral faces, and
+// a 2D or 3D infinite element's side 0 is its finite base while the rest
+// are infinite.  The polygons and polyhedra have one side type but no
+// fixed side count, so they can answer here too while their side index
+// goes unchecked; ask an actual Elem when you have one.
+ElemType Elem::side_type (const ElemType t,
+                          const unsigned int s)
+{
+  libmesh_assert_less (s, type_to_n_sides_map[t]);
+
+  switch (t)
+    {
+    case EDGE2:
+    case EDGE3:
+    case EDGE4:
+      return NODEELEM;
+    case TRI3:
+    case TRISHELL3:
+    case QUAD4:
+    case QUADSHELL4:
+      // A polygon's sides are all edges and a polyhedron's are all
+      // polygons, however many a given element turns out to have
+    case C0POLYGON:
+      return EDGE2;
+    case TRI6:
+    case TRI7:
+    case QUAD8:
+    case QUADSHELL8:
+    case QUAD9:
+    case QUADSHELL9:
+      return EDGE3;
+    case QUAD16:
+      return EDGE4;
+    case TET4:
+      return TRI3;
+    case TET10:
+      return TRI6;
+    case TET14:
+      return TRI7;
+    case HEX8:
+      return QUAD4;
+    case HEX20:
+      return QUAD8;
+    case HEX27:
+      return QUAD9;
+      // Sides 0 and 4 of a prism are its triangles
+    case PRISM6:
+      return (s == 0 || s == 4) ? TRI3 : QUAD4;
+    case PRISM15:
+      return (s == 0 || s == 4) ? TRI6 : QUAD8;
+    case PRISM18:
+      return (s == 0 || s == 4) ? TRI6 : QUAD9;
+    case PRISM20:
+    case PRISM21:
+      return (s == 0 || s == 4) ? TRI7 : QUAD9;
+      // Side 4 of a pyramid is its quadrilateral base
+    case PYRAMID5:
+      return (s < 4) ? TRI3 : QUAD4;
+    case PYRAMID13:
+      return (s < 4) ? TRI6 : QUAD8;
+    case PYRAMID14:
+      return (s < 4) ? TRI6 : QUAD9;
+    case PYRAMID18:
+      return (s < 4) ? TRI7 : QUAD9;
+    case C0POLYHEDRON:
+      return C0POLYGON;
+#ifdef LIBMESH_ENABLE_INFINITE_ELEMENTS
+      // An InfEdge2's sides are its end nodes, like any other 1D element's
+    case INFEDGE2:
+      return NODEELEM;
+      // A 2D or 3D infinite element's side 0 is the finite base it was
+      // built from; its remaining sides run out to infinity with it
+    case INFQUAD4:
+      return (s == 0) ? EDGE2 : INFEDGE2;
+    case INFQUAD6:
+      return (s == 0) ? EDGE3 : INFEDGE2;
+    case INFHEX8:
+      return (s == 0) ? QUAD4 : INFQUAD4;
+    case INFHEX16:
+      return (s == 0) ? QUAD8 : INFQUAD6;
+    case INFHEX18:
+      return (s == 0) ? QUAD9 : INFQUAD6;
+    case INFPRISM6:
+      return (s == 0) ? TRI3 : INFQUAD4;
+    case INFPRISM12:
+      return (s == 0) ? TRI6 : INFQUAD6;
+#endif
+    default:
+      libmesh_error_msg("No side type for element type " << Utility::enum_to_string(t));
+    }
+
+  return INVALID_ELEM;
+}
+
+
+
+// This reads the same constexpr side_nodes_map tables the element
+// classes use for their virtual local_side_node(), so that code which
+// knows an element type but has no Elem to call a virtual function on --
+// building a side of an element that doesn't exist yet, or a device
+// kernel that has only the type -- can still get at the reference
+// element topology.
+//
+// The polygons and polyhedra have no such table to read, and the
+// infinite elements' maps have no caller here yet, so both error out:
+// asking for a topology we can't answer is a programming error rather
+// than something to signal with a return value.
+// A finite element's edges all have the same type, unlike its sides,
+// which differ on the prisms and pyramids, so this takes no edge index.
+// The infinite elements are the exception -- the edges of their finite
+// base are not the ones running out to infinity -- and like the rest of
+// the static topology lookups they are left to their virtual overrides.
+ElemType Elem::edge_type (const ElemType t)
+{
+  switch (t)
+    {
+      // 1D elements have no edges
+    case EDGE2:
+    case EDGE3:
+    case EDGE4:
+      return INVALID_ELEM;
+      // A 2D element's edges are its sides
+    case TRI3:
+    case TRISHELL3:
+    case TRI6:
+    case TRI7:
+    case QUAD4:
+    case QUADSHELL4:
+    case QUAD8:
+    case QUADSHELL8:
+    case QUAD9:
+    case QUADSHELL9:
+    case QUAD16:
+    case C0POLYGON:
+      return side_type(t, 0);
+      // A first-order 3D element's edges hold their two vertices
+    case TET4:
+    case HEX8:
+    case PRISM6:
+    case PYRAMID5:
+    case C0POLYHEDRON:
+      return EDGE2;
+      // and a second-order element's add the midpoint
+    case TET10:
+    case TET14:
+    case HEX20:
+    case HEX27:
+    case PRISM15:
+    case PRISM18:
+    case PRISM20:
+    case PRISM21:
+    case PYRAMID13:
+    case PYRAMID14:
+    case PYRAMID18:
+      return EDGE3;
+    default:
+      libmesh_error_msg("No edge type for element type " << Utility::enum_to_string(t));
+    }
+
+  return INVALID_ELEM;
+}
+
+
+
+unsigned int Elem::local_side_node (const ElemType t,
+                                    const unsigned int side,
+                                    const unsigned int side_node)
+{
+  // The nodes on a side are the nodes of the side's own element type, so
+  // we compose the two lookups here rather than tabulating side node
+  // counts a second time.  That also keeps us inside the meaningful part
+  // of a row: the prisms' and pyramids' triangular sides carry fewer
+  // nodes than their quadrilateral ones, and their rows are padded out
+  // to the longer length
+  libmesh_assert_less (side, type_to_n_sides_map[t]);
+  libmesh_assert_less (side_node, type_to_n_nodes_map[side_type(t, side)]);
+
+  switch (t)
+    {
+      // A 1D element's sides are its end nodes
+    case EDGE2:
+    case EDGE3:
+    case EDGE4:
+      return side;
+      // The shell elements are numbered like the elements they shadow
+    case TRI3:
+    case TRISHELL3:
+      return Tri3::side_nodes_map[side][side_node];
+    case TRI6:
+      return Tri6::side_nodes_map[side][side_node];
+    case TRI7:
+      return Tri7::side_nodes_map[side][side_node];
+    case QUAD4:
+    case QUADSHELL4:
+      return Quad4::side_nodes_map[side][side_node];
+    case QUAD8:
+    case QUADSHELL8:
+      return Quad8::side_nodes_map[side][side_node];
+    case QUAD16:
+      return Quad16::side_nodes_map[side][side_node];
+    case QUAD9:
+    case QUADSHELL9:
+      return Quad9::side_nodes_map[side][side_node];
+    case TET4:
+      return Tet4::side_nodes_map[side][side_node];
+    case TET10:
+      return Tet10::side_nodes_map[side][side_node];
+    case TET14:
+      return Tet14::side_nodes_map[side][side_node];
+    case HEX8:
+      return Hex8::side_nodes_map[side][side_node];
+    case HEX20:
+      return Hex20::side_nodes_map[side][side_node];
+    case HEX27:
+      return Hex27::side_nodes_map[side][side_node];
+    case PRISM6:
+      return Prism6::side_nodes_map[side][side_node];
+    case PRISM15:
+      return Prism15::side_nodes_map[side][side_node];
+    case PRISM18:
+      return Prism18::side_nodes_map[side][side_node];
+    case PRISM20:
+      return Prism20::side_nodes_map[side][side_node];
+    case PRISM21:
+      return Prism21::side_nodes_map[side][side_node];
+    case PYRAMID5:
+      return Pyramid5::side_nodes_map[side][side_node];
+    case PYRAMID13:
+      return Pyramid13::side_nodes_map[side][side_node];
+    case PYRAMID14:
+      return Pyramid14::side_nodes_map[side][side_node];
+    case PYRAMID18:
+      return Pyramid18::side_nodes_map[side][side_node];
+    default:
+      libmesh_error_msg("No static side node map for element type " << Utility::enum_to_string(t));
+    }
+
+  return invalid_uint;
+}
+
+
+
+// A 2D element's edges are its sides -- Face::local_edge_node() defines
+// the two to be the same thing -- so we answer those from the side map
+// and keep one copy of the 2D numbering.  1D elements have no edges to
+// ask about, and like local_side_node() above we error rather than
+// return a flag for a type we have no table for.
+unsigned int Elem::local_edge_node (const ElemType t,
+                                    const unsigned int edge,
+                                    const unsigned int edge_node)
+{
+  libmesh_assert_less (edge, type_to_n_edges_map[t]);
+  libmesh_assert_less (edge_node, type_to_n_nodes_map[edge_type(t)]);
+
+  switch (t)
+    {
+    case TRI3:
+    case TRISHELL3:
+    case TRI6:
+    case TRI7:
+    case QUAD4:
+    case QUADSHELL4:
+    case QUAD8:
+    case QUADSHELL8:
+    case QUAD9:
+    case QUADSHELL9:
+    case QUAD16:
+      return local_side_node(t, edge, edge_node);
+    case TET4:
+      return Tet4::edge_nodes_map[edge][edge_node];
+    case TET10:
+      return Tet10::edge_nodes_map[edge][edge_node];
+    case TET14:
+      return Tet14::edge_nodes_map[edge][edge_node];
+    case HEX8:
+      return Hex8::edge_nodes_map[edge][edge_node];
+    case HEX20:
+      return Hex20::edge_nodes_map[edge][edge_node];
+    case HEX27:
+      return Hex27::edge_nodes_map[edge][edge_node];
+    case PRISM6:
+      return Prism6::edge_nodes_map[edge][edge_node];
+    case PRISM15:
+      return Prism15::edge_nodes_map[edge][edge_node];
+    case PRISM18:
+      return Prism18::edge_nodes_map[edge][edge_node];
+    case PRISM20:
+      return Prism20::edge_nodes_map[edge][edge_node];
+    case PRISM21:
+      return Prism21::edge_nodes_map[edge][edge_node];
+    case PYRAMID5:
+      return Pyramid5::edge_nodes_map[edge][edge_node];
+    case PYRAMID13:
+      return Pyramid13::edge_nodes_map[edge][edge_node];
+    case PYRAMID14:
+      return Pyramid14::edge_nodes_map[edge][edge_node];
+    case PYRAMID18:
+      return Pyramid18::edge_nodes_map[edge][edge_node];
+    default:
+      libmesh_error_msg("No static edge node map for element type " << Utility::enum_to_string(t));
+    }
+
+  return invalid_uint;
+}
+
+
 
 ElemType Elem::second_order_equivalent_type (const ElemType et,
                                              const bool full_ordered)
@@ -3196,6 +3649,13 @@ ElemType Elem::second_order_equivalent_type (const ElemType et,
         // full_ordered not relevant
         return QUADSHELL9;
       }
+
+    case QUAD16:
+      {
+        // full_ordered not relevant
+        return QUAD16;
+      }
+
 
     case TET4:
     case TET10:
@@ -3314,6 +3774,39 @@ ElemType Elem::second_order_equivalent_type (const ElemType et,
     }
 }
 
+ElemType Elem::nth_order_equivalent_type (const ElemType et,
+                                             const bool full_ordered,
+                                             unsigned int n)
+{
+  switch(n)
+    {
+      case 1:
+        return Elem::first_order_equivalent_type(et);
+      case 2:
+        return Elem::second_order_equivalent_type(et, full_ordered);
+      case 3:
+        switch (et)
+          {
+            case QUAD4:
+            case QUAD8:
+            case QUAD9:
+              {
+                return QUAD16;
+              }
+            default:
+              {
+                libmesh_error_msg("No equivalent element type of order: "<< n
+                                  << " for et =  " << Utility::enum_to_string(et));
+              }
+
+          }
+      default:
+        {
+          libmesh_error_msg("No equivalent element type of order: "<< n
+                            << " for et =  " << Utility::enum_to_string(et));
+        }
+    }
+}
 
 
 ElemType Elem::complete_order_equivalent_type (const ElemType et)
@@ -3348,6 +3841,9 @@ ElemType Elem::complete_order_equivalent_type (const ElemType et)
     case QUADSHELL8:
     case QUADSHELL9:
       return QUADSHELL9;
+
+    case QUAD16:
+      return QUAD16;
 
     case TET4:
     case TET10:
@@ -3482,7 +3978,19 @@ BoundingBox Elem::loose_bounding_box () const
   return BoundingBox(pmin, pmax);
 }
 
-
+Point
+Elem::side_vertex_average_normal(const unsigned int s) const
+{
+  unsigned int dim = this->dim();
+  const std::unique_ptr<const Elem> face = this->build_side_ptr(s);
+  std::unique_ptr<libMesh::FEBase> fe(
+      libMesh::FEBase::build(dim, libMesh::FEType(this->default_order())));
+  fe->add_p_level_in_reinit(false); // Yes, really use the default order
+  const std::vector<Point> & normals = fe->get_normals();
+  std::vector<Point> ref_side_vertex_average_v = {face->reference_elem()->vertex_average()};
+  fe->reinit(this, s, TOLERANCE, &ref_side_vertex_average_v);
+  return normals[0];
+}
 
 bool Elem::is_vertex_on_parent(unsigned int c,
                                unsigned int n) const
@@ -3597,23 +4105,74 @@ Elem::positive_edge_orientation(const unsigned int i) const
 bool
 Elem::positive_face_orientation(const unsigned int i) const
 {
+  return this->face_orientation(i) % 2;
+}
+
+
+unsigned int
+Elem::face_orientation(const unsigned int i) const
+{
   libmesh_assert_less (i, this->n_faces());
 
   // Get the number of vertices N of face i. Note that for 3d elements, i.e.
   // elements for which this->n_faces() > 0, the number of vertices on any of
   // its sides (or faces) is just the number of that face's sides (or edges).
-  auto side_i = this->side_ptr(i);
-  const unsigned int N = side_i->n_sides();
+  const unsigned int N = Elem::type_to_n_sides_map[this->side_type(i)];
 
   const std::vector<unsigned int> nodes = this->nodes_on_side(i);
 
   auto cmp = [&](const unsigned int & m, const unsigned int & n) -> bool
              { return this->point(m) < this->point(n); };
 
-  const unsigned int V = std::distance(nodes.begin(),
+  const unsigned int v = std::distance(nodes.begin(),
                          std::min_element(nodes.begin(), nodes.begin() + N, cmp));
 
-  return cmp(nodes[(V + N - 1) % N], nodes[(V + 1) % N]);
+  // v is the position of the least vertex. Compare its neighbors just
+  // before and after it, cyclically: the face is positively oriented iff
+  // the lesser neighbor precedes v, i.e. the vertices run backward from
+  // the least vertex through the face's node map.
+  return 2 * v + cmp(nodes[(v - 1 + N) % N], nodes[(v + 1) % N]);
+}
+
+std::vector<unsigned int>
+Elem::oriented_face_vertices(const unsigned int i) const
+{
+  const unsigned int N = Elem::type_to_n_sides_map[this->side_type(i)];
+  const unsigned int orientation = this->face_orientation(i);
+  const unsigned int least = orientation / 2;
+
+  // A positively oriented face has the lesser neighbor before the least
+  // vertex in its side node map
+  const bool backward = orientation % 2;
+
+  std::vector<unsigned int> vertices(N);
+  for (const auto k : make_range(N))
+    vertices[k] = this->local_side_node(i, (least + (backward ? N - k : k)) % N);
+
+  return vertices;
+}
+
+bool
+Elem::relative_edge_face_order(const unsigned int e, const unsigned int s) const
+{
+  libmesh_assert_less (e, this->n_edges());
+  libmesh_assert_less (s, this->n_faces());
+  libmesh_assert (is_edge_on_side(e, s));
+
+  const unsigned int N = Elem::type_to_n_sides_map[this->side_type(s)];
+
+  unsigned int v;
+  for (v = 0; v < N; v++)
+    if (this->local_side_node(s, v) == this->local_edge_node(e, 0))
+      break;
+
+  libmesh_assert (this->local_side_node(s, (v + 1) % N) ==
+                  this->local_edge_node(e, 1) ||
+                  this->local_side_node(s, (v - 1 + N) % N) ==
+                  this->local_edge_node(e, 1));
+
+  return this->local_side_node(s, (v + 1) % N) ==
+         this->local_edge_node(e, 1);
 }
 
 } // namespace libMesh

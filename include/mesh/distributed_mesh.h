@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -78,7 +78,7 @@ public:
    * Copy-constructor.  This should be able to take a
    * replicated or distributed mesh.
    */
-  DistributedMesh (const MeshBase & other_mesh);
+  DistributedMesh (const MeshBase & other_mesh, bool other_is_distributed_type = false);
 
   /**
    * Copy-constructor, possibly specialized for a
@@ -111,7 +111,7 @@ public:
    * Shim to allow operator == (&) to behave like a virtual function
    * without having to be one.
    */
-  virtual bool subclass_locally_equals (const MeshBase & other_mesh) const override;
+  virtual std::string_view subclass_first_difference_from (const MeshBase & other_mesh_base) const override;
 
   /**
    * Virtual copy-constructor, creates a copy of this mesh
@@ -312,15 +312,6 @@ public:
   virtual Node * add_node (Node * n) override final;
   virtual Node * add_node (std::unique_ptr<Node> n) override final;
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  /**
-   * These methods are deprecated. Please use \p add_node instead
-   * Calls add_node().
-   */
-  virtual Node * insert_node(Node * n) override final;
-  virtual Node * insert_node(std::unique_ptr<Node> n) override final;
-#endif
-
   /**
    * Takes ownership of node \p n on this partition of a distributed
    * mesh, by setting n.processor_id() to this->processor_id(), as
@@ -477,6 +468,26 @@ protected:
   std::set<Elem *> _extra_ghost_elems;
 
 private:
+
+  /**
+   * Derives _next_free_local_node_id, _next_free_local_elem_id,
+   * _next_free_unpartitioned_node_id, and _next_free_unpartitioned_elem_id
+   * from the current _max_node_id and _max_elem_id, interleaving ids among
+   * processors so that each processor (and the unpartitioned pool) has its
+   * own reserved slot in every repeating group of n_processors()+1 ids.
+   */
+  void set_next_ids();
+
+#ifdef LIBMESH_ENABLE_UNIQUE_ID
+  /**
+   * Derives _next_unique_id and _next_unpartitioned_unique_id from
+   * \p parallel_max_unique_id, the largest unique id currently in use (or
+   * any other value guaranteed to be at least that large, such as a
+   * trusted next_unique_id()), using the same processor-interleaved id
+   * ranges as set_next_ids().
+   */
+  void set_next_unique_ids(unique_id_type parallel_max_unique_id);
+#endif
 
   /**
    * Typedefs for the container implementation.

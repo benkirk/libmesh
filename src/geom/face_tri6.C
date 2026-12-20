@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -31,13 +31,6 @@ namespace libMesh
 // Tri6 class static member initializations
 const int Tri6::num_nodes;
 const int Tri6::nodes_per_side;
-
-const unsigned int Tri6::side_nodes_map[Tri6::num_sides][Tri6::nodes_per_side] =
-  {
-    {0, 1, 3}, // Side 0
-    {1, 2, 4}, // Side 1
-    {2, 0, 5}  // Side 2
-  };
 
 
 #ifdef LIBMESH_ENABLE_AMR
@@ -323,7 +316,7 @@ BoundingBox Tri6::loose_bounding_box () const
 
 Real Tri6::volume () const
 {
-  // This specialization is good for Lagrange mappings only
+  // This specialization is good for Lagrange mappings only in general
   if (this->mapping_type() != LAGRANGE_MAP)
     return this->Elem::volume();
 

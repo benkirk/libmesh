@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -226,6 +226,70 @@ T & DenseSubMatrix<T>::operator () (const unsigned int i,
 
   return _parent_matrix (i + this->i_off(),
                          j + this->j_off());
+}
+
+
+// A submatrix is finite iff every component is
+template <typename T>
+bool isfinite (const DenseSubMatrix<T> & var)
+{
+  using std::isfinite;
+  using libMesh::isfinite; // for T==complex
+  const auto m = var.m(), n = var.n();
+  for (auto i : make_range(m))
+    for (auto j : make_range(n))
+      if (!isfinite(var(i,j)))
+        return false;
+  return true;
+}
+
+
+// A submatrix is infinite iff some component is infinite but no
+// component is NaN.
+//
+// This is arguably inconsistent with our std::complex overload (and
+// the C99 Annex G recommendations for _Complex, and C++ std::complex
+// arithmetic), which treats mixed (inf,NaN) pairs as infinite, but
+// this is probably safer for users.
+template <typename T>
+bool isinf (const DenseSubMatrix<T> & var)
+{
+  using std::isinf;
+  using libMesh::isinf; // for T==complex
+  using std::isnan;
+  using libMesh::isnan;
+  const auto m = var.m(), n = var.n();
+  bool has_inf = false;
+  for (auto i : make_range(m))
+    for (auto j : make_range(n))
+      {
+        // NaN anywhere makes us NaN, not inf
+        if (isnan(var(i,j)))
+          return false;
+        has_inf = has_inf || isinf(var(i,j));
+      }
+  return has_inf;
+}
+
+
+
+// A submatrix is NaN iff some component is NaN
+//
+// This is arguably inconsistent with our std::complex overload (and
+// the C99 Annex G recommendations for _Complex, and C++ std::complex
+// arithmetic), which treats mixed (inf,NaN) pairs as infinite, but
+// this is probably safer for users.
+template <typename T>
+bool isnan (const DenseSubMatrix<T> & var)
+{
+  using std::isnan;
+  using libMesh::isnan; // for T==complex
+  const auto m = var.m(), n = var.n();
+  for (auto i : make_range(m))
+    for (auto j : make_range(n))
+      if (isnan(var(i,j)))
+        return true;
+  return false;
 }
 
 

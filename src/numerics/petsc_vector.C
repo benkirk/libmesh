@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -210,6 +210,8 @@ void PetscVector<T>::add_vector (const NumericVector<T> & v_in,
   // Make sure the data passed in are really of Petsc types
   const PetscVector<T> * v = cast_ptr<const PetscVector<T> *>(&v_in);
   const PetscMatrixBase<T> * A = cast_ptr<const PetscMatrixBase<T> *>(&A_in);
+  // PETSc reads v->_vec, so v must not have its array checked out
+  v->_restore_array();
 
 
   // We shouldn't close() the matrix for you, as that would potentially modify the state of a const object.
@@ -238,6 +240,8 @@ void PetscVector<T>::add_vector_transpose (const NumericVector<T> & v_in,
   // Make sure the data passed in are really of Petsc types
   const PetscVector<T> * v = cast_ptr<const PetscVector<T> *>(&v_in);
   const PetscMatrixBase<T> * A = cast_ptr<const PetscMatrixBase<T> *>(&A_in);
+  // PETSc reads v->_vec, so v must not have its array checked out
+  v->_restore_array();
 
 
   // We shouldn't close() the matrix for you, as that would potentially modify the state of a const object.
@@ -266,6 +270,8 @@ void PetscVector<T>::add_vector_conjugate_transpose (const NumericVector<T> & v_
   // Make sure the data passed in are really of Petsc types
   const PetscVector<T> * v = cast_ptr<const PetscVector<T> *>(&v_in);
   const PetscMatrixBase<T> * A = cast_ptr<const PetscMatrixBase<T> *>(&A_in);
+  // PETSc reads v->_vec, so v must not have its array checked out
+  v->_restore_array();
 
   // We shouldn't close() the matrix for you, as that would potentially modify the state of a const object.
   if (!A->closed())
@@ -321,7 +327,7 @@ void PetscVector<T>::add (const T a_in, const NumericVector<T> & v_in)
   // VecAXPY doesn't support &x==&y
   if (this == &v_in)
     {
-      this->scale(a_in+1);
+      this->scale(a_in + T(1));
       return;
     }
 
@@ -335,9 +341,10 @@ void PetscVector<T>::add (const T a_in, const NumericVector<T> & v_in)
 
   LibmeshPetscCall(VecAXPY(_vec, a, v->vec()));
 
-  libmesh_assert(this->comm().verify(int(this->type())));
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<ParallelType>::type>(this->type())));
 
-  if (this->type() == GHOSTED)
+  if (this->is_effectively_ghosted())
     VecGhostUpdateBeginEnd(this->comm(), _vec, INSERT_VALUES, SCATTER_FORWARD);
 
   this->_is_closed = true;
@@ -375,9 +382,10 @@ void PetscVector<T>::scale (const T factor_in)
 
   LibmeshPetscCall(VecScale(_vec, factor));
 
-  libmesh_assert(this->comm().verify(int(this->type())));
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<ParallelType>::type>(this->type())));
 
-  if (this->type() == GHOSTED)
+  if (this->is_effectively_ghosted())
     VecGhostUpdateBeginEnd(this->comm(), _vec, INSERT_VALUES, SCATTER_FORWARD);
 }
 
@@ -416,9 +424,10 @@ void PetscVector<T>::abs()
 
   LibmeshPetscCall(VecAbs(_vec));
 
-  libmesh_assert(this->comm().verify(int(this->type())));
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<ParallelType>::type>(this->type())));
 
-  if (this->type() == GHOSTED)
+  if (this->is_effectively_ghosted())
     VecGhostUpdateBeginEnd(this->comm(), _vec, INSERT_VALUES, SCATTER_FORWARD);
 }
 
@@ -480,9 +489,10 @@ PetscVector<T>::operator = (const T s_in)
     {
       LibmeshPetscCall(VecSet(_vec, s));
 
-      libmesh_assert(this->comm().verify(int(this->type())));
+      libmesh_assert(this->comm().verify(
+          static_cast<typename std::underlying_type<ParallelType>::type>(this->type())));
 
-      if (this->type() == GHOSTED)
+      if (this->is_effectively_ghosted())
         VecGhostUpdateBeginEnd(this->comm(), _vec, INSERT_VALUES, SCATTER_FORWARD);
     }
 
@@ -511,21 +521,61 @@ template <typename T>
 PetscVector<T> &
 PetscVector<T>::operator = (const PetscVector<T> & v)
 {
+  enum AssignmentType { ParallelToSerial, SerialToParallel, SameToSame, Error };
+
   parallel_object_only();
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<ParallelType>::type>(this->type())));
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<ParallelType>::type>(v.type())));
+
+  if (this == &v)
+    return *this;
 
   this->_restore_array();
   v._restore_array();
 
   libmesh_assert_equal_to (this->size(), v.size());
-  libmesh_assert_equal_to (this->local_size(), v.local_size());
   libmesh_assert (v.closed());
 
+  AssignmentType assign_type = Error;
+  if (this->is_effectively_serial() && !v.is_effectively_serial())
+    assign_type = ParallelToSerial;
+  else if (!this->is_effectively_serial() && v.is_effectively_serial())
+    assign_type = SerialToParallel;
+  else if (this->local_size() == v.local_size())
+    assign_type = SameToSame;
 
-  LibmeshPetscCall(VecCopy (v._vec, this->_vec));
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<AssignmentType>::type>(assign_type)));
 
-  libmesh_assert(this->comm().verify(int(this->type())));
+  switch (assign_type)
+    {
+      case ParallelToSerial:
+      {
+          // scatter from parallel to serial
+          libmesh_assert(v.comm().size() > 1);
+          WrappedPetsc<VecScatter> scatter;
+          LibmeshPetscCall(VecScatterCreateToAll(v._vec, scatter.get(), nullptr));
+          VecScatterBeginEnd(v.comm(), scatter, v._vec, _vec, INSERT_VALUES, SCATTER_FORWARD);
+          break;
+      }
+      case SameToSame:
+        // serial to serial or parallel to parallel
+        LibmeshPetscCall(VecCopy(v._vec, _vec));
+        break;
+      case SerialToParallel:
+        libmesh_not_implemented_msg(
+            "Scattering from a serial vector on every rank to a parallel vector is not behavior we "
+            "define because we do not verify the serial vector is the same on each rank");
+      default:
+        libmesh_error_msg("Unhandled vector combination");
+    }
 
-  if (this->type() == GHOSTED)
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<ParallelType>::type>(this->type())));
+
+  if (this->is_effectively_ghosted())
     VecGhostUpdateBeginEnd(this->comm(), _vec, INSERT_VALUES, SCATTER_FORWARD);
 
   this->_is_closed = true;
@@ -566,7 +616,7 @@ PetscVector<T>::operator = (const std::vector<T> & v)
     }
 
   // Make sure ghost dofs are up to date
-  if (this->type() == GHOSTED)
+  if (this->is_effectively_ghosted())
     this->close();
 
   return *this;
@@ -579,99 +629,21 @@ void PetscVector<T>::localize (NumericVector<T> & v_local_in) const
 {
   parallel_object_only();
 
-  this->_restore_array();
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<ParallelType>::type>(this->type())));
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<ParallelType>::type>(v_local_in.type())));
 
-  // Make sure the NumericVector passed in is really a PetscVector
-  PetscVector<T> * v_local = cast_ptr<PetscVector<T> *>(&v_local_in);
-
-  libmesh_assert(v_local);
-  // v_local_in should be closed
-  libmesh_assert(v_local->closed());
-  libmesh_assert_equal_to (v_local->size(), this->size());
-  // 1) v_local_in is a large vector to hold the whole world
-  // 2) v_local_in is a ghosted vector
-  // 3) v_local_in is a parallel vector
-  // Cases 2) and 3) should be scalable
-  libmesh_assert(this->size()==v_local->local_size() || this->local_size()==v_local->local_size());
-
-
-  if (v_local->type() == SERIAL && this->size() == v_local->local_size())
-  {
-    WrappedPetsc<VecScatter> scatter;
-    LibmeshPetscCall(VecScatterCreateToAll(_vec, scatter.get(), nullptr));
-    VecScatterBeginEnd(this->comm(), scatter, _vec, v_local->_vec, INSERT_VALUES, SCATTER_FORWARD);
-  }
-  // Two vectors have the same size, and we should just do a simple copy.
-  // v_local could be either a parallel or ghosted vector
-  else if (this->local_size() == v_local->local_size())
-    LibmeshPetscCall(VecCopy(_vec,v_local->_vec));
-  else
-    libmesh_error_msg("Vectors are inconsistent");
-
-  // Make sure ghost dofs are up to date
-  // We do not call "close" here to save a global reduction
-  if (v_local->type() == GHOSTED)
-    VecGhostUpdateBeginEnd(this->comm(), v_local->_vec, INSERT_VALUES, SCATTER_FORWARD);
+  v_local_in = *this;
 }
 
 
 
 template <typename T>
 void PetscVector<T>::localize (NumericVector<T> & v_local_in,
-                               const std::vector<numeric_index_type> & send_list) const
+                               const std::vector<numeric_index_type> & /*send_list*/) const
 {
-  parallel_object_only();
-
-  libmesh_assert(this->comm().verify(int(this->type())));
-  libmesh_assert(this->comm().verify(int(v_local_in.type())));
-
-  // FIXME: Workaround for a strange bug at large-scale.
-  // If we have ghosting, PETSc lets us just copy the solution, and
-  // doing so avoids a segfault?
-  if (v_local_in.type() == GHOSTED &&
-      this->type() == PARALLEL)
-    {
-      v_local_in = *this;
-      return;
-    }
-
-  // Normal code path begins here
-
-  this->_restore_array();
-
-  // Make sure the NumericVector passed in is really a PetscVector
-  PetscVector<T> * v_local = cast_ptr<PetscVector<T> *>(&v_local_in);
-
-  libmesh_assert(v_local);
-  libmesh_assert_equal_to (v_local->size(), this->size());
-  libmesh_assert_less_equal (send_list.size(), v_local->size());
-
-  const numeric_index_type n_sl =
-    cast_int<numeric_index_type>(send_list.size());
-
-  std::vector<PetscInt> idx(n_sl + this->local_size());
-  for (numeric_index_type i=0; i<n_sl; i++)
-    idx[i] = static_cast<PetscInt>(send_list[i]);
-  for (auto i : make_range(this->local_size()))
-    idx[n_sl+i] = i + this->first_local_index();
-
-  // Create the index set & scatter objects
-  WrappedPetsc<IS> is;
-  PetscInt * idxptr = idx.empty() ? nullptr : idx.data();
-  LibmeshPetscCall(ISCreateGeneral(this->comm().get(), n_sl+this->local_size(),
-                                   idxptr, PETSC_USE_POINTER, is.get()));
-
-  WrappedPetsc<VecScatter> scatter;
-  LibmeshPetscCall(VecScatterCreate(_vec,          is,
-                                    v_local->_vec, is,
-                                    scatter.get()));
-
-  // Perform the scatter
-  VecScatterBeginEnd(this->comm(), scatter, _vec, v_local->_vec, INSERT_VALUES, SCATTER_FORWARD);
-
-  // Make sure ghost dofs are up to date
-  if (v_local->type() == GHOSTED)
-    v_local->close();
+  this->localize(v_local_in);
 }
 
 
@@ -1000,9 +972,10 @@ void PetscVector<T>::pointwise_mult (const NumericVector<T> & vec1,
   // Call PETSc function.
   LibmeshPetscCall(VecPointwiseMult(_vec, vec1_petsc->vec(), vec2_petsc->vec()));
 
-  libmesh_assert(this->comm().verify(int(this->type())));
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<ParallelType>::type>(this->type())));
 
-  if (this->type() == GHOSTED)
+  if (this->is_effectively_ghosted())
     VecGhostUpdateBeginEnd(this->comm(), _vec, INSERT_VALUES, SCATTER_FORWARD);
 
   this->_is_closed = true;
@@ -1023,9 +996,10 @@ void PetscVector<T>::pointwise_divide (const NumericVector<T> & vec1,
   // Call PETSc function.
   LibmeshPetscCall(VecPointwiseDivide(_vec, vec1_petsc->vec(), vec2_petsc->vec()));
 
-  libmesh_assert(this->comm().verify(int(this->type())));
+  libmesh_assert(this->comm().verify(
+      static_cast<typename std::underlying_type<ParallelType>::type>(this->type())));
 
-  if (this->type() == GHOSTED)
+  if (this->is_effectively_ghosted())
     VecGhostUpdateBeginEnd(this->comm(), _vec, INSERT_VALUES, SCATTER_FORWARD);
 
   this->_is_closed = true;
@@ -1039,14 +1013,12 @@ void PetscVector<T>::print_matlab (const std::string & name) const
   this->_restore_array();
   libmesh_assert (this->closed());
 
-
-  WrappedPetsc<PetscViewer> petsc_viewer;
-  LibmeshPetscCall(PetscViewerCreate (this->comm().get(), petsc_viewer.get()));
-
   // Create an ASCII file containing the matrix
   // if a filename was provided.
   if (name != "")
     {
+      WrappedPetsc<PetscViewer> petsc_viewer;
+
       LibmeshPetscCall(PetscViewerASCIIOpen(this->comm().get(),
                                             name.c_str(),
                                             petsc_viewer.get()));
@@ -1090,7 +1062,7 @@ void PetscVector<T>::create_subvector(NumericVector<T> & subvector,
   parallel_object_only();
 
   libmesh_error_msg_if(
-      subvector.type() == GHOSTED,
+      subvector.is_effectively_ghosted(),
       "We do not support scattering parallel information to ghosts for subvectors");
 
   this->_restore_array();
@@ -1105,29 +1077,65 @@ void PetscVector<T>::create_subvector(NumericVector<T> & subvector,
   // If not, we use the appropriate PETSc routines to initialize it.
   if (!petsc_subvector->initialized())
     {
-      libmesh_assert(petsc_subvector->_type == AUTOMATIC || petsc_subvector->_type == PARALLEL);
+      if (this->is_effectively_serial())
+        {
+          libmesh_assert(this->comm().verify(rows.size()));
+          LibmeshPetscCall(VecCreateSeq(this->comm().get(), rows.size(), &(petsc_subvector->_vec)));
 
-      if (supplying_global_rows)
-        // Initialize the petsc_subvector to have enough space to hold
-        // the entries which will be scattered into it.  Note: such an
-        // init() function (where we let PETSc decide the number of local
-        // entries) is not currently offered by the PetscVector
-        // class.  Should we differentiate here between sequential and
-        // parallel vector creation based on this->n_processors() ?
-        LibmeshPetscCall(VecCreateMPI(this->comm().get(),
-                                      PETSC_DECIDE,                    // n_local
-                                      cast_int<PetscInt>(rows.size()), // n_global
-                                      &(petsc_subvector->_vec)));
+#ifdef LIBMESH_ENABLE_DEPRECATED
+          // In the past we always created PARALLEL subvectors from
+          // GHOSTED vectors, but this behavior must now be specified
+          // downstream when it's desired, by setting the subvector
+          // type in advance.
+          petsc_subvector->_type = (this->type() == SERIAL) ? SERIAL : PARALLEL;
+
+          if (petsc_subvector->type() == AUTOMATIC &&
+              this->type() != petsc_subvector->type())
+            libmesh_deprecated();
+#else
+          // If the subvector already had a type, let's not change it.
+          // If it was just at the default AUTOMATIC, let's pick the
+          // true type from the supervector.
+          if (petsc_subvector->type() == AUTOMATIC)
+            petsc_subvector->_type = this->type();
+#endif
+        }
       else
-        LibmeshPetscCall(VecCreateMPI(this->comm().get(),
-                                      cast_int<PetscInt>(rows.size()),
-                                      PETSC_DETERMINE,
-                                      &(petsc_subvector->_vec)));
+        {
+#ifndef LIBMESH_ENABLE_DEPRECATED
+          // We're only supporting PARALLEL subvectors in parallel
+          // so far, but we want to leave other possible API inputs
+          // marked as invalid so we can add support for other
+          // subvector types later.
+          if (petsc_subvector->type() != PARALLEL &&
+              (petsc_subvector->type() != AUTOMATIC ||
+               this->type() != PARALLEL))
+            libmesh_not_implemented_msg("Cannot yet create non-PARALLEL subvectors in parallel");
+#endif
+
+          if (supplying_global_rows)
+            // Initialize the petsc_subvector to have enough space to hold
+            // the entries which will be scattered into it.  Note: such an
+            // init() function (where we let PETSc decide the number of local
+            // entries) is not currently offered by the PetscVector
+            // class.  Should we differentiate here between sequential and
+            // parallel vector creation based on this->n_processors() ?
+            LibmeshPetscCall(VecCreateMPI(this->comm().get(),
+                                          PETSC_DECIDE,                    // n_local
+                                          cast_int<PetscInt>(rows.size()), // n_global
+                                          &(petsc_subvector->_vec)));
+          else
+            LibmeshPetscCall(VecCreateMPI(this->comm().get(),
+                                          cast_int<PetscInt>(rows.size()),
+                                          PETSC_DETERMINE,
+                                          &(petsc_subvector->_vec)));
+
+          // We created a parallel vector
+          petsc_subvector->_type = PARALLEL;
+        }
 
       LibmeshPetscCall(VecSetFromOptions (petsc_subvector->_vec));
 
-      // We created a parallel vector
-      petsc_subvector->_type = PARALLEL;
 
       // Mark the subvector as initialized
       petsc_subvector->_is_initialized = true;
@@ -1205,7 +1213,7 @@ void PetscVector<T>::_get_array(bool read_only) const
       std::scoped_lock lock(_petsc_get_restore_array_mutex);
       if (!_array_is_present.load(std::memory_order_relaxed))
         {
-                  if (this->type() != GHOSTED)
+          if (!this->is_effectively_ghosted())
             {
               if (read_only)
                 {
@@ -1264,7 +1272,7 @@ void PetscVector<T>::_restore_array() const
       std::scoped_lock lock(_petsc_get_restore_array_mutex);
       if (_array_is_present.load(std::memory_order_relaxed))
         {
-                  if (this->type() != GHOSTED)
+          if (!this->is_effectively_ghosted())
             {
               if (_values_read_only)
                 LibmeshPetscCall(VecRestoreArrayRead (_vec, &_read_only_values));
@@ -1328,7 +1336,7 @@ PetscVector<T>::restore_subvector(std::unique_ptr<NumericVector<T>> subvector,
   Vec subvec = petsc_subvector->vec();
   LibmeshPetscCall(VecRestoreSubVector(_vec, parent_is, &subvec));
 
-  if (this->type() == GHOSTED)
+  if (this->is_effectively_ghosted())
     VecGhostUpdateBeginEnd(this->comm(), _vec, INSERT_VALUES, SCATTER_FORWARD);
 
   this->_is_closed = true;

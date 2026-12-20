@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -34,24 +34,6 @@ namespace libMesh
 const int Tet4::num_nodes;
 const int Tet4::nodes_per_side;
 const int Tet4::nodes_per_edge;
-
-const unsigned int Tet4::side_nodes_map[Tet4::num_sides][Tet4::nodes_per_side] =
-  {
-    {0, 2, 1}, // Side 0
-    {0, 1, 3}, // Side 1
-    {1, 2, 3}, // Side 2
-    {2, 0, 3}  // Side 3
-  };
-
-const unsigned int Tet4::edge_nodes_map[Tet4::num_edges][Tet4::nodes_per_edge] =
-  {
-    {0, 1}, // Edge 0
-    {1, 2}, // Edge 1
-    {0, 2}, // Edge 2
-    {0, 3}, // Edge 3
-    {1, 3}, // Edge 4
-    {2, 3}  // Edge 5
-  };
 
 // ------------------------------------------------------------
 // Tet4 class member functions
@@ -316,6 +298,9 @@ Point Tet4::true_centroid () const
 
 Real Tet4::volume () const
 {
+  // This specialization is good for non-Lagrange mappings too!  Even
+  // with differing vertex weights we've still got p=1 planar faces.
+
   // The volume of a tetrahedron is 1/6 the box product formed
   // by its base and apex vectors
   Point a = point(3) - point(0);
@@ -623,6 +608,19 @@ ElemType Tet4::side_type (const unsigned int libmesh_dbg_var(s)) const
 {
   libmesh_assert_less (s, 4);
   return TRI3;
+}
+
+
+Point
+Tet4::side_vertex_average_normal(const unsigned int s) const
+{
+  libmesh_assert_less (s, 4);
+  const Point n1 = this->point(side_nodes_map[s][1]) -
+                   this->point(side_nodes_map[s][0]);
+  const Point n2 = this->point(side_nodes_map[s][2]) -
+                   this->point(side_nodes_map[s][1]);
+  const Point pointing_out = n1.cross(n2);
+  return pointing_out.unit();
 }
 
 

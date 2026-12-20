@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -31,6 +31,7 @@
 #include "libmesh/libmesh.h"
 #include "libmesh/petsc_macro.h"
 #include "libmesh/wrapped_petsc.h"
+#include "libmesh/system.h"
 
 // Petsc includes
 #include "petscpc.h"
@@ -80,6 +81,17 @@ public:
    * Tells PETSc to use the user-specified preconditioner.
    */
   static void set_petsc_preconditioner_type (const PreconditionerType & preconditioner_type, PC & pc);
+
+  /**
+   * Builds PETSc auxiliary data needed by preconditioners such as hypre ams/ads.
+   */
+#ifdef LIBMESH_HAVE_PETSC_HYPRE
+  static void set_petsc_aux_data (PC & pc, System & sys, const unsigned v = 0);
+  static void set_hypre_ams_data (PC & pc, System & sys, const unsigned v);
+  static void set_hypre_ads_data (PC & pc, System & sys, const unsigned v);
+#else
+  static void set_petsc_aux_data (PC &, System &, const unsigned = 0) {}
+#endif
 
 protected:
 

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -93,18 +93,8 @@ void ExplicitSystem::solve ()
 
 void ExplicitSystem::add_system_rhs ()
 {
-  // Possible that we cleared the _vectors but
-  // forgot to update the rhs pointer?
-  if (this->n_vectors() == 0)
-    rhs = nullptr;
-
-
-  // Only need to add the rhs if it isn't there
-  // already!
-  if (rhs == nullptr)
-    rhs = &(this->add_vector ("RHS Vector", false));
-
-  libmesh_assert(rhs);
+  // Add the rhs if it isn't in the system vector storage already
+  rhs = &(this->add_dual_vector ("RHS Vector"));
 }
 
 } // namespace libMesh

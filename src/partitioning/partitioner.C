@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -28,6 +28,7 @@
 #include "libmesh/mesh_base.h"
 #include "libmesh/mesh_tools.h"
 #include "libmesh/mesh_communication.h"
+#include "libmesh/node_range.h"
 #include "libmesh/parallel_ghost_sync.h"
 #include "libmesh/wrapped_petsc.h"
 #include "libmesh/boundary_info.h"
@@ -218,14 +219,24 @@ void Partitioner::partition (MeshBase & mesh,
       return;
     }
 
-  // First assign a temporary partitioning to any unpartitioned elements
-  Partitioner::partition_unpartitioned_elements(mesh, n_parts);
+  // First assign a temporary partitioning to any unpartitioned elements.  A spatially
+  // coherent assignment is only worth its parallel sort for a partitioner that refines what
+  // it is handed; the other partitioners just need one that is consistent across processors,
+  // which the cheap traversal-order assignment already is on a replicated mesh.
+  Partitioner::partition_unpartitioned_elements
+    (mesh, n_parts,
+     /*spatial_indexing=*/!(mesh.is_replicated() && this->partitions_from_scratch()));
 
   // Call the partitioning function
   this->_do_partition(mesh,n_parts);
 
   // Set the parent's processor ids
   Partitioner::set_parent_processor_ids(mesh);
+
+  // Ghosting functors may iterate over local elements while we
+  // redistribute, so cached local ranges must reflect the new element
+  // processor ids
+  mesh.update_post_partitioning();
 
   // Redistribute elements if necessary, before setting node processor
   // ids, to make sure those will be set consistently
@@ -278,8 +289,11 @@ void Partitioner::repartition (MeshBase & mesh,
       return;
     }
 
-  // First assign a temporary partitioning to any unpartitioned elements
-  Partitioner::partition_unpartitioned_elements(mesh, n_parts);
+  // First assign a temporary partitioning to any unpartitioned elements; see partition()
+  // for why the indexing is chosen this way.
+  Partitioner::partition_unpartitioned_elements
+    (mesh, n_parts,
+     /*spatial_indexing=*/!(mesh.is_replicated() && this->partitions_from_scratch()));
 
   // Call the partitioning function
   this->_do_repartition(mesh,n_parts);
@@ -289,6 +303,10 @@ void Partitioner::repartition (MeshBase & mesh,
 
   // Set the node's processor ids
   Partitioner::set_node_processor_ids(mesh);
+
+  // Give derived Mesh classes a chance to update any cached data to
+  // reflect the new partitioning
+  mesh.update_post_partitioning();
 }
 
 
@@ -306,11 +324,22 @@ bool Partitioner::single_partition (MeshBase & mesh)
   // that rank might need to be informed of a change.
   mesh.comm().max(changed_pid);
 
-  // We may need to redistribute, in case someone (like our unit
-  // tests) is doing something silly (like moving a whole
-  // already-distributed mesh back onto rank 0).
   if (changed_pid)
+  {
+    // Ghosting functors may iterate over local elements while we
+    // redistribute, so cached local ranges must reflect the new
+    // element processor ids
+    mesh.update_post_partitioning();
+
+    // We may need to redistribute, in case someone (like our unit
+    // tests) is doing something silly (like moving a whole
+    // already-distributed mesh back onto rank 0).
     mesh.redistribute();
+
+    // Even single_partition can be a change, if we're starting with
+    // any unpartitioned elements or nodes
+    mesh.update_post_partitioning();
+  }
 
   return changed_pid;
 }
@@ -351,6 +380,16 @@ void Partitioner::partition_unpartitioned_elements (MeshBase & mesh)
 
 void Partitioner::partition_unpartitioned_elements (MeshBase & mesh,
                                                     const unsigned int n_subdomains)
+{
+  Partitioner::partition_unpartitioned_elements(mesh, n_subdomains,
+                                                /*spatial_indexing=*/true);
+}
+
+
+
+void Partitioner::partition_unpartitioned_elements (MeshBase & mesh,
+                                                    const unsigned int n_subdomains,
+                                                    const bool spatial_indexing)
 {
   MeshBase::element_iterator       it  = mesh.unpartitioned_elements_begin();
   const MeshBase::element_iterator end = mesh.unpartitioned_elements_end();
@@ -394,16 +433,22 @@ void Partitioner::partition_unpartitioned_elements (MeshBase & mesh,
 
   // Calling this on all processors a unique range in [0,n_unpartitioned_elements) is constructed.
   // Only the indices for the elements we pass in are returned in the array.
-  MeshCommunication().find_global_indices (mesh.comm(),
-                                           MeshTools::create_bounding_box(mesh), it, end,
-                                           global_indices);
+  // Without the spatial indexing an element's position in the traversal of the range is used
+  // instead, which a replicated mesh reaches in the same order on every processor and which
+  // therefore indexes [0, n_unpartitioned_elements) just as uniquely, at no cost.
+  if (spatial_indexing)
+    MeshCommunication().find_global_indices (mesh.comm(),
+                                             MeshTools::create_bounding_box(mesh), it, end,
+                                             global_indices);
+  else
+    libmesh_assert (mesh.is_replicated());
 
   dof_id_type cnt=0;
   for (auto & elem : as_range(it, end))
     {
-      libmesh_assert_less (cnt, global_indices.size());
+      libmesh_assert (!spatial_indexing || cnt < global_indices.size());
       const dof_id_type global_index =
-        global_indices[cnt++];
+        spatial_indexing ? global_indices[cnt++] : cnt++;
 
       libmesh_assert_less (global_index, subdomain_bounds.back());
       libmesh_assert_less (global_index, n_unpartitioned_elements);
@@ -419,6 +464,9 @@ void Partitioner::partition_unpartitioned_elements (MeshBase & mesh,
       elem->processor_id() = subdomain_id;
       //libMesh::out << "assigning " << global_index << " to " << subdomain_id << std::endl;
     }
+
+  // Even a temporary partitioning may invalidate some mesh caches
+  mesh.update_post_partitioning();
 }
 
 
@@ -742,7 +790,7 @@ void Partitioner::set_interface_node_processor_ids_petscpartitioner(MeshBase & m
   // This function must be run on all processors at once
   libmesh_parallel_only(mesh.comm());
 
-#if LIBMESH_HAVE_PETSC
+#ifdef LIBMESH_HAVE_PETSC
   std::map<std::pair<processor_id_type, processor_id_type>, std::set<dof_id_type>> processor_pair_to_nodes;
 
   processor_pairs_to_interface_nodes(mesh, processor_pair_to_nodes);
@@ -863,10 +911,9 @@ void Partitioner::set_node_processor_ids(MeshBase & mesh)
 
   // Start from scratch here: nodes we used to own may not be
   // eligible for us to own any more.
-  for (auto & node : mesh.node_ptr_range())
-    {
-      node->processor_id() = DofObject::invalid_processor_id;
-    }
+  Threads::parallel_for_each
+    (mesh.node_stored_range(), [](Node * node)
+     { node->processor_id() = DofObject::invalid_processor_id; });
 
   // Loop over all the active elements
   for (auto & elem : mesh.active_element_ptr_range())
@@ -926,10 +973,21 @@ void Partitioner::set_node_processor_ids(MeshBase & mesh)
     // overwriting valid active node pids with pids from subactive
     // elements.
     std::unordered_set<dof_id_type> bad_pids;
+    Threads::spin_mutex pid_mtx;
 
-    for (auto & node : mesh.node_ptr_range())
-      if (node->processor_id() == DofObject::invalid_processor_id)
-        bad_pids.insert(node->id());
+    Threads::parallel_for
+      (mesh.node_stored_range(),
+       [&bad_pids, &pid_mtx](const NodeRange & range)
+       {
+         std::unordered_set<dof_id_type> my_bad_pids;
+         for (const Node * node : range)
+           if (node->processor_id() == DofObject::invalid_processor_id)
+             my_bad_pids.insert(node->id());
+
+         Threads::spin_mutex::scoped_lock lock(pid_mtx);
+
+         bad_pids.merge(my_bad_pids);
+       });
 
     // If we assign our temporary ids by looping from finer elements
     // to coarser elements, we'll always get an id from the finest
@@ -1184,8 +1242,8 @@ void Partitioner::build_graph (const MeshBase & mesh)
   _dual_graph.resize(n_active_local_elem);
   _local_id_to_elem.resize(n_active_local_elem);
 
-  // We may need to communicate constraint-row-based connections
-  // between processors
+  // We may need to communicate constraint-row-based and
+  // boundary-interior connections between processors
   std::unordered_map<processor_id_type,
     std::vector<std::pair<dof_id_type, dof_id_type>>> connections_to_push;
 
@@ -1286,6 +1344,13 @@ void Partitioner::build_graph (const MeshBase & mesh)
                 _global_index_by_pid_map[neighbor->id()];
 
               graph_row.push_back(neighbor_global_index_by_pid);
+
+              // We can't be sure if the interior element's owner sees
+              // this boundary element, so to get a symmetric
+              // connectivity graph we'll need to tell them about us.
+              if (neighbor->processor_id() != mesh.processor_id())
+                connections_to_push[neighbor->processor_id()].emplace_back
+                  (global_index_by_pid, neighbor_global_index_by_pid);
             }
         }
 
@@ -1298,6 +1363,12 @@ void Partitioner::build_graph (const MeshBase & mesh)
             _global_index_by_pid_map[neighbor->id()];
 
           graph_row.push_back(neighbor_global_index_by_pid);
+
+          // We can't be sure if the boundary element's owner sees
+          // this interior element either.
+          if (neighbor->processor_id() != mesh.processor_id())
+            connections_to_push[neighbor->processor_id()].emplace_back
+              (global_index_by_pid, neighbor_global_index_by_pid);
         }
 
       // Check for any constraining elements
@@ -1355,8 +1426,10 @@ void Partitioner::build_graph (const MeshBase & mesh)
   // Partitioners like Parmetis require a symmetric adjacency matrix,
   // but if we have an assembly element constrained by a spline
   // NodeElem owned by another processor, it's possible that that
-  // processor doesn't see our assembly element.  Let's push those
-  // entries, to ensure they're counted on both sides.
+  // processor doesn't see our assembly element.  The same holds for
+  // a boundary element and an interior element it touches, e.g. on a
+  // distributed mesh that does not ghost boundary elements.  Let's
+  // push those entries, to ensure they're counted on both sides.
   auto symmetrize_entries =
     [this, first_local_elem]
     (processor_id_type /*src_pid*/,

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -38,32 +38,6 @@ namespace libMesh
 const int Hex8::num_nodes;
 const int Hex8::nodes_per_side;
 const int Hex8::nodes_per_edge;
-
-const unsigned int Hex8::side_nodes_map[Hex8::num_sides][Hex8::nodes_per_side] =
-  {
-    {0, 3, 2, 1}, // Side 0
-    {0, 1, 5, 4}, // Side 1
-    {1, 2, 6, 5}, // Side 2
-    {2, 3, 7, 6}, // Side 3
-    {3, 0, 4, 7}, // Side 4
-    {4, 5, 6, 7}  // Side 5
-  };
-
-const unsigned int Hex8::edge_nodes_map[Hex8::num_edges][Hex8::nodes_per_edge] =
-  {
-    {0, 1}, // Edge 0
-    {1, 2}, // Edge 1
-    {2, 3}, // Edge 2
-    {0, 3}, // Edge 3
-    {0, 4}, // Edge 4
-    {1, 5}, // Edge 5
-    {2, 6}, // Edge 6
-    {3, 7}, // Edge 7
-    {4, 5}, // Edge 8
-    {5, 6}, // Edge 9
-    {6, 7}, // Edge 10
-    {4, 7}  // Edge 11
-  };
 
 // ------------------------------------------------------------
 // Hex8 class member functions
@@ -414,6 +388,10 @@ Point Hex8::true_centroid () const
 
 Real Hex8::volume () const
 {
+  // This specialization is good for Lagrange mappings only in general
+  if (this->mapping_type() != LAGRANGE_MAP)
+    return this->Elem::volume();
+
   // Make copies of our points.  It makes the subsequent calculations a bit
   // shorter and avoids dereferencing the same pointer multiple times.
   Point
@@ -527,6 +505,31 @@ Hex8::side_type (const unsigned int libmesh_dbg_var(s)) const
 {
   libmesh_assert_less (s, 6);
   return QUAD4;
+}
+
+
+Point
+Hex8::side_vertex_average_normal(const unsigned int s) const
+{
+  libmesh_assert_less (s, 6);
+  libmesh_assert_equal_to(this->mapping_type(), LAGRANGE_MAP);
+
+  // At the side vertex average, things simplify a bit
+  // We get the side "plane" normal at all vertices, then average them
+  Point normal;
+  Point current_edge = this->point(side_nodes_map[s][1]) -
+                       this->point(side_nodes_map[s][0]);
+  for (auto i : make_range(4))
+  {
+    const Point next_edge = this->point(side_nodes_map[s][(i + 2) % 4]) -
+                            this->point(side_nodes_map[s][(i + 1) % 4]);
+    const Point normal_at_vertex = current_edge.cross(next_edge);
+    // Note: unweighted and unnormalized sum matches the FE computation of normals
+    normal += normal_at_vertex;
+    current_edge = next_edge;
+  }
+  normal /= 4;
+  return normal.unit();
 }
 
 

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -81,22 +81,6 @@ extern "C"
 
     PetscFunctionReturn(LIBMESH_PETSC_SUCCESS);
   }
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  PetscErrorCode __libmesh_petsc_preconditioner_setup (PC pc)
-  {
-    PetscFunctionBegin;
-    libmesh_deprecated();
-    PetscFunctionReturn(libmesh_petsc_preconditioner_setup(pc));
-  }
-
-  PetscErrorCode __libmesh_petsc_preconditioner_apply(PC pc, Vec x, Vec y)
-  {
-    PetscFunctionBegin;
-    libmesh_deprecated();
-    PetscFunctionReturn(libmesh_petsc_preconditioner_apply(pc, x, y));
-  }
-#endif
 } // end extern "C"
 
 
@@ -108,10 +92,6 @@ PetscLinearSolver<T>::PetscLinearSolver(const libMesh::Parallel::Communicator & 
   _restrict_solve_to_is_complement(nullptr),
   _subset_solve_mode(SUBSET_ZERO)
 {
-  if (this->n_processors() == 1)
-    this->_preconditioner_type = ILU_PRECOND;
-  else
-    this->_preconditioner_type = BLOCK_JACOBI_PRECOND;
 }
 
 
@@ -121,8 +101,6 @@ void PetscLinearSolver<T>::clear ()
 {
   if (this->initialized())
     {
-      this->_is_initialized = false;
-
       // Calls specialized destroy() functions
       if (_restrict_solve_to_is)
         _restrict_solve_to_is.reset_to_zero();
@@ -133,16 +111,7 @@ void PetscLinearSolver<T>::clear ()
       // to nullptr, so that behavior is maintained here.
       _ksp.destroy();
 
-      // Mimic PETSc default solver and preconditioner
-      this->_solver_type = GMRES;
-
-      if (!this->_preconditioner)
-        {
-          if (this->n_processors() == 1)
-            this->_preconditioner_type = ILU_PRECOND;
-          else
-            this->_preconditioner_type = BLOCK_JACOBI_PRECOND;
-        }
+      LinearSolver<T>::clear();
     }
 }
 
@@ -237,9 +206,10 @@ void PetscLinearSolver<T>::init (PetscMatrixBase<T> * matrix,
 
 template <typename T>
 void
-PetscLinearSolver<T>::init_names (const System & sys)
+PetscLinearSolver<T>::init_systems (const System & sys)
 {
   petsc_auto_fieldsplit(this->pc(), sys);
+  PetscPreconditioner<T>::set_petsc_aux_data(_pc, const_cast<System &>(sys));
 }
 
 
@@ -773,8 +743,13 @@ LinearConvergenceReason PetscLinearSolver<T>::get_converged_reason() const
 
   switch(reason)
     {
+#if PETSC_VERSION_LESS_THAN(3,24,0)
     case KSP_CONVERGED_RTOL_NORMAL     : return CONVERGED_RTOL_NORMAL;
     case KSP_CONVERGED_ATOL_NORMAL     : return CONVERGED_ATOL_NORMAL;
+#else
+    case KSP_CONVERGED_RTOL_NORMAL_EQUATIONS : return CONVERGED_RTOL_NORMAL;
+    case KSP_CONVERGED_ATOL_NORMAL_EQUATIONS : return CONVERGED_ATOL_NORMAL;
+#endif
     case KSP_CONVERGED_RTOL            : return CONVERGED_RTOL;
     case KSP_CONVERGED_ATOL            : return CONVERGED_ATOL;
     case KSP_CONVERGED_ITS             : return CONVERGED_ITS;

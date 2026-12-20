@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -22,9 +22,11 @@
 
 // Local Includes
 #include "libmesh/ghosting_functor.h"
+#include "libmesh/threads.h"
 
 // C++ Includes
 #include <memory>
+#include <unordered_map>
 
 namespace libMesh
 {
@@ -36,6 +38,9 @@ class PeriodicBoundaries;
  * This class implements the original default geometry ghosting
  * requirements in libMesh: point neighbors on the same manifold,
  * including across periodic boundaries, and interior_parent elements.
+ * On meshes with elements of more than one dimension, it also ghosts
+ * every element which shares a node of a lower-dimensional element
+ * with an element in the range.
  *
  * \author Roy H. Stogner
  * \date 2016
@@ -49,10 +54,6 @@ public:
    */
   GhostPointNeighbors(const MeshBase & mesh) :
       GhostingFunctor(mesh)
-#ifdef LIBMESH_ENABLE_PERIODIC
-      ,
-      _periodic_bcs(nullptr)
-#endif
     {}
 
   /**
@@ -60,13 +61,6 @@ public:
    */
   GhostPointNeighbors(const GhostPointNeighbors & other) :
       GhostingFunctor(other)
-#ifdef LIBMESH_ENABLE_PERIODIC
-        ,
-      // We do not simply want to copy over the other's periodic bcs because
-      // they may very well correspond to periodic bcs from a \p DofMap entirely
-      // unrelated to any \p DofMaps that depend on this objects ghosting
-      _periodic_bcs(nullptr)
-#endif
     {}
 
   /**
@@ -76,15 +70,12 @@ public:
   virtual std::unique_ptr<GhostingFunctor> clone () const override
   { return std::make_unique<GhostPointNeighbors>(*this); }
 
-#ifdef LIBMESH_ENABLE_PERIODIC
-  // Set PeriodicBoundaries to couple
-  void set_periodic_boundaries(const PeriodicBoundaries * periodic_bcs) override
-  { _periodic_bcs = periodic_bcs; }
-#endif
-
   /**
    * If we have periodic boundaries, then we'll need the mesh to have
    * an updated point locator whenever we're about to query them.
+   *
+   * We also forget the elements we found at each node of a
+   * lower-dimensional element, since the mesh may have changed.
    */
   virtual void mesh_reinit () override;
 
@@ -96,8 +87,9 @@ public:
 
   /**
    * For the specified range of active elements, find their point
-   * neighbors and interior_parent elements, ignoring those on
-   * processor p.
+   * neighbors, their interior_parent elements, and the active elements
+   * sharing their nodes which are nodes of lower-dimensional
+   * elements, ignoring those on processor p.
    */
   virtual void operator() (const MeshBase::const_element_iterator & range_begin,
                            const MeshBase::const_element_iterator & range_end,
@@ -105,9 +97,29 @@ public:
                            map_type & coupled_elements) override;
 
 private:
-#ifdef LIBMESH_ENABLE_PERIODIC
-  const PeriodicBoundaries * _periodic_bcs;
-#endif
+
+  /**
+   * The ids of the elements touching each node of a
+   * lower-dimensional element, keyed by the id of that node.  Point
+   * neighbors don't include elements of other dimensions, so we find
+   * those here.  operator() builds this when it is first needed after
+   * construction or mesh_reinit(), and checks each entry it uses in
+   * case the mesh has changed since.
+   */
+  std::unordered_multimap<dof_id_type, dof_id_type> _mixed_dim_node_elems;
+
+  /**
+   * Whether _mixed_dim_node_elems has been built since construction or
+   * the last mesh_reinit().
+   */
+  bool _have_mixed_dim_node_elems = false;
+
+  /**
+   * Serializes the building of _mixed_dim_node_elems in operator(),
+   * which may be called from several threads at once when we are used
+   * as a coupling functor.
+   */
+  Threads::spin_mutex _mixed_dim_node_elems_mutex;
 };
 
 } // namespace libMesh

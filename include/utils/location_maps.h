@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -24,11 +24,11 @@
 
 // Local Includes
 #include "libmesh/libmesh_common.h"
+#include "libmesh/bounding_box.h"
 #include "libmesh/point.h"
 
 // C++ Includes
 #include <unordered_map>
-#include <vector>
 
 namespace libMesh
 {
@@ -74,8 +74,7 @@ protected:
 
 private:
   map_type          _map;
-  std::vector<Real> _lower_bound;
-  std::vector<Real> _upper_bound;
+  BoundingBox       _bbox;
 };
 
 } // namespace libMesh

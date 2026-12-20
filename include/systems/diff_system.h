@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -200,14 +200,6 @@ public:
   void attach_physics( DifferentiablePhysics * physics_in )
   { this->_diff_physics.push(physics_in->clone_physics());
     this->_diff_physics.top()->init_physics(*this);}
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  /**
-   * Swap current physics object with external object.  This is
-   * \deprecated for being too unsafe for easy use.
-   */
-  void swap_physics ( DifferentiablePhysics * & swap_physics );
-#endif // LIBMESH_ENABLE_DEPRECATED
 
   /**
    * Push a clone of a new physics object onto our stack, overriding

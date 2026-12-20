@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -83,6 +83,7 @@ enum ElemType : int {
                C0POLYGON = 39,
                // An arbitrary polyhedron with C0POLYGON sides
                C0POLYHEDRON = 40,
+               QUAD16 = 41,
                // Invalid
                INVALID_ELEM};   // should always be last
 

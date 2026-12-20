@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -173,6 +173,11 @@ public:
    * \returns A simple Polygon face for side i.
    */
   virtual std::unique_ptr<Elem> side_ptr (const unsigned int i) override final;
+
+  /**
+   * \returns A simple Polygon face for side i, but from a clone so it's const
+   */
+  virtual std::unique_ptr<Elem> side_ptr (const unsigned int i) const;
 
   /**
    * Rebuilds a simple Polygon coincident with face i.

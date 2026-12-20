@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -109,7 +109,8 @@ public:
   virtual void read (const std::string & name,
                      void * mesh_data=nullptr,
                      bool skip_renumber_nodes_and_elements=false,
-                     bool skip_find_neighbors=false) override;
+                     bool skip_find_neighbors=false,
+                     bool skip_detect_interior_parents=false) override;
   /**
    * Write the file specified by \p name.  Attempts to figure out the
    * proper method by the file extension.
@@ -214,6 +215,13 @@ public:
    * older libMesh behavior: leave all subdomain ids alone and woe
    * unto you if you weren't keeping track of them.
    *
+   * If \p prepare_after_stitching is true then we prepare the newly
+   * stitched mesh for use immediately after stitching.  If the mesh
+   * does not need to be completely prepared for use yet (e.g. because
+   * it will undergo further stitching etc. before repartitioning for
+   * load balancing is desired), this can be set to false to
+   * potentially improve performance.
+   *
    * \returns the count of how many nodes were merged between the two meshes.
    * This can be zero in the case of no matching nodes or if
    * \p merge_boundary_nodes_all_or_nothing was active and relevant.
@@ -227,7 +235,8 @@ public:
                              bool use_binary_search=true,
                              bool enforce_all_nodes_match_on_boundaries=false,
                              bool merge_boundary_nodes_all_or_nothing=false,
-                             bool remap_subdomain_ids=false);
+                             bool remap_subdomain_ids=false,
+                             bool prepare_after_stitching=true);
 
   /**
    * Similar to stitch_meshes, except that we stitch two adjacent surfaces within this mesh.
@@ -239,7 +248,8 @@ public:
                                bool verbose=true,
                                bool use_binary_search=true,
                                bool enforce_all_nodes_match_on_boundaries=false,
-                               bool merge_boundary_nodes_all_or_nothing=false);
+                               bool merge_boundary_nodes_all_or_nothing=false,
+                               bool prepare_after_stitching=true);
 
   /**
    * Deep copy of nodes and elements from another mesh object (used by
@@ -254,6 +264,16 @@ public:
    * If an \p id_remapping map is provided, then element subdomain ids
    * in \p other_mesh will be converted using it before adding them to
    * \p this mesh.
+   *
+   * For backwards compatibility, this does some limited mesh
+   * preparation after the copy: everything except for renumbering,
+   * remote element removal, and partitioning.  To skip just the
+   * step of that preparation which finds new neighbor_ptr links
+   * between elements, set \p skip_find_neighbors.  To skip all of
+   * that preparation, set \p skip_preparation.  If preparation is
+   * skipped, it is the users responsibility to set the flags
+   * indicating what preparation may still be necessary before using
+   * the mesh later.
    */
   virtual void copy_nodes_and_elements (const MeshBase & other_mesh,
                                         const bool skip_find_neighbors = false,
@@ -261,7 +281,8 @@ public:
                                         dof_id_type node_id_offset = 0,
                                         unique_id_type unique_id_offset = 0,
                                         std::unordered_map<subdomain_id_type, subdomain_id_type> *
-                                          id_remapping = nullptr);
+                                          id_remapping = nullptr,
+                                        const bool skip_preparation = false);
 
   /**
    * Move node and elements from other_mesh to this mesh.
@@ -273,7 +294,9 @@ public:
    * Other functions from MeshBase requiring re-definition.
    */
   virtual void find_neighbors (const bool reset_remote_elements = false,
-                               const bool reset_current_list    = true) override;
+                               const bool reset_current_list    = true,
+                               const bool assert_valid          = true,
+                               const bool check_non_remote      = true) override;
 
 #ifdef LIBMESH_ENABLE_AMR
   /**
@@ -300,7 +323,8 @@ private:
                                 bool enforce_all_nodes_match_on_boundaries,
                                 bool skip_find_neighbors,
                                 bool merge_boundary_nodes_all_or_nothing,
-                                bool remap_subdomain_ids);
+                                bool remap_subdomain_ids,
+                                bool prepare_after_stitching);
 };
 
 

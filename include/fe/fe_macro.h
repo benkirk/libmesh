@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -80,6 +80,8 @@
   template class LIBMESH_EXPORT FE< (_dim), LAGRANGE_VEC>;              \
   template class LIBMESH_EXPORT FE< (_dim), L2_LAGRANGE>;               \
   template class LIBMESH_EXPORT FE< (_dim), L2_LAGRANGE_VEC>;           \
+  template class LIBMESH_EXPORT FE< (_dim), L2_LAGRANGE_GLL>;           \
+  template class LIBMESH_EXPORT FE< (_dim), LAGRANGE_GLL>;              \
   template class LIBMESH_EXPORT FE< (_dim), MONOMIAL>;                  \
   template class LIBMESH_EXPORT FE< (_dim), SCALAR>;                    \
   template class LIBMESH_EXPORT FE< (_dim), SIDE_HIERARCHIC>;           \
@@ -102,6 +104,8 @@
   template class LIBMESH_EXPORT FE< (_dim), LAGRANGE_VEC>;              \
   template class LIBMESH_EXPORT FE< (_dim), L2_LAGRANGE>;               \
   template class LIBMESH_EXPORT FE< (_dim), L2_LAGRANGE_VEC>;           \
+  template class LIBMESH_EXPORT FE< (_dim), L2_LAGRANGE_GLL>;           \
+  template class LIBMESH_EXPORT FE< (_dim), LAGRANGE_GLL>;              \
   template class LIBMESH_EXPORT FE< (_dim), MONOMIAL>;                  \
   template class LIBMESH_EXPORT FE< (_dim), SCALAR>;                    \
   template class LIBMESH_EXPORT FE< (_dim), SIDE_HIERARCHIC>;           \

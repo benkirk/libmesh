@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -114,6 +114,15 @@ void DifferentiableSystem::init_data ()
 
   time_solver->init();
 
+  // The solvers exist now, and they initialize below. The DiffSolver solves the nonlinear
+  // problem and does its Newton linear solves. The time solver's linear solver handles adjoint and
+  // sensitivity solves
+  if (this->has_static_condensation())
+    {
+      this->setup_static_condensation_preconditioner(*time_solver->diff_solver());
+      this->setup_static_condensation_preconditioner(*time_solver->linear_solver());
+    }
+
   // Next initialize ImplicitSystem data
   Parent::init_data();
 
@@ -137,6 +146,10 @@ void DifferentiableSystem::assemble ()
 
 void DifferentiableSystem::solve ()
 {
+  // Constraint equations assembled as residual rows would be dropped from the reduced space
+  libmesh_error_msg_if(this->has_constraint_elimination() && !_constrain_in_solver,
+                       "Constraint elimination requires constraints to be applied in the solver");
+
   // Get the time solver object associated with the system, and tell it that
   // we are not solving the adjoint problem
   this->get_time_solver().set_is_adjoint(false);
@@ -282,25 +295,7 @@ void DifferentiableSystem::attach_qoi( DifferentiableQoI * qoi_in )
   this->_diff_qoi.push(qoi_in->clone());
 
   auto & dq = this->_diff_qoi.top();
-  // User needs to resize qoi system qoi accordingly
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  // Call the old API for backwards compatibility
-  dq->init_qoi( this->qoi );
-
-  // Then the new API for forwards compatibility
   dq->init_qoi_count( *this );
-#else
-#ifndef NDEBUG
-  // Make sure the user has updated their QoI subclass - call the old
-  // API and make sure it does nothing
-  std::vector<Number> deprecated_vector;
-  dq->init_qoi( deprecated_vector );
-  libmesh_assert(deprecated_vector.empty());
-#endif
-
-  // Then the new API
-  dq->init_qoi_count( *this );
-#endif
 }
 
 unsigned int DifferentiableSystem::get_second_order_dot_var( unsigned int var ) const
@@ -343,56 +338,6 @@ bool DifferentiableSystem::have_second_order_scalar_vars() const
 
   return have_second_order_scalar_vars;
 }
-
-
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-void DifferentiableSystem::swap_physics ( DifferentiablePhysics * & swap_physics )
-{
-  // This isn't safe if users aren't very careful about memory
-  // management and they don't (or aren't able to due to an exception)
-  // swap back.
-  libmesh_deprecated();
-
-  // A mess of code for backwards compatibility
-  if (this->_diff_physics.empty())
-    {
-      // Swap-something-else-for-self
-      std::unique_ptr<DifferentiablePhysics> scary_hack(swap_physics);
-      this->_diff_physics.push(std::move(scary_hack));
-      swap_physics = this;
-    }
-  else if (swap_physics == this)
-    {
-      // The user must be cleaning up after a previous
-      // swap-something-else-for-self
-      libmesh_assert(!this->_diff_physics.empty());
-
-      // So we don't want to delete what got swapped in, but we do
-      // want to put it back into their pointer
-      DifferentiablePhysics * old_p = this->_diff_physics.top().release();
-      this->_diff_physics.pop();
-      swap_physics = old_p;
-
-      // And if the user is doing anything more sophisticated than
-      // that then the user is sophisticated enough to upgrade to
-      // push/pop.
-      libmesh_assert(this->_diff_physics.empty());
-    }
-  else
-    {
-      // Swapping one external physics for another
-      DifferentiablePhysics * old_p = this->_diff_physics.top().release();
-      std::swap(old_p, swap_physics);
-      this->_diff_physics.top().reset(old_p);
-    }
-
-  // If the physics has been swapped, we will reassemble
-  // the matrix from scratch before doing an adjoint solve
-  // rather than just transposing
-  this->disable_cache();
-}
-#endif // LIBMESH_ENABLE_DEPRECATED
 
 
 

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -98,17 +98,6 @@ public:
   void add_spline_constraints(DofMap & dof_map,
                               unsigned int sys_num,
                               unsigned int var_num);
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  /**
-   * Removes any spline nodes (both NodeElem and Node), leaving only
-   * the FE mesh generated from those splines.  Also removes node
-   * constraints to the now-missing nodes.
-   *
-   * \p deprecated - use MeshTools::clear_spline_nodes(mesh) instead.
-   */
-  void clear_spline_nodes();
-#endif // LIBMESH_ENABLE_DEPRECATED
 
   /**
    * The integer type DYNA uses

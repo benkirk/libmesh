@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -150,6 +150,11 @@ int main (int argc, char ** argv)
 #ifndef LIBMESH_ENABLE_DIRICHLET
   libmesh_example_requires(false, "--enable-dirichlet");
 #endif
+
+  // Constraint elimination relies on PETSc
+  if (libMesh::on_command_line("--eliminate-constraints"))
+    libmesh_example_requires(libMesh::default_solver_package() == PETSC_SOLVERS,
+                             "--enable-petsc");
 
   // Create a mesh with user-defined dimension.
   // Read number of elements from command line

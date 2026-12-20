@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -46,12 +46,20 @@ std::string Quality::name (const ElemQuality q)
   switch (q)
     {
 
+    case EDGE_LENGTH_RATIO:
+      its_name = "Edge Length Ratio";
+      break;
+
     case ASPECT_RATIO:
       its_name = "Aspect Ratio";
       break;
 
     case SKEW:
       its_name = "Skew";
+      break;
+
+    case SKEW_ANGLE:
+      its_name = "Skew Angle";
       break;
 
     case SHEAR:
@@ -158,10 +166,22 @@ std::string Quality::describe (const ElemQuality q)
       break;
 
     case SKEW:
+      desc << "Knupp's algebraic skew metric,\n"
+           << "based on the nodal Jacobian\n"
+           << "skew matrices. 1 is ideal,\n"
+           << "smaller values are worse.\n"
+           << '\n'
+           << "Suggested ranges:\n"
+           << "Hexes: (0.3 -> 1)\n"
+           << "Quads: (0.3 -> 1)";
+      break;
+
+    case SKEW_ANGLE:
       desc << "Maximum |cos A|, where A\n"
            << "is the angle between edges\n"
            << "at element center.\n"
-           << '\n'
+           << "NOTE: some degenerate elements\n"
+           << "score 0 if zero-length along principal axis.\n"
            << "Suggested ranges:\n"
            << "Hexes: (0 -> 0.5)\n"
            << "Quads: (0 -> 0.5)";
@@ -211,23 +231,30 @@ std::string Quality::describe (const ElemQuality q)
 
     case MAX_DIHEDRAL_ANGLE:
       desc << "Largest angle between all adjacent pairs of sides (in 2D, equivalent to MAX_ANGLE).\n"
+           << "In 3D, this is the largest unoriented angle between adjacent side planes, in the range [0, 90].\n"
            << '\n'
            << "Suggested ranges:\n"
            << "Quads: (90 -> 135)\n"
-           << "Triangles: (60 -> 90)";
+           << "Triangles: (60 -> 90)\n"
+           << "C0Polyhedra: (60 -> 90)";
       break;
 
     case MIN_DIHEDRAL_ANGLE:
       desc << "Smallest angle between all adjacent pairs of sides (in 2D, equivalent to MIN_ANGLE).\n"
+           << "In 3D, this is the smallest unoriented angle between adjacent side planes, in the range [0, 90].\n"
            << '\n'
            << "Suggested ranges:\n"
            << "Quads: (45 -> 90)\n"
-           << "Triangles: (30 -> 60)";
+           << "Triangles: (30 -> 60)\n"
+           << "C0Polyhedra: (30 -> 90)";
       break;
 
     case CONDITION:
-      desc << "Condition number of the\n"
-           << "Jacobian matrix.\n"
+      desc << "Maximum condition number of\n"
+           << "the Jacobian matrix at each\n"
+           << "corner, relative to an ideal\n"
+           << "(regular) element. 1 is ideal,\n"
+           << "larger values are worse.\n"
            << '\n'
            << "Suggested ranges:\n"
            << "Quads: (1 -> 4)\n"
@@ -312,9 +339,12 @@ std::string Quality::describe (const ElemQuality q)
       break;
 
     case SIZE:
-      desc << "min (|J|, |1/J|)\n"
-           << '\n'
-           << "|J| = norm of Jacobian matrix.\n"
+      desc << "Relative size: min(J, 1/J),\n"
+           << "where J is the determinant of\n"
+           << "the nodal Jacobian relative to\n"
+           << "an ideal element of the same\n"
+           << "volume. 1 for a uniform\n"
+           << "(affine) element.\n"
            << '\n'
            << "Suggested ranges:\n"
            << "Quads: (0.3 -> 1)\n"
@@ -350,6 +380,7 @@ std::vector<ElemQuality> Quality::valid(const ElemType t)
 
   switch (t)
     {
+    case NODEELEM:
     case EDGE2:
     case EDGE3:
     case EDGE4:
@@ -386,6 +417,7 @@ std::vector<ElemQuality> Quality::valid(const ElemType t)
     case QUADSHELL8:
     case QUAD9:
     case QUADSHELL9:
+    case QUAD16:
       {
         v = {
           ASPECT_RATIO,
@@ -398,10 +430,7 @@ std::vector<ElemQuality> Quality::valid(const ElemType t)
           MIN_ANGLE,
           MAX_DIHEDRAL_ANGLE,
           MIN_DIHEDRAL_ANGLE,
-          SHAPE,
-          SHEAR,
-          SIZE,
-          SKEW,
+          SKEW_ANGLE,
           STRETCH,
           TAPER,
           WARP
@@ -415,18 +444,13 @@ std::vector<ElemQuality> Quality::valid(const ElemType t)
     case TET14:
       {
         v = {
-          ASPECT_RATIO_BETA,
-          ASPECT_RATIO_GAMMA,
           CONDITION,
-          DISTORTION,
           JACOBIAN,
           SCALED_JACOBIAN,
           MAX_ANGLE,
           MIN_ANGLE,
           MAX_DIHEDRAL_ANGLE,
           MIN_DIHEDRAL_ANGLE,
-          SHAPE,
-          SIZE
         };
 
         break;
@@ -437,10 +461,8 @@ std::vector<ElemQuality> Quality::valid(const ElemType t)
     case HEX27:
       {
         v = {
-          ASPECT_RATIO,
           CONDITION,
           DIAGONAL,
-          DISTORTION,
           JACOBIAN,
           SCALED_JACOBIAN,
           MAX_ANGLE,
@@ -448,9 +470,7 @@ std::vector<ElemQuality> Quality::valid(const ElemType t)
           MAX_DIHEDRAL_ANGLE,
           MIN_DIHEDRAL_ANGLE,
           SHAPE,
-          SHEAR,
-          SIZE,
-          SKEW,
+          SKEW_ANGLE,
           STRETCH,
           TAPER
         };
@@ -459,6 +479,7 @@ std::vector<ElemQuality> Quality::valid(const ElemType t)
       }
 
     case PRISM6:
+    case PRISM15:
     case PRISM18:
     case PRISM20:
     case PRISM21:
@@ -490,7 +511,34 @@ std::vector<ElemQuality> Quality::valid(const ElemType t)
         break;
       }
 
+    case C0POLYGON:
+      {
+        v = {
+          EDGE_LENGTH_RATIO,
+          JACOBIAN,
+          SCALED_JACOBIAN,
+          MAX_ANGLE,
+          MIN_ANGLE
+        };
 
+        break;
+      }
+
+    case C0POLYHEDRON:
+      {
+        // The generic Jacobian metrics only inspect vertices with
+        // exactly three adjacent edges, but arbitrary polyhedra may
+        // have vertices of higher valence.
+        v = {
+          EDGE_LENGTH_RATIO,
+          MAX_ANGLE,
+          MIN_ANGLE,
+          MAX_DIHEDRAL_ANGLE,
+          MIN_DIHEDRAL_ANGLE
+        };
+
+        break;
+      }
 
 #ifdef LIBMESH_ENABLE_INFINITE_ELEMENTS
 

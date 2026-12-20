@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -35,6 +35,7 @@ namespace libMesh
 // Forward Declarations
 class ImplicitSystem;
 template <typename T> class NumericVector;
+template <typename T> class Preconditioner;
 
 /**
  * Functor for use as callback in solve of nonlinear solver.
@@ -308,6 +309,12 @@ public:
   {
     return _exact_constraint_enforcement;
   }
+
+  /**
+   * Attach a preconditioner for the linear solves of this solver. Solvers that do not support a
+   * user preconditioner throw an error
+   */
+  virtual void attach_preconditioner(Preconditioner<Number> * preconditioner);
 
 protected:
 

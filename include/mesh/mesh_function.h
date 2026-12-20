@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -108,18 +108,6 @@ public:
    * Override the FunctionBase::init() member function.
    */
   virtual void init () override;
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  /**
-   * The actual initialization process.  Takes an optional argument which
-   * specifies the method to use when building a \p PointLocator
-   *
-   * \deprecated The input argument is not used (was it ever?) to
-   * control the PointLocator type which is built, so one should
-   * instead call the version of init() taking no args.
-   */
-  void init (const Trees::BuildType point_locator_build_type);
-#endif // LIBMESH_ENABLE_DEPRECATED
 
   /**
    * Clears the function.

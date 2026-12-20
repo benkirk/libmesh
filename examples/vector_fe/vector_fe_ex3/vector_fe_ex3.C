@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -36,6 +36,7 @@
 #include "libmesh/string_to_enum.h"
 #include "libmesh/enum_solver_package.h"
 #include "libmesh/enum_norm_type.h"
+#include "libmesh/petsc_macro.h"
 
 // The systems and solvers we may use
 #include "curl_curl_system.h"
@@ -64,6 +65,12 @@ int main (int argc, char ** argv)
 
   // But allow the command line to override it.
   infile.parse_command_line(argc, argv);
+
+  // hypre AMS requires PETSc 3.12.2 or above with hypre support enabled
+#if PETSC_VERSION_LESS_THAN(3, 12, 2) || !defined(LIBMESH_HAVE_PETSC_HYPRE)
+  libmesh_example_requires(!infile.search("ams"),
+                           "PETSc 3.12.2 or above with hypre support enabled");
+#endif
 
   // Read in parameters from the input file
   const unsigned int grid_size = infile("grid_size", 2);
@@ -105,6 +112,9 @@ int main (int argc, char ** argv)
   // is the identity, and the mesh stays in place.
   const Real phi = infile("phi", 0.), theta = infile("theta", 0.), psi = infile("psi", 0.);
   CurlCurlExactSolution::RM(MeshTools::Modification::rotate(mesh, phi, theta, psi));
+
+  // Rotation can leave a mesh's caches unprepared
+  mesh.complete_preparation();
 
   // Print information about the mesh to the screen.
   mesh.print_info();

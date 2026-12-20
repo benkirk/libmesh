@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -111,6 +111,7 @@ unsigned int BERNSTEIN_n_dofs(const ElemType t, const Order o)
       return 1;
     case EDGE2:
     case EDGE3:
+    case EDGE4:
       return (o+1);
     case QUAD4:
     case QUADSHELL4:
@@ -129,6 +130,14 @@ unsigned int BERNSTEIN_n_dofs(const ElemType t, const Order o)
     case QUAD9:
     case QUADSHELL9:
       return ((o+1)*(o+1));
+    case QUAD16:
+      {
+        if (o == 3)
+          return 16;
+        else
+          libmesh_error_msg("ERROR: Invalid Order " << Utility::enum_to_string(o) << " selected for BERNSTEIN FE family!");
+      }
+
     case HEX8:
       libmesh_assert_less (o, 2);
       libmesh_fallthrough();
@@ -139,7 +148,7 @@ unsigned int BERNSTEIN_n_dofs(const ElemType t, const Order o)
         else if (o == 2)
           return 20;
         else
-          libmesh_error_msg("ERROR: Invalid Order " << Utility::enum_to_string(o) << " selected for BERNSTEIN FE family!");
+          libmesh_error_msg("ERROR: Invalid Order " << Utility::enum_to_string(o) << " selected for BERNSTEIN FE family on HEX20!");
       }
     case HEX27:
       return ((o+1)*(o+1)*(o+1));
@@ -195,6 +204,21 @@ unsigned int BERNSTEIN_n_dofs_at_node(const ElemType t,
           return (o-1);
         default:
           libmesh_error_msg("ERROR: Invalid node ID " << n << " selected for EDGE2/3!");
+        }
+    case EDGE4:
+      switch (n)
+        {
+        case 0:
+        case 1:
+          return 1;
+        case 2:
+          libmesh_assert (o>2);
+          return (o-1)/2;  // floor
+        case 3:
+          libmesh_assert (o>2);
+          return o/2;          // "ceiling", add extra DoFs here first
+        default:
+          libmesh_error_msg("ERROR: Invalid node ID " << n << " selected for EDGE4!");
         }
     case TRI3:
       libmesh_assert_less (n, 3);
@@ -253,6 +277,12 @@ unsigned int BERNSTEIN_n_dofs_at_node(const ElemType t,
             libmesh_error_msg("ERROR: Invalid node ID " << n << " selected for QUAD9!");
           }
       }
+      // only some orders make sense for o > 3. Just avoiding that for now.
+    case QUAD16:
+      libmesh_assert_less (n, 16);
+      libmesh_assert_equal_to (o, 3);
+      return 1;
+
     case HEX8:
       libmesh_assert_less (n, 8);
       libmesh_assert_less (o, 2);
@@ -361,11 +391,13 @@ unsigned int BERNSTEIN_n_dofs_per_elem(const ElemType t, const Order o)
     case NODEELEM:
     case EDGE2:
     case EDGE3:
+    case EDGE4:
       return 0;
     case TRI3:
     case TRISHELL3:
     case QUAD4:
     case QUADSHELL4:
+    case QUAD16:
       return 0;
     case TRI6:
       return ((o-1)*(o-2)/2);

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -18,6 +18,7 @@
 #include "libmesh/first_order_unsteady_solver.h"
 #include "libmesh/diff_system.h"
 #include "libmesh/quadrature.h"
+#include "libmesh/variable.h"
 
 namespace libMesh
 {

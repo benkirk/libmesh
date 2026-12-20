@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -35,7 +35,7 @@ namespace libMesh
 // Forward declarations
 class DofMap;
 class CouplingMatrix;
-class StaticCondensationDofMap;
+class ReducedDofMap;
 
 /**
  * This defines the sparsity pattern, or graph, of a sparse matrix.
@@ -109,7 +109,7 @@ public:
          const bool implicit_neighbor_dofs_in,
          const bool need_full_sparsity_pattern_in,
          const bool calculate_constrained_in = false,
-         const StaticCondensationDofMap * sc = nullptr);
+         const ReducedDofMap * reduced = nullptr);
 
   /**
    * Special functions.
@@ -212,7 +212,7 @@ private:
   const bool implicit_neighbor_dofs;
   const bool need_full_sparsity_pattern;
   const bool calculate_constrained;
-  const StaticCondensationDofMap * const sc;
+  const ReducedDofMap * const reduced;
 
   /**
    * If there are "spider" nodes in the mesh (i.e. a single node which
@@ -227,19 +227,22 @@ private:
    */
   std::unordered_set<dof_id_type> hashed_dof_sets;
 
-  /// A dummy work vector to avoid repeated memory allocations
-  std::vector<dof_id_type> dummy_vec;
-
   void handle_vi_vj(const std::vector<dof_id_type> & element_dofs_i,
                     const std::vector<dof_id_type> & element_dofs_j);
 
+  /**
+   * Fills \p dofs_vi with the sorted dofs of variable \p vi on \p elem and the dofs they connect
+   * to through constraints. When building a reduced space pattern, \p dofs_vi omits the unretained
+   * dofs of variable \p vi on \p elem but keeps the dofs that constrain them (which are always retained regardless of the reduction dof map). On return, \p full_dofs holds all dofs of variable \p vi on
+   * \p elem, and \p unretained_dofs holds the dofs among them that the reduced space does not
+   * retain. Without a reduced space, this function does not use \p full_dofs or \p
+   * unretained_dofs.
+   */
   void sorted_connected_dofs(const Elem * elem,
                              std::vector<dof_id_type> & dofs_vi,
-                             unsigned int vi);
-
-#ifndef LIBMESH_ENABLE_DEPRECATED
-private:
-#endif
+                             unsigned int vi,
+                             std::vector<dof_id_type> & full_dofs,
+                             std::vector<dof_id_type> & unretained_dofs);
 
   SparsityPattern::Graph sparsity_pattern;
 

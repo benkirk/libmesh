@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -95,48 +95,52 @@ MeshBase & DistributedMesh::assign(MeshBase && other_mesh)
   return *this;
 }
 
-bool DistributedMesh::subclass_locally_equals(const MeshBase & other_mesh_base) const
+std::string_view DistributedMesh::subclass_first_difference_from (const MeshBase & other_mesh_base) const
 {
   const DistributedMesh * dist_mesh_ptr =
     dynamic_cast<const DistributedMesh *>(&other_mesh_base);
   if (!dist_mesh_ptr)
-    return false;
+    return "DistributedMesh class";
   const DistributedMesh & other_mesh = *dist_mesh_ptr;
 
-  if (_is_serial != other_mesh._is_serial ||
-      _is_serial_on_proc_0 != other_mesh._is_serial_on_proc_0 ||
-      _deleted_coarse_elements != other_mesh._deleted_coarse_elements ||
-      _n_nodes != other_mesh._n_nodes ||
-      _n_elem != other_mesh._n_elem ||
-      _max_node_id != other_mesh._max_node_id ||
-      _max_elem_id != other_mesh._max_elem_id ||
-      // We expect these things to change in a prepare_for_use();
-      // they're conceptually "mutable"...
+#define CHECK_MEMBER(member_name) \
+  if (member_name != other_mesh.member_name) \
+    return #member_name;
+
+  CHECK_MEMBER(_is_serial);
+  CHECK_MEMBER(_is_serial_on_proc_0);
+  CHECK_MEMBER(_deleted_coarse_elements);
+  CHECK_MEMBER(_n_nodes);
+  CHECK_MEMBER(_n_elem);
+  CHECK_MEMBER(_max_node_id);
+  CHECK_MEMBER(_max_elem_id);
+  // We expect these things to change in a prepare_for_use();
+  // they're conceptually "mutable"...
 /*
-      _next_free_local_node_id != other_mesh._next_free_local_node_id ||
-      _next_free_local_elem_id != other_mesh._next_free_local_elem_id ||
-      _next_free_unpartitioned_node_id != other_mesh._next_free_unpartitioned_node_id ||
-      _next_free_unpartitioned_elem_id != other_mesh._next_free_unpartitioned_elem_id ||
+  CHECK_MEMBER(_next_free_local_node_id);
+  CHECK_MEMBER(_next_free_local_elem_id);
+  CHECK_MEMBER(_next_free_unpartitioned_node_id);
+  CHECK_MEMBER(_next_free_unpartitioned_elem_id);
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
-      _next_unpartitioned_unique_id != other_mesh._next_unpartitioned_unique_id ||
+  CHECK_MEMBER(_next_unpartitioned_unique_id);
 #endif
 */
-      !this->nodes_and_elements_equal(other_mesh))
-    return false;
+  if (!this->nodes_and_elements_equal(other_mesh))
+    return "nodes and/or elements";
 
   if (_extra_ghost_elems.size() !=
       other_mesh._extra_ghost_elems.size())
-    return false;
+    return "_extra_ghost_elems size";
   for (auto & elem : _extra_ghost_elems)
     {
       libmesh_assert(this->query_elem_ptr(elem->id()) == elem);
       const Elem * other_elem = other_mesh.query_elem_ptr(elem->id());
       if (!other_elem ||
           !other_mesh._extra_ghost_elems.count(const_cast<Elem *>(other_elem)))
-        return false;
+        return "_extra_ghost_elems entry";
     }
 
-  return true;
+  return "";
 }
 
 DistributedMesh::~DistributedMesh ()
@@ -149,16 +153,10 @@ DistributedMesh::~DistributedMesh ()
 // make sure the compiler doesn't give us a default (non-deep) copy
 // constructor instead.
 DistributedMesh::DistributedMesh (const DistributedMesh & other_mesh) :
-  DistributedMesh(static_cast<const MeshBase &>(other_mesh))
+  DistributedMesh(static_cast<const MeshBase &>(other_mesh),
+                  /*bool other_is_distributed_type=*/true)
 {
-  _is_serial = other_mesh._is_serial;
-  _is_serial_on_proc_0 = other_mesh._is_serial_on_proc_0;
   _deleted_coarse_elements = other_mesh._deleted_coarse_elements;
-
-  _n_nodes = other_mesh.n_nodes();
-  _n_elem  = other_mesh.n_elem();
-  _max_node_id = other_mesh.max_node_id();
-  _max_elem_id = other_mesh.max_elem_id();
   _next_free_local_node_id =
     other_mesh._next_free_local_node_id;
   _next_free_local_elem_id =
@@ -181,31 +179,26 @@ DistributedMesh::DistributedMesh (const DistributedMesh & other_mesh) :
 
 
 
-DistributedMesh::DistributedMesh (const MeshBase & other_mesh) :
+DistributedMesh::DistributedMesh (const MeshBase & other_mesh, bool other_is_distributed_type) :
   UnstructuredMesh (other_mesh), _is_serial(other_mesh.is_serial()),
-  _is_serial_on_proc_0(other_mesh.is_serial()),
+  _is_serial_on_proc_0(other_mesh.is_serial_on_zero()),
   _deleted_coarse_elements(true), // better safe than sorry...
-  _n_nodes(0), _n_elem(0), _max_node_id(0), _max_elem_id(0),
+  _n_nodes(0), _n_elem(0), _max_node_id(0), _max_elem_id(0), // recomputed below
   _next_free_local_node_id(this->processor_id()),
   _next_free_local_elem_id(this->processor_id()),
   _next_free_unpartitioned_node_id(this->n_processors()),
   _next_free_unpartitioned_elem_id(this->n_processors())
 {
-  this->copy_nodes_and_elements(other_mesh, true);
+  // Just copy, skipping preparation
+  this->copy_nodes_and_elements(other_mesh, true, 0, 0, 0, nullptr, true);
 
   this->allow_find_neighbors(other_mesh.allow_find_neighbors());
+  this->allow_detect_interior_parents(other_mesh.allow_detect_interior_parents());
   this->allow_renumbering(other_mesh.allow_renumbering());
   this->allow_remote_element_removal(other_mesh.allow_remote_element_removal());
   this->skip_partitioning(other_mesh.skip_partitioning());
 
-  // The prepare_for_use() in copy_nodes_and_elements() is going to be
-  // tricky to remove without breaking backwards compatibility, but it
-  // updates some things we want to just copy.
-  this->copy_cached_data(other_mesh);
-
   this->copy_constraint_rows(other_mesh);
-
-  this->_is_prepared = other_mesh.is_prepared();
 
   auto & this_boundary_info = this->get_boundary_info();
   const auto & other_boundary_info = other_mesh.get_boundary_info();
@@ -214,13 +207,39 @@ DistributedMesh::DistributedMesh (const MeshBase & other_mesh) :
 
   this->set_subdomain_name_map() = other_mesh.get_subdomain_name_map();
 
+  // add_node()/add_elem() only increment _n_nodes/_n_elem for
+  // nodes/elements they consider locally owned (or unpartitioned), so after
+  // copying only the objects visible to this processor, those counts
+  // reflect an incomplete local view rather than other_mesh's totals,
+  // and need to be copied afresh.
+  _n_nodes = other_mesh.n_nodes();
+  _n_elem = other_mesh.n_elem();
+  _max_node_id = other_mesh.max_node_id();
+  _max_elem_id = other_mesh.max_elem_id();
+
+  // If other_mesh is actually a DistributedMesh, we can just copy its raw
+  // counters directly, mirroring other_mesh's own bookkeeping exactly. This
+  // is done in the DistributedMesh copy constructor.
+  // For any other MeshBase subclass (e.g. ReplicatedMesh) we have no
+  // raw counterpart fields to copy, so derive the free-id-range
+  // counters from _max_elem_id/_max_node_id the same way
+  // update_parallel_id_counts() does via the set_next_ids() method. For
+  // the unique id counters we copy other_mesh's own local next_unique_id()
+  // and derive the next available unique ids
+  // (partitioned and unpartitioned) via set_next_unique_ids().
+  if (!other_is_distributed_type)
+    {
+      this->set_next_ids();
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
-  _next_unique_id = other_mesh.parallel_max_unique_id() +
-                    this->processor_id();
-  _next_unpartitioned_unique_id = _next_unique_id +
-    (this->n_processors() - this->processor_id());
+      this->set_next_unique_ids(other_mesh.next_unique_id());
 #endif
-  this->update_parallel_id_counts();
+    }
+
+  // Copy other_mesh's actual preparation state, including whatever it
+  // reports for has_synched_id_counts: the counts above are a faithful copy
+  // of other_mesh's own (possibly not-yet-synced) counts, not a freshly
+  // verified computation, so our synced-ness should match other_mesh's.
+  this->_preparation = other_mesh.preparation();
 }
 
 void DistributedMesh::move_nodes_and_elements(MeshBase && other_meshbase)
@@ -250,6 +269,65 @@ void DistributedMesh::move_nodes_and_elements(MeshBase && other_meshbase)
   #endif
 }
 
+void DistributedMesh::set_next_ids()
+{
+  _next_free_unpartitioned_elem_id =
+    ((_max_elem_id-1) / (this->n_processors() + 1) + 1) *
+    (this->n_processors() + 1) + this->n_processors();
+  _next_free_local_elem_id =
+    ((_max_elem_id + this->n_processors() - 1) / (this->n_processors() + 1) + 1) *
+    (this->n_processors() + 1) + this->processor_id();
+
+  _next_free_unpartitioned_node_id =
+    ((_max_node_id-1) / (this->n_processors() + 1) + 1) *
+    (this->n_processors() + 1) + this->n_processors();
+  _next_free_local_node_id =
+    ((_max_node_id + this->n_processors() - 1) / (this->n_processors() + 1) + 1) *
+    (this->n_processors() + 1) + this->processor_id();
+}
+
+#ifdef LIBMESH_ENABLE_UNIQUE_ID
+void DistributedMesh::set_next_unique_ids(unique_id_type parallel_max_unique_id)
+{
+  // Unique ids are laid out in repeating groups of (n_processors()+1)
+  // consecutive integers ("alignment" here means a value's position, i.e.
+  // its residue mod (n_processors()+1), within one of these groups). In
+  // every group, the first n_processors() slots (residues 0..n_processors()-1)
+  // are each permanently earmarked for one processor's locally-owned
+  // objects, and the last slot (residue n_processors()) is permanently
+  // earmarked for unpartitioned objects.
+  //
+  // parallel_max_unique_id carries no guarantee of landing on any
+  // particular residue, so rather than simply offsetting it by
+  // processor_id()/n_processors(), we have to explicitly round up to the
+  // start of the next full, entirely-unused group before adding this
+  // processor's (or the unpartitioned pool's) fixed offset into that group.
+  //
+  // (parallel_max_unique_id - 1) / (n_processors()+1) + 1 is the standard
+  // integer idiom for ceil(parallel_max_unique_id / (n_processors()+1)):
+  // the number of complete groups needed to reach at least past the
+  // current max id. Multiplying back by (n_processors()+1) gives the first
+  // id of the next group that is guaranteed to be entirely unused; adding
+  // n_processors(), the unpartitioned pool's fixed offset within a group,
+  // lands on that pool's reserved slot in that group.
+  _next_unpartitioned_unique_id =
+      ((parallel_max_unique_id - 1) / (this->n_processors() + 1) + 1) *
+          (this->n_processors() + 1) +
+      this->n_processors();
+
+  // Same idiom, but shifted by (n_processors()-1) before dividing so that
+  // the rounding accounts for processor_id() possibly being less than the
+  // residue the raw max id already occupies within its group; this can
+  // land this processor's slot in the same group as the unpartitioned
+  // pool's above, or push it into the following group, depending on where
+  // the max id and this processor's offset happen to fall.
+  _next_unique_id =
+      ((parallel_max_unique_id + this->n_processors() - 1) / (this->n_processors() + 1) + 1) *
+          (this->n_processors() + 1) +
+      this->processor_id();
+}
+#endif
+
 // We use cached values for these so they can be called
 // from one processor without bothering the rest, but
 // we may need to update those caches before doing a full
@@ -264,33 +342,19 @@ void DistributedMesh::update_parallel_id_counts()
   _max_node_id = this->parallel_max_node_id();
   _max_elem_id = this->parallel_max_elem_id();
 
-  if (_next_free_unpartitioned_elem_id < _max_elem_id)
-    _next_free_unpartitioned_elem_id =
-      ((_max_elem_id-1) / (this->n_processors() + 1) + 1) *
-      (this->n_processors() + 1) + this->n_processors();
-  if (_next_free_local_elem_id < _max_elem_id)
-    _next_free_local_elem_id =
-      ((_max_elem_id + this->n_processors() - 1) / (this->n_processors() + 1) + 1) *
-      (this->n_processors() + 1) + this->processor_id();
+  this->set_next_ids();
 
-  if (_next_free_unpartitioned_node_id < _max_node_id)
-    _next_free_unpartitioned_node_id =
-      ((_max_node_id-1) / (this->n_processors() + 1) + 1) *
-      (this->n_processors() + 1) + this->n_processors();
-  if (_next_free_local_node_id < _max_node_id)
-    _next_free_local_node_id =
-      ((_max_node_id + this->n_processors() - 1) / (this->n_processors() + 1) + 1) *
-      (this->n_processors() + 1) + this->processor_id();
-
+  // set_next_unique_ids() needs the true parallel max unique id (not just
+  // this processor's possibly-stale cached _next_unique_id) since the whole
+  // point of this function is to recompute counters that may have drifted
+  // out of sync.
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
-  _next_unique_id = this->parallel_max_unique_id();
-  _next_unpartitioned_unique_id =
-    ((_next_unique_id-1) / (this->n_processors() + 1) + 1) *
-    (this->n_processors() + 1) + this->n_processors();
-  _next_unique_id =
-    ((_next_unique_id + this->n_processors() - 1) / (this->n_processors() + 1) + 1) *
-    (this->n_processors() + 1) + this->processor_id();
+  this->set_next_unique_ids(this->parallel_max_unique_id());
 #endif
+
+  _n_constraint_rows = this->count_constraint_rows();
+
+  this->_preparation.has_synched_id_counts = true;
 }
 
 
@@ -588,6 +652,11 @@ Elem * DistributedMesh::add_elem (Elem * e)
 
   _elements[e->id()] = e;
 
+  // We actually added a new element.  Some of our caches might still
+  // be valid, but we should clear the ones which definitely are not.
+  this->clear_point_locator();
+  this->clear_stored_ranges();
+
   // Try to make the cached elem data more accurate
   if (elem_procid == this->processor_id() ||
       elem_procid == DofObject::invalid_processor_id)
@@ -689,6 +758,11 @@ Elem * DistributedMesh::insert_elem (Elem * e)
 
   _elements[e->id()] = e;
 
+  // We actually added a new element.  Some of our caches might still
+  // be valid, but we should clear the ones which definitely are not.
+  this->clear_point_locator();
+  this->clear_stored_ranges();
+
   // Make sure any new element is given space for any extra integers
   // we've requested
   e->add_extra_integers(_elem_integer_names.size(),
@@ -741,6 +815,11 @@ void DistributedMesh::delete_elem(Elem * e)
 
   // delete the element
   delete e;
+
+  // Some of our caches might still be valid, but we should clear the
+  // ones which definitely are not.
+  this->clear_point_locator();
+  this->clear_stored_ranges();
 }
 
 
@@ -760,6 +839,12 @@ void DistributedMesh::renumber_elem(const dof_id_type old_id,
   libmesh_assert (!_elements[new_id]);
   _elements[new_id] = el;
   _elements.erase(old_id);
+
+  // Should we delete any caches here?  Our point locator indexes by
+  // element pointer and should be fine with an id change.  Our stored
+  // ranges are no longer sorted, which is *probably* fine, but let's
+  // just be safe.
+  this->clear_stored_ranges();
 }
 
 
@@ -885,6 +970,9 @@ Node * DistributedMesh::add_node (Node * n)
     }
 #endif
 
+  // A new node invalidates any cached node ranges
+  this->clear_stored_ranges();
+
   n->add_extra_integers(_node_integer_names.size(),
                         _node_integer_default_values);
 
@@ -912,22 +1000,6 @@ Node * DistributedMesh::add_node (std::unique_ptr<Node> n)
   return add_node(n.release());
 }
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-
-Node * DistributedMesh::insert_node(Node * n)
-{
-  libmesh_deprecated();
-  return DistributedMesh::add_node(n);
-}
-
-Node * DistributedMesh::insert_node(std::unique_ptr<Node> n)
-{
-  libmesh_deprecated();
-  return insert_node(n.release());
-}
-
-#endif
-
 void DistributedMesh::delete_node(Node * n)
 {
   libmesh_assert(n);
@@ -951,6 +1023,9 @@ void DistributedMesh::delete_node(Node * n)
 
   // delete the node
   delete n;
+
+  // We've invalidated any ranges that contained this node
+  this->clear_stored_ranges();
 }
 
 
@@ -1055,9 +1130,13 @@ void DistributedMesh::redistribute ()
 
       this->update_parallel_id_counts();
 
-      // We ought to still have valid neighbor links; we communicate
-      // them for newly-redistributed elements
-      // this->find_neighbors();
+      // We communicate valid neighbor links for newly-redistributed
+      // elements, but we may still have remote_elem links that should
+      // be corrected but whose correction wasn't communicated.
+      this->find_neighbors(/*reset_remote_elements*/ false,
+                           /*reset_current_list*/ false /*non-default*/,
+                           /*assert_valid*/ false,
+                           /*check_non_remote*/ false /*non-default!*/);
 
       // Is this necessary?  If we are called from prepare_for_use(), this will be called
       // anyway... but users can always call partition directly, in which case we do need
@@ -1079,6 +1158,11 @@ void DistributedMesh::redistribute ()
 void DistributedMesh::update_post_partitioning ()
 {
   // this->recalculate_n_partitions();
+
+  // Let's do the base class cache clearing first, just in case our
+  // later computations are ever changed to make use of a local
+  // elements range cache
+  this->MeshBase::update_post_partitioning();
 
   // Partitioning changes our numbers of unpartitioned objects
   this->update_parallel_id_counts();
@@ -1627,6 +1711,8 @@ void DistributedMesh::renumber_nodes_and_elements ()
       }
   }
 
+  this->_preparation.has_removed_orphaned_nodes = true;
+
   if (_skip_renumber_nodes_and_elements)
     {
       this->update_parallel_id_counts();
@@ -1642,6 +1728,10 @@ void DistributedMesh::renumber_nodes_and_elements ()
   // And figure out what IDs we should use when adding new nodes and
   // new elements
   this->update_parallel_id_counts();
+
+  // We've probably done *some* node removal and/or renumbering; let's
+  // clear caches to be safe.
+  this->clear_stored_ranges();
 
   // Make sure our caches are up to date and our
   // DofObjects are well packed
@@ -1768,13 +1858,16 @@ void DistributedMesh::delete_remote_elements()
       ++n_it;
 
   // We may have deleted no-longer-connected nodes or coarsened-away
-  // elements; let's update our caches.
-  this->update_parallel_id_counts();
+  // elements; let's update our caches if they're expected to be up to
+  // date.
+  if (_preparation.has_synched_id_counts)
+    this->update_parallel_id_counts();
 
   // We may have deleted nodes or elements that were the only local
   // representatives of some particular boundary id(s); let's update
-  // those caches.
-  this->get_boundary_info().regenerate_id_sets();
+  // those caches if they're expected to be up to date.
+  if (_preparation.has_boundary_id_sets)
+    this->get_boundary_info().regenerate_id_sets();
 
 #ifdef DEBUG
   // We might not have well-packed objects if the user didn't allow us
@@ -1792,6 +1885,8 @@ void DistributedMesh::delete_remote_elements()
   this->libmesh_assert_valid_parallel_ids();
   this->libmesh_assert_valid_parallel_flags();
 #endif
+
+  this->_preparation.has_removed_remote_elements = true;
 }
 
 

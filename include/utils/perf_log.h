@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -24,6 +24,8 @@
 // Local includes
 #include "libmesh/libmesh_common.h"
 
+#include "libmesh/threads.h"
+
 // C++ includes
 #include <cstddef>
 #include <map>
@@ -37,6 +39,12 @@
 #endif
 #ifndef LIBMESH_HAVE_GETTIMEOFDAY
 #include "libmesh/win_gettimeofday.h" // gettimeofday() on Windows
+#endif
+#ifdef LIBMESH_HAVE_NVTX_API
+#include <nvtx3/nvtx3.hpp>
+#endif
+#ifdef LIBMESH_HAVE_OPENMP
+#include <omp.h>
 #endif
 
 namespace libMesh
@@ -208,9 +216,18 @@ public:
    * here.  Supply pointers to string literals or other character
    * arrays whose lifetime will exceed the lifetime of the PerfLog
    * object, not to temporarily allocated arrays.
+   *
+   * Supply \p per_entity = \p true for events that fire once per mesh entity
+   * or more often.  Such events are timed in the performance log but are
+   * left out of trace-style profiler annotations: when the library is built
+   * with NVTX support, every other event also opens an NVTX range.  Per-entity
+   * events would produce large numbers of short ranges in a profiler capture,
+   * which adds recording overhead, enlarges the capture, and crowds the
+   * timeline and NVTX summaries.
    */
   void fast_push (const char * label,
-                  const char * header="");
+                  const char * header="",
+                  bool per_entity=false);
 
   /**
    * Push the event \p label onto the stack, pausing any active event.
@@ -241,9 +258,13 @@ public:
    * to fast_push, not merely pointers to identical strings.
    * This method is called from the PerfItem destructor, so it should
    * not throw. We have therefore marked it noexcept as a reminder.
+   *
+   * \p per_entity must match the value supplied to the corresponding
+   * fast_push(), so that the NVTX range stack stays balanced.
    */
   void fast_pop (const char * label,
-                 const char * header="") noexcept;
+                 const char * header="",
+                 bool per_entity=false) noexcept;
 
   /**
    * Pop the event \p label off the stack, resuming any lower event.
@@ -492,10 +513,24 @@ double PerfData::stopit ()
 // PerfLog class inline member functions
 inline
 void PerfLog::fast_push (const char * label,
-                         const char * header)
+                         const char * header,
+                         bool per_entity)
 {
+#ifndef LIBMESH_HAVE_NVTX_API
+  libmesh_ignore(per_entity);
+#endif
+
   if (this->log_events)
     {
+      // The global perflog stack may not be thread-safe, but if we're
+      // creating threads we should have disabled it already
+      libmesh_assert_equal_to(Threads::active_threads, 1);
+#ifdef LIBMESH_HAVE_OPENMP
+      // Users might be doing their own non-libMesh threading.  We
+      // can't catch every case of that but we can catch OpenMP
+      libmesh_assert_equal_to(omp_get_num_threads(), 1);
+#endif
+
       // Get a reference to the event data to avoid
       // repeated map lookups
       PerfData * perf_data = &(log[std::make_pair(header,label)]);
@@ -505,6 +540,15 @@ void PerfLog::fast_push (const char * label,
       else
         perf_data->start();
       log_stack.push(perf_data);
+
+#ifdef LIBMESH_HAVE_NVTX_API
+      // This takes a single const char *, and we don't want to waste
+      // time allocating a new string on every push, so for now we'll
+      // drop the header.  Maybe we should allocate a new string in
+      // the PerfData?
+      if (!per_entity)
+        nvtxRangePushA(label);
+#endif
     }
 }
 
@@ -512,10 +556,28 @@ void PerfLog::fast_push (const char * label,
 
 inline
 void PerfLog::fast_pop(const char * libmesh_dbg_var(label),
-                       const char * libmesh_dbg_var(header)) noexcept
+                       const char * libmesh_dbg_var(header),
+                       bool per_entity) noexcept
 {
+#ifndef LIBMESH_HAVE_NVTX_API
+  libmesh_ignore(per_entity);
+#endif
+
   if (this->log_events)
     {
+      // The global perflog stack may not be thread-safe, but if we're
+      // creating threads we should have disabled it already
+      libmesh_exceptionless_assert(Threads::active_threads == 1);
+#ifdef LIBMESH_HAVE_OPENMP
+      // Users might be doing their own non-libMesh threading.  We
+      // can't catch every case of that but we can catch OpenMP.
+      libmesh_exceptionless_assert(omp_get_num_threads() == 1);
+#endif
+
+#ifdef LIBMESH_HAVE_NVTX_API
+      if (!per_entity)
+        nvtxRangePop();
+#endif
       // If there's nothing on the stack, then we can't pop anything. Previously we
       // asserted that the log_stack was not empty, but we should not throw from
       // this function, so instead just return in that case.

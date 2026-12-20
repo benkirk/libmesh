@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -205,7 +205,7 @@ protected:
   /**
    * Master element node locations
    */
-  static const Real _master_points[6][3];
+  static const Real _master_points[7][3];
 
   /**
    * This maps the \f$ j^{th} \f$ node to the (in this case) 2 side

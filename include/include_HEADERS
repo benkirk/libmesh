@@ -4,7 +4,6 @@
 # details which are not required for the public interface
 noinst_HEADERS =  \
         base/libmesh_augment_std_namespace.h \
-        mesh/nemesis_io_helper.h \
         numerics/laspack_matrix.h \
         numerics/laspack_vector.h \
         solvers/laspack_linear_solver.h \
@@ -17,7 +16,7 @@ noinst_HEADERS =  \
 # will get installed into '$(prefix)/include/libmesh'
 include_HEADERS =  \
         libmesh_config.h \
-        base/auto_ptr.h \
+        base/constraint_elimination_dof_map.h \
         base/dirichlet_boundaries.h \
         base/dof_map.h \
         base/dof_map_base.h \
@@ -27,8 +26,10 @@ include_HEADERS =  \
         base/getpot.h \
         base/id_types.h \
         base/libmesh.h \
+        base/libmesh_abort.h \
         base/libmesh_base.h \
         base/libmesh_common.h \
+        base/libmesh_device.h \
         base/libmesh_documentation.h \
         base/libmesh_exceptions.h \
         base/libmesh_logging.h \
@@ -39,6 +40,7 @@ include_HEADERS =  \
         base/periodic_boundary.h \
         base/periodic_boundary_base.h \
         base/print_trace.h \
+        base/reduced_dof_map.h \
         base/reference_counted_object.h \
         base/reference_counter.h \
         base/single_predicates.h \
@@ -77,8 +79,8 @@ include_HEADERS =  \
         error_estimation/hp_singular.h \
         error_estimation/jump_error_estimator.h \
         error_estimation/kelly_error_estimator.h \
-        error_estimation/smoothness_estimator.h \
         error_estimation/patch_recovery_error_estimator.h \
+        error_estimation/smoothness_estimator.h \
         error_estimation/uniform_refinement_estimator.h \
         error_estimation/weighted_patch_recovery_error_estimator.h \
         fe/fe.h \
@@ -87,9 +89,12 @@ include_HEADERS =  \
         fe/fe_compute_data.h \
         fe/fe_interface.h \
         fe/fe_interface_macros.h \
+        fe/fe_lagrange_gll_shape.h \
+        fe/fe_lagrange_gll_shape_1D.h \
         fe/fe_lagrange_shape_1D.h \
         fe/fe_macro.h \
         fe/fe_map.h \
+        fe/fe_reference_element_traits.h \
         fe/fe_transformation_base.h \
         fe/fe_type.h \
         fe/fe_xyz_map.h \
@@ -182,6 +187,11 @@ include_HEADERS =  \
         ghosting/overlap_coupling.h \
         ghosting/point_neighbor_coupling.h \
         ghosting/sibling_coupling.h \
+        gpu/kokkos_linalg_base.h \
+        gpu/kokkos_storage.h \
+        gpu/kokkos_storage_policy.h \
+        gpu/kokkos_tensor_ops.h \
+        gpu/kokkos_vector_ops.h \
         mesh/abaqus_io.h \
         mesh/boundary_info.h \
         mesh/boundary_mesh.h \
@@ -205,7 +215,6 @@ include_HEADERS =  \
         mesh/mesh_function.h \
         mesh/mesh_generation.h \
         mesh/mesh_input.h \
-        mesh/mesh_inserter_iterator.h \
         mesh/mesh_modification.h \
         mesh/mesh_netgen_interface.h \
         mesh/mesh_output.h \
@@ -224,6 +233,7 @@ include_HEADERS =  \
         mesh/mesh_triangle_wrapper.h \
         mesh/namebased_io.h \
         mesh/nemesis_io.h \
+        mesh/nemesis_io_helper.h \
         mesh/off_io.h \
         mesh/parallel_mesh.h \
         mesh/patch.h \
@@ -283,6 +293,8 @@ include_HEADERS =  \
         numerics/petsc_vector.h \
         numerics/preconditioner.h \
         numerics/raw_accessor.h \
+        numerics/reduced_sparse_matrix.h \
+        numerics/reduced_vector.h \
         numerics/refinement_selector.h \
         numerics/shell_matrix.h \
         numerics/sparse_matrix.h \
@@ -309,6 +321,7 @@ include_HEADERS =  \
         parallel/libmesh_call_mpi.h \
         parallel/parallel.h \
         parallel/parallel_algebra.h \
+        parallel/parallel_algorithms.h \
         parallel/parallel_bin_sorter.h \
         parallel/parallel_eigen.h \
         parallel/parallel_elem.h \
@@ -323,6 +336,7 @@ include_HEADERS =  \
         parallel/threads_allocators.h \
         parallel/threads_none.h \
         parallel/threads_pthread.h \
+        parallel/threads_spin_mutex_forward.h \
         parallel/threads_tbb.h \
         partitioning/centroid_partitioner.h \
         partitioning/hilbert_sfc_partitioner.h \
@@ -406,10 +420,14 @@ include_HEADERS =  \
         solvers/nonlinear_solver.h \
         solvers/optimization_solver.h \
         solvers/petsc_auto_fieldsplit.h \
+        solvers/petsc_constraint_elimination_reduction.h \
         solvers/petsc_diff_solver.h \
         solvers/petsc_dm_wrapper.h \
+        solvers/petsc_identity_reduction.h \
         solvers/petsc_linear_solver.h \
         solvers/petsc_nonlinear_solver.h \
+        solvers/petsc_null_space.h \
+        solvers/petsc_solve_reduction.h \
         solvers/petscdmlibmesh.h \
         solvers/second_order_unsteady_solver.h \
         solvers/slepc_eigen_solver.h \
@@ -478,6 +496,7 @@ include_HEADERS =  \
         timpi_shims/status.h \
         utils/chunked_mapvector.h \
         utils/compare_types.h \
+        utils/enforce_ieee754.h \
         utils/enum_to_string.h \
         utils/error_vector.h \
         utils/fpe_disabler.h \
@@ -502,10 +521,12 @@ include_HEADERS =  \
         utils/point_locator_tree.h \
         utils/pointer_to_pointer_iter.h \
         utils/pool_allocator.h \
+        utils/restore_ieee754.h \
         utils/restore_warnings.h \
         utils/simple_range.h \
         utils/statistics.h \
         utils/string_to_enum.h \
+        utils/thread_buffered_syncbuf.h \
         utils/timestamp.h \
         utils/topology_map.h \
         utils/tree.h \

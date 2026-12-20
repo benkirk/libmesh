@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -142,6 +142,14 @@ Real Edge2::volume () const
   return (this->point(1) - this->point(0)).norm();
 }
 
+
+Point
+Edge2::side_vertex_average_normal(const unsigned int s) const
+{
+  libmesh_assert_less (s, 2);
+  const auto v = (this->point(0) - this->point(1)).unit();
+  return (s == 0) ? v : -v;
+}
 
 
 dof_id_type Edge2::key () const

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -22,6 +22,7 @@
 #include "libmesh/diff_solver.h"
 #include "libmesh/equation_systems.h"
 #include "libmesh/libmesh_logging.h"
+#include "libmesh/mesh_tools.h"
 #include "libmesh/nonlinear_solver.h"
 #include "libmesh/sparse_matrix.h"
 #include "libmesh/static_condensation.h"
@@ -38,7 +39,8 @@ NonlinearImplicitSystem::NonlinearImplicitSystem (EquationSystems & es,
   nonlinear_solver          (NonlinearSolver<Number>::build(*this)),
   diff_solver               (),
   _n_nonlinear_iterations   (0),
-  _final_nonlinear_residual (1.e20)
+  _final_nonlinear_residual (1.e20),
+  _operator_matrix          (nullptr)
 {
   // Set default parameters
   // These were chosen to match the Petsc defaults
@@ -58,8 +60,10 @@ NonlinearImplicitSystem::NonlinearImplicitSystem (EquationSystems & es,
   es.parameters.set<bool>("reuse preconditioner") = false;
   es.parameters.set<unsigned int>("reuse preconditioner maximum linear iterations") = 1;
 
+  // The ImplicitSystem constructor may have created static condensation before nonlinear_solver
+  // existed
   if (this->has_static_condensation())
-    this->setup_static_condensation_preconditioner(*nonlinear_solver);
+    this->attach_static_condensation_preconditioner();
 }
 
 
@@ -68,9 +72,8 @@ NonlinearImplicitSystem::~NonlinearImplicitSystem () = default;
 
 
 
-void NonlinearImplicitSystem::create_static_condensation()
+void NonlinearImplicitSystem::attach_static_condensation_preconditioner()
 {
-  Parent::create_static_condensation();
   this->setup_static_condensation_preconditioner(*nonlinear_solver);
 }
 
@@ -219,10 +222,20 @@ void NonlinearImplicitSystem::solve ()
       // Solve the nonlinear system.
       // Store the number of nonlinear iterations required to
       // solve and the final residual.
-      std::tie(_n_nonlinear_iterations, _final_nonlinear_residual) =
-        nonlinear_solver->solve (*matrix, *solution, *rhs,
-                                 nonlinear_solver->relative_residual_tolerance,
-                                 nonlinear_solver->max_linear_iterations);
+      //
+      // If a distinct Jacobian operator matrix has been registered (see
+      // set_operator_matrix()), use it as Amat while *matrix remains the preconditioning matrix
+      // (Pmat); otherwise use the ordinary single-matrix solve.
+      if (_operator_matrix)
+        std::tie(_n_nonlinear_iterations, _final_nonlinear_residual) =
+          nonlinear_solver->solve (*_operator_matrix, *matrix, *solution, *rhs,
+                                   nonlinear_solver->relative_residual_tolerance,
+                                   nonlinear_solver->max_linear_iterations);
+      else
+        std::tie(_n_nonlinear_iterations, _final_nonlinear_residual) =
+          nonlinear_solver->solve (*matrix, *solution, *rhs,
+                                   nonlinear_solver->relative_residual_tolerance,
+                                   nonlinear_solver->max_linear_iterations);
     }
 
   // Update the system after the solve
@@ -247,6 +260,11 @@ void NonlinearImplicitSystem::assembly(bool get_residual,
                                        bool /*apply_heterogeneous_constraints*/,
                                        bool /*apply_no_constraints*/)
 {
+  libmesh_assert(this->get_mesh().is_prepared());
+#if defined(DEBUG) && !defined(LIBMESH_ENABLE_DEPRECATED)
+  MeshTools::libmesh_assert_valid_is_prepared(this->get_mesh());
+#endif
+
   // Get current_local_solution in sync
   this->update();
 

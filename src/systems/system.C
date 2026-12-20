@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -23,6 +23,7 @@
 #include "libmesh/int_range.h"
 #include "libmesh/libmesh_logging.h"
 #include "libmesh/mesh_base.h"
+#include "libmesh/mesh_tools.h"
 #include "libmesh/numeric_vector.h"
 #include "libmesh/parameter_vector.h"
 #include "libmesh/point.h"              // For point_value
@@ -35,10 +36,12 @@
 #include "libmesh/utility.h"
 #include "libmesh/elem.h"
 #include "libmesh/fe_type.h"
-#include "libmesh/parallel_fe_type.h"
 #include "libmesh/fe_interface.h"
 #include "libmesh/fe_compute_data.h"
 #include "libmesh/static_condensation.h"
+#include "libmesh/reduced_dof_map.h"
+#include "libmesh/static_condensation_dof_map.h"
+#include "libmesh/node_range.h"
 
 // includes for calculate_norm, point_*
 #include "libmesh/fe_base.h"
@@ -54,6 +57,7 @@
 
 // C++ includes
 #include <sstream>   // for std::ostringstream
+#include <type_traits>
 
 namespace libMesh
 {
@@ -72,8 +76,6 @@ System::System (EquationSystems & es,
   solution                          (NumericVector<Number>::build(this->comm())),
   current_local_solution            (NumericVector<Number>::build(this->comm())),
   time                              (0.),
-  qoi                               (0),
-  qoi_error_estimates               (0),
   _init_system_function             (nullptr),
   _init_system_object               (nullptr),
   _assemble_system_function         (nullptr),
@@ -94,7 +96,6 @@ System::System (EquationSystems & es,
   _solution_projection              (true),
   _basic_system_only                (false),
   _is_initialized                   (false),
-  _identify_variable_groups         (true),
   _additional_data_written          (false),
   adjoint_already_solved            (false),
   _hide_output                      (false),
@@ -105,8 +106,6 @@ System::System (EquationSystems & es,
 {
   if (libMesh::on_command_line("--solver-system-names"))
     this->prefix_with_name(true);
-  if (libMesh::on_command_line("--" + name_in + "-static-condensation"))
-    this->create_static_condensation();
 }
 
 
@@ -175,8 +174,6 @@ Number System::current_solution (const dof_id_type global_dof_number) const
 
 void System::clear ()
 {
-  _variables.clear();
-  _variable_numbers.clear();
   _dof_map->clear ();
   solution->clear ();
   current_local_solution->clear ();
@@ -185,6 +182,7 @@ void System::clear ()
   _vectors.clear();
   _vector_projections.clear();
   _vector_is_adjoint.clear();
+  _dual_vectors.clear();
   _is_initialized = false;
 
   // clear any user-added matrices
@@ -209,18 +207,25 @@ void System::init_data ()
 {
   parallel_object_only();
 
+  // The ImplicitSystem constructor reads these options and populates the objects so if the
+  // objects don't exist here then that means we're not a system that supports them
+  libmesh_error_msg_if(libMesh::on_command_line("--" + _sys_name + "-static-condensation") &&
+                           !this->has_static_condensation(),
+                       "--" << _sys_name << "-static-condensation was given, but "
+                            << this->system_type()
+                            << " systems do not support static condensation");
+  libmesh_error_msg_if(libMesh::on_command_line("--" + _sys_name + "-eliminate-constraints") &&
+                           !this->has_constraint_elimination(),
+                       "--" << _sys_name << "-eliminate-constraints was given, but "
+                            << this->system_type()
+                            << " systems do not support constraint elimination");
+
   MeshBase & mesh = this->get_mesh();
 
-  // Add all variable groups to our underlying DofMap
-  unsigned int n_dof_map_vg = _dof_map->n_variable_groups();
-  for (auto vg : make_range(this->n_variable_groups()))
-    {
-      const VariableGroup & group = this->variable_group(vg);
-      if (vg < n_dof_map_vg)
-        libmesh_assert(group == _dof_map->variable_group(vg));
-      else
-        _dof_map->add_variable_group(group);
-    }
+  // Hopefully the user or the EquationSystems prepared the mesh, but
+  // if not then we'd better do it now.
+  if (!mesh.is_prepared())
+    mesh.complete_preparation();
 
   // Distribute the degrees of freedom on the mesh
   auto total_dofs = _dof_map->distribute_dofs (mesh);
@@ -239,8 +244,9 @@ void System::init_data ()
   // reinit_constraints() did prepare_send_list() for us.
 
   // Now finally after dof distribution and construction of any
-  // possible constraints, we may init any static condensation
-  // data
+  // possible constraints, we may init any constraint elimination
+  // data and then the static condensation data nested in it
+  _dof_map->reinit_constraint_elimination();
   _dof_map->reinit_static_condensation();
 
   // Resize the solution conformal to the current mesh
@@ -261,30 +267,7 @@ void System::init_data ()
 
   // initialize & zero other vectors, if necessary
   for (auto & [vec_name, vec] : _vectors)
-    {
-      libmesh_ignore(vec_name); // spurious warning from old gcc
-      const ParallelType type = vec->type();
-
-      if (type == GHOSTED)
-        {
-#ifdef LIBMESH_ENABLE_GHOSTED
-          vec->init (this->n_dofs(), this->n_local_dofs(),
-                           _dof_map->get_send_list(), /*fast=*/false,
-                           GHOSTED);
-#else
-          libmesh_error_msg("Cannot initialize ghosted vectors when they are not enabled.");
-#endif
-        }
-      else if (type == SERIAL)
-        {
-          vec->init (this->n_dofs(), false, type);
-        }
-      else
-        {
-          libmesh_assert_equal_to(type, PARALLEL);
-          vec->init (this->n_dofs(), this->n_local_dofs(), false, type);
-        }
-    }
+    this->init_vector(vec_name, *vec);
 
   // Add matrices
   this->add_matrices();
@@ -393,27 +376,18 @@ void System::restrict_vectors ()
     {
       NumericVector<Number> * v = vec.get();
 
-      if (_vector_projections[vec_name])
+      // The reduced space is known only after reinit() rebuilds it, so reinit() must populate
+      // reduced vectors instead of the projections here
+      if (this->vector_is_reduced(vec_name))
+        libmesh_error_msg_if(_vector_projections[vec_name],
+                             "Cannot project the dual vector " << vec_name
+                                 << " on a reduced space");
+      else if (_vector_projections[vec_name])
         {
           this->project_vector (*v, this->vector_is_adjoint(vec_name));
         }
       else
-        {
-          const ParallelType type = vec->type();
-
-          if (type == GHOSTED)
-            {
-#ifdef LIBMESH_ENABLE_GHOSTED
-              vec->init (this->n_dofs(), this->n_local_dofs(),
-                               _dof_map->get_send_list(), /*fast=*/false,
-                               GHOSTED);
-#else
-              libmesh_error_msg("Cannot initialize ghosted vectors when they are not enabled.");
-#endif
-            }
-          else
-            vec->init (this->n_dofs(), this->n_local_dofs(), false, type);
-        }
+        this->init_vector(vec_name, *v);
     }
 
   const std::vector<dof_id_type> & send_list = _dof_map->get_send_list ();
@@ -458,9 +432,14 @@ void System::reinit ()
   // project_vector handles vector initialization now
   libmesh_assert_equal_to (solution->size(), current_local_solution->size());
 
-  // Make sure our static condensation dof map is up-to-date before we init any
-  // static condensation matrices
+  // Make sure our constraint elimination and static condensation dof maps are up-to-date before
+  // we init any matrices on their reduced spaces
+  this->get_dof_map().reinit_constraint_elimination();
   this->get_dof_map().reinit_static_condensation();
+
+  for (const auto & vec_name : _dual_vectors)
+    if (this->vector_is_reduced(vec_name))
+      this->init_vector(vec_name, *libmesh_map_find(_vectors, vec_name));
 
   if (!_matrices.empty() && !_basic_system_only)
     {
@@ -498,6 +477,22 @@ void System::reinit_constraints()
 
 #ifdef LIBMESH_ENABLE_CONSTRAINTS
   get_dof_map().create_dof_constraints(_mesh, this->time);
+  user_constrain();
+  get_dof_map().process_constraints(_mesh);
+  if (libMesh::on_command_line ("--print-constraints"))
+    get_dof_map().print_dof_constraints(libMesh::out);
+#endif
+  get_dof_map().prepare_send_list();
+}
+
+
+
+void System::reinit_dirichlet_constraint_values()
+{
+  parallel_object_only();
+
+#ifdef LIBMESH_ENABLE_CONSTRAINTS
+  get_dof_map().reinit_dirichlet_constraint_values(_mesh, this->time);
   user_constrain();
   get_dof_map().process_constraints(_mesh);
   if (libMesh::on_command_line ("--print-constraints"))
@@ -568,6 +563,11 @@ void System::assemble ()
   // Log how long the user's assembly code takes
   LOG_SCOPE("assemble()", "System");
 
+  libmesh_assert(this->get_mesh().is_prepared());
+#if defined(DEBUG) && !defined(LIBMESH_ENABLE_DEPRECATED)
+  MeshTools::libmesh_assert_valid_is_prepared(this->get_mesh());
+#endif
+
   // Call the user-specified assembly function
   this->user_assembly();
 }
@@ -578,6 +578,11 @@ void System::assemble_qoi (const QoISet & qoi_indices)
 {
   // Log how long the user's assembly code takes
   LOG_SCOPE("assemble_qoi()", "System");
+
+  libmesh_assert(this->get_mesh().is_prepared());
+#if defined(DEBUG) && !defined(LIBMESH_ENABLE_DEPRECATED)
+  MeshTools::libmesh_assert_valid_is_prepared(this->get_mesh());
+#endif
 
   // Call the user-specified quantity of interest function
   this->user_QOI(qoi_indices);
@@ -591,6 +596,16 @@ void System::assemble_qoi_derivative(const QoISet & qoi_indices,
 {
   // Log how long the user's assembly code takes
   LOG_SCOPE("assemble_qoi_derivative()", "System");
+
+  libmesh_assert(this->get_mesh().is_prepared());
+#if defined(DEBUG) && !defined(LIBMESH_ENABLE_DEPRECATED)
+  MeshTools::libmesh_assert_valid_is_prepared(this->get_mesh());
+#endif
+
+  // A reduced QoI derivative is C^T dq/du. Dropping the constrained rows of dq/du is wrong
+  if (!apply_constraints && this->has_constraint_elimination())
+    libmesh_not_implemented_msg(
+        "QoI derivative assembly without constraints does not support constraint elimination");
 
   // Call the user-specified quantity of interest function
   this->user_QOI_derivative(qoi_indices, include_liftfunc,
@@ -810,14 +825,8 @@ NumericVector<Number> & System::add_vector (std::string_view vec_name,
                   // add ghosted coefficients, but copy and swap is
                   // simpler.  If anyone actually ever uses this case
                   // for real we can look into optimizing it.
-                  auto new_vec = NumericVector<Number>::build(this->comm());
-#ifdef LIBMESH_ENABLE_GHOSTED
-                  new_vec->init (this->n_dofs(), this->n_local_dofs(),
-                                 _dof_map->get_send_list(), /*fast=*/false,
-                                 GHOSTED);
-#else
-                  libmesh_error_msg("Cannot initialize ghosted vectors when they are not enabled.");
-#endif
+                  auto new_vec = this->build_vector(vec_name, GHOSTED);
+                  this->init_vector(vec_name, *new_vec);
 
                   *new_vec = vec;
                   vec.swap(*new_vec);
@@ -839,11 +848,7 @@ NumericVector<Number> & System::add_vector (std::string_view vec_name,
   // requested ParallelType directly to NumericVector::build() so
   // that, even if the vector is not initialized now, it will get the
   // right type when it is initialized later.
-  auto pr =
-    _vectors.emplace(vec_name,
-                     NumericVector<Number>::build(this->comm(),
-                                                  libMesh::default_solver_package(),
-                                                  type));
+  auto pr = _vectors.emplace(vec_name, this->build_vector(vec_name, type));
   auto buf = pr.first->second.get();
   _vector_projections.emplace(vec_name, projections);
 
@@ -852,22 +857,142 @@ NumericVector<Number> & System::add_vector (std::string_view vec_name,
 
   // Initialize it if necessary
   if (_is_initialized)
-    {
-      if (type == GHOSTED)
-        {
-#ifdef LIBMESH_ENABLE_GHOSTED
-          buf->init (this->n_dofs(), this->n_local_dofs(),
-                     _dof_map->get_send_list(), /*fast=*/false,
-                     GHOSTED);
-#else
-          libmesh_error_msg("Cannot initialize ghosted vectors when they are not enabled.");
-#endif
-        }
-      else
-        buf->init (this->n_dofs(), this->n_local_dofs(), false, type);
-    }
+    this->init_vector(vec_name, *buf);
 
   return *buf;
+}
+
+
+
+NumericVector<Number> & System::add_dual_vector(std::string_view vec_name,
+                                                const ParallelType type)
+{
+  // The conditional here covers converting a vector added earlier by name, e.g. by a read, to a
+  // dual vector. Its storage is already on the right space unless the space of dual vectors is
+  // reduced. An already initialized vector holds a vector in the full space, e.g. the zero
+  // embedding that I/O writes, so it must be restricted if the dual space is reduced
+  if (const bool existed = _vectors.count(vec_name);
+      _dual_vectors.emplace(vec_name).second && existed && this->vector_is_reduced(vec_name))
+    {
+      auto & vec = libmesh_map_find(_vectors, vec_name);
+      auto reduced = this->build_vector(vec_name, vec->type());
+      if (_is_initialized)
+        {
+          this->init_vector(vec_name, *reduced);
+          vec->close();
+          this->get_dof_map().reduced_space()->restrict_vector(*vec, *reduced);
+        }
+      vec = std::move(reduced);
+    }
+  return this->add_vector(vec_name, /*projections=*/false, type);
+}
+
+
+
+void System::rebuild_dual_vectors()
+{
+  libmesh_error_msg_if(_is_initialized, "Dual vectors can change their space only before init()");
+  for (const auto & vec_name : _dual_vectors)
+    {
+      auto & vec = libmesh_map_find(_vectors, vec_name);
+      vec = this->build_vector(vec_name, vec->type());
+    }
+}
+
+
+
+bool System::vector_is_reduced(std::string_view vec_name) const
+{
+  return _dual_vectors.count(vec_name) && this->get_dof_map().reduced_space();
+}
+
+
+
+std::unique_ptr<NumericVector<Number>> System::build_vector(std::string_view vec_name,
+                                                            const ParallelType type) const
+{
+  auto vec = this->vector_is_reduced(vec_name)
+                 ? this->get_dof_map().reduced_space()->build_vector(type)
+                 : NumericVector<Number>::build(
+                       this->comm(), libMesh::default_solver_package(), type);
+  vec->set_options_prefix(_options_prefix);
+  return vec;
+}
+
+
+
+std::unique_ptr<NumericVector<Number>>
+System::parent_space_vector(const NumericVector<Number> & vec) const
+{
+  const ReducedDofMap * const reduced_map = ReducedDofMap::reduced_map_of(vec);
+  if (!reduced_map)
+    return nullptr;
+
+  const DofMapBase & parent_map = reduced_map->parent();
+  auto parent = NumericVector<Number>::build(this->comm());
+  parent->init(parent_map.n_dofs(), parent_map.n_local_dofs(), false, PARALLEL);
+  reduced_map->prolong_retained(vec, *parent);
+  return parent;
+}
+
+
+
+template <typename V>
+System::IOVector<V>::IOVector(const System & sys, V & vec)
+  : _vec(vec), _embedding(sys.parent_space_vector(vec))
+{
+  // Files hold full degree of freedom indices, so a reduced vector must reduce the full space
+  libmesh_assert(!_embedding ||
+                 &ReducedDofMap::reduced_map_of(vec)->parent() == &sys.get_dof_map());
+}
+
+
+
+template <typename V>
+void System::IOVector<V>::finish_read() const
+{
+  // V is const if we're writing the vector to output. V is non-const if we're reading
+  // from input into a full vector which we then restrict to the _vec we actually care
+  // about
+  if constexpr (!std::is_const_v<V>)
+    if (_embedding)
+      ReducedDofMap::reduced_map_of(_vec)->restrict_vector(*_embedding, _vec);
+}
+
+
+
+template class System::IOVector<NumericVector<Number>>;
+template class System::IOVector<const NumericVector<Number>>;
+
+
+
+void System::init_vector(std::string_view vec_name, NumericVector<Number> & vec) const
+{
+  const ParallelType type = vec.type();
+
+  if (this->vector_is_reduced(vec_name))
+    {
+      this->get_dof_map().reduced_space()->init_vector(vec);
+      return;
+    }
+
+  if (type == GHOSTED)
+    {
+#ifdef LIBMESH_ENABLE_GHOSTED
+      vec.init (this->n_dofs(), this->n_local_dofs(),
+                _dof_map->get_send_list(), /*fast=*/false,
+                GHOSTED);
+#else
+      libmesh_error_msg("Cannot initialize ghosted vectors when they are not enabled.");
+#endif
+    }
+  else if (type == SERIAL)
+    vec.init (this->n_dofs(), false, type);
+  else
+    {
+      libmesh_assert_equal_to(type, PARALLEL);
+      vec.init (this->n_dofs(), this->n_local_dofs(), false, type);
+    }
 }
 
 void System::remove_vector (std::string_view vec_name)
@@ -885,6 +1010,9 @@ void System::remove_vector (std::string_view vec_name)
       auto adj_it = _vector_is_adjoint.find(vec_name);
       libmesh_assert(adj_it != _vector_is_adjoint.end());
       _vector_is_adjoint.erase(adj_it);
+
+      if (auto dual_it = _dual_vectors.find(vec_name); dual_it != _dual_vectors.end())
+        _dual_vectors.erase(dual_it);
     }
 }
 
@@ -1034,9 +1162,18 @@ SparseMatrix<Number> & System::add_matrix (std::string_view mat_name,
                                                     this->get_dof_map(),
                                                     this->get_dof_map().get_static_condensation());
     }
+  else if (const ReducedDofMap * const reduced_space = this->get_dof_map().reduced_space())
+    {
+      if (mat_build_type == MatrixBuildType::DIAGONAL)
+        libmesh_error_msg(
+            "We do not currently support a reduced degree of freedom space for the diagonal matrix "
+            "type");
+      matrix = reduced_space->build_matrix();
+    }
   else
     matrix = SparseMatrix<Number>::build(this->comm(), libMesh::default_solver_package());
   auto & mat = *matrix;
+  mat.set_options_prefix(_options_prefix);
 
   _matrices.emplace(mat_name, std::move(matrix));
 
@@ -1056,16 +1193,16 @@ SparseMatrix<Number> & System::add_matrix (std::string_view mat_name,
 {
   parallel_object_only();
 
-  libmesh_assert(this->comm().verify(std::string(mat_name)));
+  const std::string namestr{mat_name};
+
+  libmesh_assert(this->comm().verify(namestr));
   libmesh_assert(this->comm().verify(int(type)));
 
-  auto [it, inserted] = _matrices.emplace(mat_name, std::move(matrix));
-  libmesh_error_msg_if(!inserted,
-                       "Tried to add '" << mat_name << "' but the matrix already exists");
+  SparseMatrix<Number> & mat = *matrix;
+  mat.set_options_prefix(_options_prefix);
 
-  _matrix_types.emplace(mat_name, type);
-
-  SparseMatrix<Number> & mat = *(it->second);
+  _matrices[namestr] = std::move(matrix);
+  _matrix_types[namestr] = type;
 
   // Initialize it first if we've already initialized the others.
   this->late_matrix_init(mat, type);
@@ -1081,6 +1218,20 @@ void System::late_matrix_init(SparseMatrix<Number> & mat,
       this->get_dof_map().attach_matrix(mat);
       mat.init(type);
     }
+}
+
+
+
+void System::set_options_prefix(std::string options_prefix)
+{
+  _options_prefix = std::move(options_prefix);
+
+  solution->set_options_prefix(_options_prefix);
+  current_local_solution->set_options_prefix(_options_prefix);
+  for (auto & pr : _vectors)
+    pr.second->set_options_prefix(_options_prefix);
+  for (auto & pr : _matrices)
+    pr.second->set_options_prefix(_options_prefix);
 }
 
 
@@ -1294,12 +1445,12 @@ const NumericVector<Number> & System::get_weighted_sensitivity_adjoint_solution 
 
 
 
-NumericVector<Number> & System::add_adjoint_rhs (unsigned int i)
+NumericVector<Number> & System::add_adjoint_rhs (unsigned int i, const ParallelType type)
 {
   std::ostringstream adjoint_rhs_name;
   adjoint_rhs_name << "adjoint_rhs" << i;
 
-  return this->add_vector(adjoint_rhs_name.str(), false);
+  return this->add_dual_vector(adjoint_rhs_name.str(), type);
 }
 
 
@@ -1329,7 +1480,7 @@ NumericVector<Number> & System::add_sensitivity_rhs (unsigned int i)
   std::ostringstream sensitivity_rhs_name;
   sensitivity_rhs_name << "sensitivity_rhs" << i;
 
-  return this->add_vector(sensitivity_rhs_name.str(), false);
+  return this->add_dual_vector(sensitivity_rhs_name.str());
 }
 
 
@@ -1358,100 +1509,7 @@ unsigned int System::add_variable (std::string_view var,
                                    const FEType & type,
                                    const std::set<subdomain_id_type> * const active_subdomains)
 {
-  parallel_object_only();  // Not strictly needed, but the only safe way to keep in sync
-
-  libmesh_assert(this->comm().verify(std::string(var)));
-  libmesh_assert(this->comm().verify(type));
-  libmesh_assert(this->comm().verify((active_subdomains == nullptr)));
-
-  if (active_subdomains)
-    libmesh_assert(this->comm().verify(active_subdomains->size()));
-
-  // Make sure the variable isn't there already
-  // or if it is, that it's the type we want
-  for (auto v : make_range(this->n_vars()))
-    if (this->variable_name(v) == var)
-      {
-        if (this->variable_type(v) == type)
-          {
-            // Check whether the existing variable's active subdomains also matches
-            // the incoming variable's active subdomains. If they don't match, then
-            // either it is an error by the user or the user is trying to change the
-            // subdomain restriction after the variable has already been added, which
-            // is not supported.
-            const Variable & existing_var = this->variable(v);
-
-            // Check whether active_subdomains is not provided/empty and the existing_var is implicitly_active()
-            bool check1 = (!active_subdomains || active_subdomains->empty()) && existing_var.implicitly_active();
-
-            // Check if the provided active_subdomains is equal to the existing_var's active_subdomains
-            bool check2 = (active_subdomains && (*active_subdomains == existing_var.active_subdomains()));
-
-            // If either of these checks passed, then we already have this variable
-            if (check1 || check2)
-              return _variables[v].number();
-          }
-
-        libmesh_error_msg("ERROR: incompatible variable " << var << " has already been added for this system!");
-      }
-
-  libmesh_assert(!this->is_initialized());
-
-  if (this->n_variable_groups())
-    {
-      // Optimize for VariableGroups here - if the user is adding multiple
-      // variables of the same FEType and subdomain restriction, catch
-      // that here and add them as members of the same VariableGroup.
-      //
-      // start by setting this flag to whatever the user has requested
-      // and then consider the conditions which should negate it.
-      bool should_be_in_vg = this->identify_variable_groups();
-
-      VariableGroup & vg(_variable_groups.back());
-
-      // get a pointer to their subdomain restriction, if any.
-      const std::set<subdomain_id_type> * const
-        their_active_subdomains (vg.implicitly_active() ?
-                                 nullptr : &vg.active_subdomains());
-
-      // Different types?
-      if (vg.type() != type)
-        should_be_in_vg = false;
-
-      // they are restricted, we aren't?
-      if (their_active_subdomains &&
-          (!active_subdomains || (active_subdomains && active_subdomains->empty())))
-        should_be_in_vg = false;
-
-      // they aren't restricted, we are?
-      if (!their_active_subdomains && (active_subdomains && !active_subdomains->empty()))
-        should_be_in_vg = false;
-
-      if (their_active_subdomains && active_subdomains)
-        // restricted to different sets?
-        if (*their_active_subdomains != *active_subdomains)
-          should_be_in_vg = false;
-
-      // OK, after all that, append the variable to the vg if none of the conditions
-      // were violated
-      if (should_be_in_vg)
-        {
-          const unsigned int curr_n_vars = this->n_vars();
-
-          std::string varstr(var);
-
-          _variable_numbers[varstr] = curr_n_vars;
-          vg.append (std::move(varstr));
-          _variables.push_back(vg(vg.n_variables()-1));
-
-          return curr_n_vars;
-        }
-    }
-
-  // otherwise, fall back to adding a single variable group
-  return this->add_variables (std::vector<std::string>(1, std::string(var)),
-                              type,
-                              active_subdomains);
+  return this->get_dof_map().add_variable(*this, var, type, active_subdomains);
 }
 
 
@@ -1459,10 +1517,11 @@ unsigned int System::add_variable (std::string_view var,
 unsigned int System::add_variable (std::string_view var,
                                    const Order order,
                                    const FEFamily family,
-                                   const std::set<subdomain_id_type> * const active_subdomains)
+                                   const std::set<subdomain_id_type> * const active_subdomains,
+                                   const bool p_refinement)
 {
   return this->add_variable(var,
-                            FEType(order, family),
+                            FEType(order, family).set_p_refinement(p_refinement),
                             active_subdomains);
 }
 
@@ -1472,117 +1531,7 @@ unsigned int System::add_variables (const std::vector<std::string> & vars,
                                     const FEType & type,
                                     const std::set<subdomain_id_type> * const active_subdomains)
 {
-  parallel_object_only();  // Not strictly needed, but the only safe way to keep in sync
-
-  libmesh_assert(!this->is_initialized());
-
-  libmesh_assert(this->comm().verify(vars.size()));
-  libmesh_assert(this->comm().verify(type));
-  libmesh_assert(this->comm().verify((active_subdomains == nullptr)));
-
-  if (active_subdomains)
-    libmesh_assert(this->comm().verify(active_subdomains->size()));
-
-  // Make sure the variable isn't there already
-  // or if it is, that it's the type we want
-  for (auto ovar : vars)
-    {
-      libmesh_assert(this->comm().verify(ovar));
-
-      for (auto v : make_range(this->n_vars()))
-        if (this->variable_name(v) == ovar)
-          {
-            if (this->variable_type(v) == type)
-              return _variables[v].number();
-
-            libmesh_error_msg("ERROR: incompatible variable " << ovar << " has already been added for this system!");
-          }
-    }
-
-  if (this->n_variable_groups())
-    {
-      // Optimize for VariableGroups here - if the user is adding multiple
-      // variables of the same FEType and subdomain restriction, catch
-      // that here and add them as members of the same VariableGroup.
-      //
-      // start by setting this flag to whatever the user has requested
-      // and then consider the conditions which should negate it.
-      bool should_be_in_vg = this->identify_variable_groups();
-
-      VariableGroup & vg(_variable_groups.back());
-
-      // get a pointer to their subdomain restriction, if any.
-      const std::set<subdomain_id_type> * const
-        their_active_subdomains (vg.implicitly_active() ?
-                                 nullptr : &vg.active_subdomains());
-
-      // Different types?
-      if (vg.type() != type)
-        should_be_in_vg = false;
-
-      // they are restricted, we aren't?
-      if (their_active_subdomains &&
-          (!active_subdomains || (active_subdomains && active_subdomains->empty())))
-        should_be_in_vg = false;
-
-      // they aren't restricted, we are?
-      if (!their_active_subdomains && (active_subdomains && !active_subdomains->empty()))
-        should_be_in_vg = false;
-
-      if (their_active_subdomains && active_subdomains)
-        // restricted to different sets?
-        if (*their_active_subdomains != *active_subdomains)
-          should_be_in_vg = false;
-
-      // If after all that none of the conditions were violated,
-      // append the variables to the vg and we're done
-      if (should_be_in_vg)
-        {
-          unsigned int curr_n_vars = this->n_vars();
-
-          for (auto ovar : vars)
-            {
-              curr_n_vars = this->n_vars();
-
-              vg.append (ovar);
-
-              _variables.push_back(vg(vg.n_variables()-1));
-              _variable_numbers[ovar] = curr_n_vars;
-            }
-          return curr_n_vars;
-        }
-    }
-
-  const unsigned int curr_n_vars = this->n_vars();
-
-  const unsigned int next_first_component = this->n_components();
-
-  // We weren't able to add to an existing variable group, so
-  // add a new variable group to the list
-  _variable_groups.push_back((active_subdomains == nullptr) ?
-                             VariableGroup(this, vars, curr_n_vars,
-                                           next_first_component, type) :
-                             VariableGroup(this, vars, curr_n_vars,
-                                           next_first_component, type, *active_subdomains));
-
-  const VariableGroup & vg (_variable_groups.back());
-
-  // Add each component of the group individually
-  for (auto v : make_range(vars.size()))
-    {
-      _variables.push_back (vg(v));
-      _variable_numbers[vars[v]] = curr_n_vars+v;
-    }
-
-  libmesh_assert_equal_to ((curr_n_vars+vars.size()), this->n_vars());
-
-  // BSK - Defer this now to System::init_data() so we can detect
-  // VariableGroups 12/28/2012
-  // // Add the variable group to the _dof_map
-  // _dof_map->add_variable_group (vg);
-
-  // Return the number of the new variable
-  return cast_int<unsigned int>(curr_n_vars+vars.size()-1);
+  return this->get_dof_map().add_variables(*this, vars, type, active_subdomains);
 }
 
 
@@ -1590,37 +1539,34 @@ unsigned int System::add_variables (const std::vector<std::string> & vars,
 unsigned int System::add_variables (const std::vector<std::string> & vars,
                                     const Order order,
                                     const FEFamily family,
-                                    const std::set<subdomain_id_type> * const active_subdomains)
+                                    const std::set<subdomain_id_type> * const active_subdomains,
+                                    const bool p_refinement)
 {
   return this->add_variables(vars,
-                             FEType(order, family),
+                             FEType(order, family).set_p_refinement(p_refinement),
                              active_subdomains);
 }
 
-
+unsigned int System::add_variable_array (const std::vector<std::string> & vars,
+                                         const FEType & type,
+                                         const std::set<subdomain_id_type> * const active_subdomains)
+{
+  return this->get_dof_map().add_variable_array(*this, vars, type, active_subdomains);
+}
 
 bool System::has_variable (std::string_view var) const
 {
-  return _variable_numbers.count(var);
+  return this->get_dof_map().has_variable(var);
 }
-
-
 
 unsigned int System::variable_number (std::string_view var) const
 {
-  auto var_num = libmesh_map_find(_variable_numbers, var);
-  libmesh_assert_equal_to (_variables[var_num].name(), var);
-  return var_num;
+  return this->get_dof_map().variable_number(var);
 }
-
 
 void System::get_all_variable_numbers(std::vector<unsigned int> & all_variable_numbers) const
 {
-  all_variable_numbers.resize(n_vars());
-
-  unsigned int count = 0;
-  for (auto vn : _variable_numbers)
-    all_variable_numbers[count++] = vn.second;
+  this->get_dof_map().get_all_variable_numbers(all_variable_numbers);
 }
 
 
@@ -1678,26 +1624,30 @@ void System::zero_variable (NumericVector<Number> & v,
   const unsigned int sys_num = this->number();
 
   // Loop over nodes.
-  for (const auto & node : mesh.local_node_ptr_range())
-    {
-      unsigned int n_comp = node->n_comp(sys_num,var_num);
-      for (unsigned int i=0; i<n_comp; i++)
-        {
-          const dof_id_type index = node->dof_number(sys_num,var_num,i);
-          v.set(index,0.0);
-        }
-    }
+  Threads::parallel_for_each
+    (mesh.node_stored_range(),
+     [sys_num, var_num, &v](const Node * node)
+     {
+       unsigned int n_comp = node->n_comp(sys_num,var_num);
+       for (unsigned int i=0; i<n_comp; i++)
+         {
+           const dof_id_type index = node->dof_number(sys_num,var_num,i);
+           v.set(index,0.0);
+         }
+     });
 
   // Loop over elements.
-  for (const auto & elem : mesh.active_local_element_ptr_range())
-    {
-      unsigned int n_comp = elem->n_comp(sys_num,var_num);
-      for (unsigned int i=0; i<n_comp; i++)
-        {
-          const dof_id_type index = elem->dof_number(sys_num,var_num,i);
-          v.set(index,0.0);
-        }
-    }
+  Threads::parallel_for_each
+    (mesh.active_local_element_stored_range(),
+     [sys_num, var_num, &v](const Elem * elem)
+     {
+       unsigned int n_comp = elem->n_comp(sys_num,var_num);
+       for (unsigned int i=0; i<n_comp; i++)
+         {
+           const dof_id_type index = elem->dof_number(sys_num,var_num,i);
+           v.set(index,0.0);
+         }
+     });
 }
 
 
@@ -2103,18 +2053,29 @@ std::string System::get_info() const
 
   oss << '\n';
 
-  oss << "    n_dofs()="             << this->n_dofs()             << '\n';
-  dof_id_type local_dofs = this->n_local_dofs();
-  oss << "    n_local_dofs()="       << local_dofs                 << '\n';
-  this->comm().max(local_dofs);
-  oss << "    max(n_local_dofs())="       << local_dofs                 << '\n';
+  if (this->is_initialized())
+    {
+      oss << "    n_dofs()="             << this->n_dofs()             << '\n';
+      dof_id_type local_dofs = this->n_local_dofs();
+      oss << "    n_local_dofs()="       << local_dofs                 << '\n';
+      this->comm().max(local_dofs);
+      oss << "    max(n_local_dofs())="  << local_dofs                 << '\n';
 #ifdef LIBMESH_ENABLE_CONSTRAINTS
-  oss << "    n_constrained_dofs()=" << this->n_constrained_dofs() << '\n';
-  oss << "    n_local_constrained_dofs()=" << this->n_local_constrained_dofs() << '\n';
-  dof_id_type local_unconstrained_dofs = this->n_local_dofs() - this->n_local_constrained_dofs();
-  this->comm().max(local_unconstrained_dofs);
-  oss << "    max(local unconstrained dofs)=" << local_unconstrained_dofs << '\n';
+      if (this->n_constrained_dofs())
+        {
+          oss << "    n_constrained_dofs()=" << this->n_constrained_dofs() << '\n';
+          oss << "    n_local_constrained_dofs()=" << this->n_local_constrained_dofs() << '\n';
+          dof_id_type local_unconstrained_dofs = this->n_local_dofs() - this->n_local_constrained_dofs();
+          this->comm().max(local_unconstrained_dofs);
+          oss << "    max(local unconstrained dofs)=" << local_unconstrained_dofs << '\n';
+        }
 #endif
+      if (this->has_static_condensation())
+        oss << "    n uncondensed dofs="
+            << this->get_dof_map().get_static_condensation().n_dofs() << '\n';
+    }
+  else
+    oss << "    (still uninitialized)\n";
 
   oss << "    " << "n_vectors()="  << this->n_vectors()  << '\n';
   oss << "    " << "n_matrices()="  << this->n_matrices()  << '\n';
@@ -2370,50 +2331,50 @@ void System::user_QOI_derivative(const QoISet & qoi_indices,
 
 void System::init_qois(unsigned int n_qois)
 {
-  qoi.resize(n_qois);
-  qoi_error_estimates.resize(n_qois);
+  _qoi.resize(n_qois);
+  _qoi_error_estimates.resize(n_qois);
 }
 
 
 void System::set_qoi(unsigned int qoi_index, Number qoi_value)
 {
-  libmesh_assert(qoi_index < qoi.size());
+  libmesh_assert(qoi_index < _qoi.size());
 
-  qoi[qoi_index] = qoi_value;
+  _qoi[qoi_index] = qoi_value;
 }
 
 
 Number System::get_qoi_value(unsigned int qoi_index) const
 {
-  libmesh_assert(qoi_index < qoi.size());
-  return qoi[qoi_index];
+  libmesh_assert(qoi_index < _qoi.size());
+  return _qoi[qoi_index];
 }
 
 
 std::vector<Number> System::get_qoi_values() const
 {
-  return this->qoi;
+  return this->_qoi;
 }
 
 
 void System::set_qoi(std::vector<Number> new_qoi)
 {
-  libmesh_assert_equal_to(this->qoi.size(), new_qoi.size());
-  this->qoi = std::move(new_qoi);
+  libmesh_assert_equal_to(this->_qoi.size(), new_qoi.size());
+  this->_qoi = std::move(new_qoi);
 }
 
 
 void System::set_qoi_error_estimate(unsigned int qoi_index, Number qoi_error_estimate)
 {
-  libmesh_assert(qoi_index < qoi_error_estimates.size());
+  libmesh_assert(qoi_index < _qoi_error_estimates.size());
 
-  qoi_error_estimates[qoi_index] = qoi_error_estimate;
+  _qoi_error_estimates[qoi_index] = qoi_error_estimate;
 }
 
 Number System::get_qoi_error_estimate_value(unsigned int qoi_index) const
 {
-  libmesh_assert(qoi_index < qoi_error_estimates.size());
-  return qoi_error_estimates[qoi_index];
+  libmesh_assert(qoi_index < _qoi_error_estimates.size());
+  return _qoi_error_estimates[qoi_index];
 }
 
 
@@ -2865,12 +2826,79 @@ Tensor System::point_hessian(unsigned int, const Point &, const NumericVector<Nu
 
 void System::create_static_condensation()
 {
-  this->get_dof_map().create_static_condensation(this->get_mesh(), *this);
+  libmesh_error_msg(this->system_type() << " systems do not support static condensation");
+}
+
+void System::create_constraint_elimination()
+{
+  libmesh_error_msg(this->system_type() << " systems do not support constraint elimination");
+}
+
+bool System::has_constraint_elimination() const
+{
+  return this->get_dof_map().has_constraint_elimination();
 }
 
 bool System::has_static_condensation() const
 {
   return this->get_dof_map().has_static_condensation();
+}
+
+unsigned int System::n_vars() const
+{
+  return this->get_dof_map().n_vars();
+}
+
+const std::string & System::variable_name (const unsigned int i) const
+{
+  return this->get_dof_map().variable_name(i);
+}
+
+bool System::identify_variable_groups () const
+{
+  return this->get_dof_map().identify_variable_groups();
+}
+
+void System::identify_variable_groups (const bool ivg)
+{
+  this->get_dof_map().identify_variable_groups(ivg);
+}
+
+unsigned int System::n_components() const
+{
+  return this->get_dof_map().n_components(this->get_mesh());
+}
+
+unsigned int System::n_variable_groups() const
+{
+  return this->get_dof_map().n_variable_groups();
+}
+
+const Variable & System::variable (const unsigned int i) const
+{
+  return this->get_dof_map().variable(i);
+}
+
+const VariableGroup & System::variable_group (const unsigned int vg) const
+{
+  return this->get_dof_map().variable_group(vg);
+}
+
+unsigned int
+System::variable_scalar_number (unsigned int var_num,
+                                unsigned int component) const
+{
+  return this->get_dof_map().variable_scalar_number(var_num, component);
+}
+
+const FEType & System::variable_type (const unsigned int i) const
+{
+  return this->get_dof_map().variable_type(i);
+}
+
+const FEType & System::variable_type (std::string_view var) const
+{
+  return this->get_dof_map().variable_type(var);
 }
 
 } // namespace libMesh

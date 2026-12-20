@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -30,12 +30,14 @@
 #include "libmesh/remote_elem.h"
 #include "libmesh/unstructured_mesh.h"
 #include "libmesh/elem_side_builder.h"
+#include "libmesh/utility.h"
 
 // TIMPI includes
 #include "timpi/parallel_sync.h"
 
 // C++ includes
 #include <iterator>  // std::distance
+#include <algorithm> // std::max_element
 
 namespace
 {
@@ -136,6 +138,8 @@ BoundaryInfo & BoundaryInfo::operator=(const BoundaryInfo & other_boundary_info)
   // Copy side boundary info
   for (const auto & [elem, id_pair] : other_boundary_info._boundary_side_id)
     _boundary_side_id.emplace(_mesh->elem_ptr(elem->id()), id_pair);
+
+  _children_on_boundary = other_boundary_info._children_on_boundary;
 
   _boundary_ids = other_boundary_info._boundary_ids;
   _global_boundary_ids = other_boundary_info._global_boundary_ids;
@@ -412,15 +416,28 @@ void BoundaryInfo::regenerate_id_sets()
     }
 
   // Handle global data
-  _global_boundary_ids = _boundary_ids;
   libmesh_assert(_mesh);
   if (!_mesh->is_serial())
     {
       _communicator.set_union(_ss_id_to_name);
       _communicator.set_union(_ns_id_to_name);
       _communicator.set_union(_es_id_to_name);
-      _communicator.set_union(_global_boundary_ids);
     }
+
+  this->synchronize_global_id_set();
+}
+
+
+
+void BoundaryInfo::synchronize_global_id_set()
+{
+  // Handle global data
+  _global_boundary_ids = _boundary_ids;
+  libmesh_assert(_mesh);
+  if (!_mesh->is_serial())
+    _communicator.set_union(_global_boundary_ids);
+
+  _mesh->_preparation.has_boundary_id_sets = true;
 }
 
 
@@ -499,9 +516,8 @@ void BoundaryInfo::sync (const std::set<boundary_id_type> & requested_boundary_i
   boundary_mesh.set_n_partitions() = _mesh->n_partitions();
 
   std::map<dof_id_type, dof_id_type> node_id_map;
-  std::map<std::pair<dof_id_type, unsigned char>, dof_id_type> side_id_map;
 
-  this->_find_id_maps(requested_boundary_ids, 0, &node_id_map, 0, &side_id_map, subdomains_relative_to);
+  this->_find_id_maps(requested_boundary_ids, 0, &node_id_map, 0, nullptr, subdomains_relative_to);
 
   // Let's add all the boundary nodes we found to the boundary mesh
   for (const auto & node : _mesh->node_ptr_range())
@@ -639,7 +655,8 @@ void BoundaryInfo::get_side_and_node_maps (UnstructuredMesh & boundary_mesh,
 
 void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_boundary_ids,
                                 UnstructuredMesh & boundary_mesh,
-                                bool store_parent_side_ids)
+                                bool store_parent_side_ids,
+                                const std::vector<subdomain_id_type> & new_subdomain_ids)
 {
   // Call the 3 argument version of this function with a dummy value for the third arg.
   std::set<subdomain_id_type> subdomains_relative_to;
@@ -648,7 +665,8 @@ void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_bou
   this->add_elements(requested_boundary_ids,
                      boundary_mesh,
                      subdomains_relative_to,
-                     store_parent_side_ids);
+                     store_parent_side_ids,
+                     new_subdomain_ids);
 }
 
 
@@ -656,8 +674,12 @@ void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_bou
 void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_boundary_ids,
                                 UnstructuredMesh & boundary_mesh,
                                 const std::set<subdomain_id_type> & subdomains_relative_to,
-                                bool store_parent_side_ids)
+                                bool store_parent_side_ids,
+                                const std::vector<subdomain_id_type> & new_subdomain_ids)
 {
+  libmesh_assert(new_subdomain_ids.empty() ||
+                 new_subdomain_ids.size() == 1 ||
+                 new_subdomain_ids.size() == requested_boundary_ids.size());
   LOG_SCOPE("add_elements()", "BoundaryInfo");
 
   // We're not prepared to mix serial and distributed meshes in this
@@ -689,7 +711,7 @@ void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_bou
   // boundary_mesh and _mesh are the same then those additions can
   // invalidate our element iterators.  So we just use the element
   // loop to make a list of sides to add.
-  typedef std::vector<std::pair<dof_id_type, unsigned char>>
+  typedef std::vector<std::tuple<dof_id_type, unsigned char, boundary_id_type>>
     side_container;
   side_container sides_to_add;
 
@@ -708,6 +730,7 @@ void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_bou
       for (auto s : elem->side_index_range())
         {
           bool add_this_side = false;
+          boundary_id_type triggering_bcid = invalid_id;
 
           // Find all the boundary side ids for this Elem side.
           std::vector<boundary_id_type> bcids;
@@ -719,6 +742,7 @@ void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_bou
               if (requested_boundary_ids.count(bcid))
                 {
                   add_this_side = true;
+                  triggering_bcid = bcid;
                   break;
                 }
             }
@@ -734,7 +758,7 @@ void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_bou
             add_this_side = true;
 
           if (add_this_side)
-            sides_to_add.emplace_back(elem->id(), s);
+            sides_to_add.emplace_back(elem->id(), s, triggering_bcid);
         }
     }
 
@@ -748,7 +772,18 @@ void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_bou
   unsigned int parent_side_index_tag = store_parent_side_ids ?
     boundary_mesh.add_elem_integer("parent_side_index") : libMesh::invalid_uint;
 
-  for (const auto & [elem_id, s] : sides_to_add)
+  // When new elements are assigned subdomain ids in one-to-one
+  // correspondence with the requested boundary ids, we need to map a
+  // boundary id to its index in the (sorted) set. Copying the set into a
+  // contiguous vector lets us do that index lookup in O(1) (after an
+  // O(log N) Utility::binary_find()) rather than the O(N) std::distance()
+  // between std::set iterators.
+  std::vector<boundary_id_type> requested_boundary_ids_vec;
+  if (new_subdomain_ids.size() > 1)
+    requested_boundary_ids_vec.assign(requested_boundary_ids.begin(),
+                                      requested_boundary_ids.end());
+
+  for (const auto & [elem_id, s, triggering_bcid] : sides_to_add)
     {
       Elem * elem = _mesh->elem_ptr(elem_id);
 
@@ -775,6 +810,19 @@ void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_bou
       // side id "s" of the interior_parent it corresponds to.
       if (store_parent_side_ids)
         new_elem->set_extra_integer(parent_side_index_tag, s);
+
+      // Assign subdomain id if requested.
+      if (new_subdomain_ids.size() == 1)
+        new_elem->subdomain_id() = new_subdomain_ids[0];
+      else if (new_subdomain_ids.size() > 1)
+        {
+          auto it = Utility::binary_find(requested_boundary_ids_vec.begin(),
+                                         requested_boundary_ids_vec.end(),
+                                         triggering_bcid);
+          libmesh_assert(it != requested_boundary_ids_vec.end());
+          new_elem->subdomain_id() =
+            new_subdomain_ids[std::distance(requested_boundary_ids_vec.begin(), it)];
+        }
 
 #ifdef LIBMESH_ENABLE_AMR
       new_elem->set_refinement_flag(elem->refinement_flag());
@@ -915,6 +963,14 @@ void BoundaryInfo::add_elements(const std::set<boundary_id_type> & requested_bou
     parmesh->libmesh_assert_valid_parallel_ids();
 # endif
 #endif
+
+  // global containers are not synced
+  boundary_mesh.unset_has_boundary_id_sets();
+
+  // New elements were added; mark the affected preparation flags invalid.
+  boundary_mesh.unset_has_neighbor_ptrs();
+  boundary_mesh.unset_has_cached_elem_data();
+  boundary_mesh.unset_has_reinit_ghosting_functors();
 }
 
 
@@ -1522,6 +1578,102 @@ bool BoundaryInfo::has_boundary_id(const Elem * const elem,
 }
 
 
+void BoundaryInfo::side_boundary_ids (const Elem * const elem,
+                                      std::vector<std::vector<boundary_id_type>> & vec_to_fill) const
+{
+  libmesh_assert(elem);
+
+  // Clear out any previous contents
+  vec_to_fill.clear();
+  auto num_sides = elem->n_sides();
+
+  // No sides, no boundary ids
+  if (!num_sides)
+    return;
+
+  // We are going to gather boundary ids for each side
+  vec_to_fill.resize(num_sides);
+  // In most cases only level-0 elements store BCs.
+  // In certain applications (such as time-dependent domains), however, children
+  // need to store BCs too. This case is covered with the _children_on_boundary
+  // flag.
+  const Elem * searched_elem = elem;
+
+#ifdef LIBMESH_ENABLE_AMR
+  if (elem->level() != 0)
+  {
+    // If we have children on the boundaries, we need to search for boundary IDs on the
+    // child and its ancestors too if they share the side.
+    if (_children_on_boundary)
+    {
+      // Loop over ancestors to check if they have boundary ids on the same side
+      std::vector<bool> search_on_side(elem->n_sides(), true);
+      bool keep_searching = true;
+      while (searched_elem && keep_searching)
+      {
+        for (const auto & pr : as_range(_boundary_side_id.equal_range(searched_elem)))
+        {
+          for (const auto side : make_range(elem->n_sides()))
+            // Here we need to check if the boundary id already exists
+            if (search_on_side[side] && pr.second.first == side &&
+                std::find(vec_to_fill[side].begin(), vec_to_fill[side].end(), pr.second.second) ==
+                          vec_to_fill[side].end())
+              vec_to_fill[side].push_back(pr.second.second);
+        }
+
+        const Elem * parent = searched_elem->parent();
+        const auto child_index = parent ? parent->which_child_am_i(searched_elem) : libMesh::invalid_uint;
+        for (const auto side : make_range(elem->n_sides()))
+          // If the parent doesn't exist or if the child is not on the correct side of the
+          // parent we are done checking the ancestors
+          if (search_on_side[side] &&
+                (!parent || parent->is_child_on_side(child_index, side) == false))
+            search_on_side[side] = false;
+
+        searched_elem = parent;
+        // if found what we needed on all sides, exit
+        keep_searching = *std::max_element(search_on_side.begin(), search_on_side.end());
+      }
+
+      return;
+    }
+
+    // Children not on boundaries case.
+    // It could be that a children is interior to the parent (search_on_side = false will handle that)
+    // However, since no children on boundaries, we know that it's either the top parent or nothing
+    std::vector<bool> search_on_side(elem->n_sides(), true);
+    for (const auto side : make_range(elem->n_sides()))
+    {
+      // Reset the search level for each side
+      const Elem * searched_elem_for_side = elem;
+
+      // If we don't have children on boundaries and we are on an external boundary,
+      // we will just use the top parent. search_on_side[side] = true works
+      if (elem->neighbor_ptr(side) == nullptr)
+        continue;
+      // Otherwise we loop over the ancestors and check if they have a different BC for us
+      else
+        while (searched_elem_for_side->parent() != nullptr)
+        {
+          const Elem * parent = searched_elem_for_side->parent();
+          if (search_on_side[side] && parent->is_child_on_side(parent->which_child_am_i(searched_elem_for_side), side) == false)
+            search_on_side[side] = false;
+          searched_elem_for_side = parent;
+        }
+    }
+    // Now search on the top parent, only if we need to (element is not deep inside the top parent)
+    if (*std::max_element(search_on_side.begin(), search_on_side.end()))
+      for (const auto & pr : as_range(_boundary_side_id.equal_range(elem->top_parent())))
+        if (search_on_side[pr.second.first])
+          vec_to_fill[pr.second.first].push_back(pr.second.second);
+    return;
+  }
+#endif
+
+  // Check each element in the range to see if its side matches the requested side.
+  for (const auto & pr : as_range(_boundary_side_id.equal_range(searched_elem)))
+    vec_to_fill[pr.second.first].push_back(pr.second.second);
+}
 
 void BoundaryInfo::boundary_ids (const Elem * const elem,
                                  const unsigned short int side,
@@ -1536,7 +1688,7 @@ void BoundaryInfo::boundary_ids (const Elem * const elem,
   vec_to_fill.clear();
 
   // In most cases only level-0 elements store BCs.
-  // In certain application (such as time-dependent domains), however, children
+  // In certain applications (such as time-dependent domains), however, children
   // need to store BCs too. This case is covered with the _children_on_boundary
   // flag.
   const Elem * searched_elem = elem;
@@ -1836,37 +1988,122 @@ void BoundaryInfo::remove_side (const Elem * elem,
 
 void BoundaryInfo::remove_id (boundary_id_type id, const bool global)
 {
-  // Erase id from ids containers
-  _boundary_ids.erase(id);
-  _side_boundary_ids.erase(id);
-  _edge_boundary_ids.erase(id);
-  _shellface_boundary_ids.erase(id);
-  _node_boundary_ids.erase(id);
-  _ss_id_to_name.erase(id);
-  _ns_id_to_name.erase(id);
-  _es_id_to_name.erase(id);
+  // Pass global==false to the sub-methods here, so we can avoid
+  // unnecessary communications
+  this->remove_side_id(id, false);
+  this->remove_edge_id(id, false);
+  this->remove_shellface_id(id, false);
+  this->remove_node_id(id, false);
+
   if (global)
     _global_boundary_ids.erase(id);
+}
 
-  // Erase (*, id) entries from map.
-  erase_if(_boundary_node_id,
-           [id](decltype(_boundary_node_id)::mapped_type & val)
-           {return val == id;});
 
-  // Erase (*, *, id) entries from map.
-  erase_if(_boundary_edge_id,
-           [id](decltype(_boundary_edge_id)::mapped_type & pr)
-           {return pr.second == id;});
 
-  // Erase (*, *, id) entries from map.
-  erase_if(_boundary_shellface_id,
-           [id](decltype(_boundary_shellface_id)::mapped_type & pr)
-           {return pr.second == id;});
+void BoundaryInfo::remove_side_id (boundary_id_type id, const bool global)
+{
+  // Erase id from ids containers
+  _side_boundary_ids.erase(id);
+
+  if (!_edge_boundary_ids.count(id) &&
+      !_shellface_boundary_ids.count(id) &&
+      !_node_boundary_ids.count(id))
+    _boundary_ids.erase(id);
+
+  _ss_id_to_name.erase(id);
+  if (global)
+    {
+      bool someone_has_it = _boundary_ids.count(id);
+      this->comm().max(someone_has_it);
+      if (!someone_has_it)
+        _global_boundary_ids.erase(id);
+    }
 
   // Erase (*, *, id) entries from map.
   erase_if(_boundary_side_id,
            [id](decltype(_boundary_side_id)::mapped_type & pr)
            {return pr.second == id;});
+}
+
+
+
+void BoundaryInfo::remove_edge_id (boundary_id_type id, const bool global)
+{
+  // Erase id from ids containers
+  _edge_boundary_ids.erase(id);
+
+  if (!_side_boundary_ids.count(id) &&
+      !_shellface_boundary_ids.count(id) &&
+      !_node_boundary_ids.count(id))
+    _boundary_ids.erase(id);
+
+  _es_id_to_name.erase(id);
+  if (global)
+    {
+      bool someone_has_it = _boundary_ids.count(id);
+      this->comm().max(someone_has_it);
+      if (!someone_has_it)
+        _global_boundary_ids.erase(id);
+    }
+
+  // Erase (*, *, id) entries from map.
+  erase_if(_boundary_edge_id,
+           [id](decltype(_boundary_edge_id)::mapped_type & pr)
+           {return pr.second == id;});
+}
+
+
+
+void BoundaryInfo::remove_shellface_id (boundary_id_type id, const bool global)
+{
+  // Erase id from ids containers
+  _shellface_boundary_ids.erase(id);
+
+  if (!_side_boundary_ids.count(id) &&
+      !_edge_boundary_ids.count(id) &&
+      !_node_boundary_ids.count(id))
+    _boundary_ids.erase(id);
+
+  if (global)
+    {
+      bool someone_has_it = _boundary_ids.count(id);
+      this->comm().max(someone_has_it);
+      if (!someone_has_it)
+        _global_boundary_ids.erase(id);
+    }
+
+  // Erase (*, *, id) entries from map.
+  erase_if(_boundary_shellface_id,
+           [id](decltype(_boundary_shellface_id)::mapped_type & pr)
+           {return pr.second == id;});
+}
+
+
+
+void BoundaryInfo::remove_node_id (boundary_id_type id, const bool global)
+{
+  // Erase id from ids containers
+  _node_boundary_ids.erase(id);
+
+  if (!_side_boundary_ids.count(id) &&
+      !_edge_boundary_ids.count(id) &&
+      !_shellface_boundary_ids.count(id))
+    _boundary_ids.erase(id);
+
+  _ns_id_to_name.erase(id);
+  if (global)
+    {
+      bool someone_has_it = _boundary_ids.count(id);
+      this->comm().max(someone_has_it);
+      if (!someone_has_it)
+        _global_boundary_ids.erase(id);
+    }
+
+  // Erase (*, id) entries from map.
+  erase_if(_boundary_node_id,
+           [id](decltype(_boundary_node_id)::mapped_type & val)
+           {return val == id;});
 }
 
 
@@ -1948,11 +2185,175 @@ void BoundaryInfo::renumber_id (boundary_id_type old_id,
     {
       _boundary_ids.erase(old_id);
       _boundary_ids.insert(new_id);
+      _global_boundary_ids.erase(old_id);
+      _global_boundary_ids.insert(new_id);
     }
 
   renumber_name(_ss_id_to_name, old_id, new_id);
   renumber_name(_ns_id_to_name, old_id, new_id);
   renumber_name(_es_id_to_name, old_id, new_id);
+
+  this->libmesh_assert_valid_multimaps();
+}
+
+
+
+void BoundaryInfo::renumber_side_id (boundary_id_type old_id,
+                                     boundary_id_type new_id)
+{
+  // If the IDs are the same, this is a no-op.
+  if (old_id == new_id)
+    return;
+
+  bool found_side = false;
+  for (auto & p : _boundary_side_id)
+    if (p.second.second == old_id)
+      {
+        // If we already have this id on this side, we don't want to
+        // create a duplicate in our multimap
+        this->remove_side(p.first, p.second.first, new_id);
+        p.second.second = new_id;
+        found_side = true;
+      }
+  _side_boundary_ids.erase(old_id);
+
+  if (found_side)
+    {
+      _side_boundary_ids.insert(new_id);
+
+      if (!_shellface_boundary_ids.count(old_id) &&
+          !_edge_boundary_ids.count(old_id) &&
+          !_node_boundary_ids.count(old_id))
+        {
+          _boundary_ids.erase(old_id);
+          _global_boundary_ids.erase(old_id);
+        }
+      _boundary_ids.insert(new_id);
+      _global_boundary_ids.insert(new_id);
+    }
+
+  renumber_name(_ss_id_to_name, old_id, new_id);
+
+  this->libmesh_assert_valid_multimaps();
+}
+
+
+
+void BoundaryInfo::renumber_edge_id (boundary_id_type old_id,
+                                     boundary_id_type new_id)
+{
+  // If the IDs are the same, this is a no-op.
+  if (old_id == new_id)
+    return;
+
+  bool found_edge = false;
+  for (auto & p : _boundary_edge_id)
+    if (p.second.second == old_id)
+      {
+        // If we already have this id on this edge, we don't want to
+        // create a duplicate in our multimap
+        this->remove_edge(p.first, p.second.first, new_id);
+        p.second.second = new_id;
+        found_edge = true;
+      }
+  _edge_boundary_ids.erase(old_id);
+
+  if (found_edge)
+    {
+      _edge_boundary_ids.insert(new_id);
+
+      if (!_shellface_boundary_ids.count(old_id) &&
+          !_side_boundary_ids.count(old_id) &&
+          !_node_boundary_ids.count(old_id))
+        {
+          _boundary_ids.erase(old_id);
+          _global_boundary_ids.erase(old_id);
+        }
+      _boundary_ids.insert(new_id);
+      _global_boundary_ids.insert(new_id);
+    }
+
+  renumber_name(_es_id_to_name, old_id, new_id);
+
+  this->libmesh_assert_valid_multimaps();
+}
+
+
+
+void BoundaryInfo::renumber_shellface_id (boundary_id_type old_id,
+                                          boundary_id_type new_id)
+{
+  // If the IDs are the same, this is a no-op.
+  if (old_id == new_id)
+    return;
+
+  bool found_shellface = false;
+  for (auto & p : _boundary_shellface_id)
+    if (p.second.second == old_id)
+      {
+        // If we already have this id on this shellface, we don't want
+        // to create a duplicate in our multimap
+        this->remove_shellface(p.first, p.second.first, new_id);
+        p.second.second = new_id;
+        found_shellface = true;
+      }
+  _shellface_boundary_ids.erase(old_id);
+
+  if (found_shellface)
+    {
+      _shellface_boundary_ids.insert(new_id);
+
+      if (!_edge_boundary_ids.count(old_id) &&
+          !_side_boundary_ids.count(old_id) &&
+          !_node_boundary_ids.count(old_id))
+        {
+          _boundary_ids.erase(old_id);
+          _global_boundary_ids.erase(old_id);
+        }
+      _boundary_ids.insert(new_id);
+      _global_boundary_ids.insert(new_id);
+    }
+
+  this->libmesh_assert_valid_multimaps();
+}
+
+
+
+void BoundaryInfo::renumber_node_id (boundary_id_type old_id,
+                                     boundary_id_type new_id)
+{
+  // If the IDs are the same, this is a no-op.
+  if (old_id == new_id)
+    return;
+
+  bool found_node = false;
+  for (auto & p : _boundary_node_id)
+    if (p.second == old_id)
+      {
+        // If we already have this id on this node, we don't want to
+        // create a duplicate in our multimap
+        this->remove_node(p.first, new_id);
+        p.second = new_id;
+        found_node = true;
+      }
+  _node_boundary_ids.erase(old_id);
+
+  if (found_node)
+    {
+      _node_boundary_ids.insert(new_id);
+
+      if (!_shellface_boundary_ids.count(old_id) &&
+          !_side_boundary_ids.count(old_id) &&
+          !_edge_boundary_ids.count(old_id))
+        {
+          _boundary_ids.erase(old_id);
+          _global_boundary_ids.erase(old_id);
+        }
+      _boundary_ids.insert(new_id);
+      _global_boundary_ids.insert(new_id);
+    }
+
+  renumber_name(_ns_id_to_name, old_id, new_id);
 
   this->libmesh_assert_valid_multimaps();
 }
@@ -1982,17 +2383,17 @@ unsigned int BoundaryInfo::side_with_boundary_id(const Elem * const elem,
         // we need to check if our parents are consistent.
         if (!_children_on_boundary)
         {
+#ifdef LIBMESH_ENABLE_AMR
           // If we're on this external boundary then we share this
           // external boundary id
           if (elem->neighbor_ptr(side) == nullptr)
             return side;
 
-          // If we're on an internal boundary then we need to be sure
-          // it's the same internal boundary as our top_parent
+          // Internal boundary case
           const Elem * p = elem;
 
-#ifdef LIBMESH_ENABLE_AMR
-
+          // If we're on an internal boundary then we need to be sure
+          // it's the same internal boundary as our top_parent
           while (p != nullptr)
           {
             const Elem * parent = p->parent();
@@ -2000,10 +2401,14 @@ unsigned int BoundaryInfo::side_with_boundary_id(const Elem * const elem,
               break;
             p = parent;
           }
-#endif
+
           // We're on that side of our top_parent; return it
           if (!p)
             return side;
+#else
+          // do not forget to return the internal boundary when AMR is disabled
+          return side;
+#endif
         }
         // Otherwise we need to check if the child's ancestors have something on
         // the side of the child
@@ -2325,33 +2730,6 @@ std::size_t BoundaryInfo::n_nodeset_conds () const
 
 
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-void BoundaryInfo::build_node_list (std::vector<dof_id_type> & nl,
-                                    std::vector<boundary_id_type> & il) const
-{
-  libmesh_deprecated();
-
-  // Call the non-deprecated version of this function.
-  auto bc_tuples = this->build_node_list();
-
-  // Clear the input vectors, just in case they were used for
-  // something else recently...
-  nl.clear();
-  il.clear();
-
-  // Reserve the size, then use push_back
-  nl.reserve (bc_tuples.size());
-  il.reserve (bc_tuples.size());
-
-  for (const auto & t : bc_tuples)
-    {
-      nl.push_back(std::get<0>(t));
-      il.push_back(std::get<1>(t));
-    }
-}
-#endif
-
-
 std::vector<BoundaryInfo::NodeBCTuple>
 BoundaryInfo::build_node_list(NodeBCTupleSortBy sort_by) const
 {
@@ -2375,7 +2753,7 @@ BoundaryInfo::build_node_list(NodeBCTupleSortBy sort_by) const
 
 
 void
-BoundaryInfo::build_node_list_from_side_list()
+BoundaryInfo::build_node_list_from_side_list(const std::set<boundary_id_type> & sideset_list)
 {
   // If we're on a distributed mesh, even the owner of a node is not
   // guaranteed to be able to properly assign its new boundary id(s)!
@@ -2402,22 +2780,26 @@ BoundaryInfo::build_node_list_from_side_list()
       if (elem->is_remote())
         continue;
 
+      auto [sidenum, bcid] = id_pair;
+
+      if (!sideset_list.empty() && !sideset_list.count(bcid))
+        continue;
+
       // Need to loop over the sides of any possible children
       std::vector<const Elem *> family;
 #ifdef LIBMESH_ENABLE_AMR
-      elem->active_family_tree_by_side (family, id_pair.first);
+      elem->active_family_tree_by_side (family, sidenum);
 #else
       family.push_back(elem);
 #endif
 
       for (const auto & cur_elem : family)
         {
-          side = &side_builder(*cur_elem, id_pair.first);
+          side = &side_builder(*cur_elem, sidenum);
 
           // Add each node node on the side with the side's boundary id
           for (auto i : side->node_index_range())
             {
-              const boundary_id_type bcid = id_pair.second;
               this->add_node(side->node_ptr(i), bcid);
               if (!mesh_is_serial)
                 {
@@ -2612,10 +2994,32 @@ void BoundaryInfo::parallel_sync_node_ids()
        node_id_action_functor, datum_type_ex);
 }
 
-void BoundaryInfo::build_side_list_from_node_list()
+void BoundaryInfo::build_side_list_from_node_list(const std::set<boundary_id_type> & nodeset_list,
+                                                  bool skip_interior_sides)
 {
-  // Check for early return
-  if (_boundary_node_id.empty())
+  // Skipping interior sides on a distributed mesh means resolving the
+  // subdomain id of any neighbor we only see as a RemoteElem, which
+  // takes a collective communication below.  When we're not doing
+  // that, this function stays purely local, the way it has always
+  // been: existing callers are not required to call us in parallel
+  // (AbaqusIO, our only in-library caller, only reads on processor 0),
+  // so we must not add a collective to that path.  When we are doing
+  // it, every processor has to call us, with the same arguments.
+  const bool need_parallel_sync = skip_interior_sides && !_mesh->is_serial();
+
+  // Check for early return.  When we're going to communicate below
+  // this has to be a collective decision: on a DistributedMesh it's
+  // entirely possible for _boundary_node_id to be empty on some
+  // processors (e.g. ones that don't own or ghost any node in the
+  // nodeset) while it's non-empty on others.  Returning early based
+  // only on our own local state would leave us out of step with the
+  // processors that don't return early, causing a deadlock.  So in
+  // that case we only take the early return if *every* processor
+  // agrees there's nothing to do.
+  bool no_boundary_nodes = _boundary_node_id.empty();
+  if (need_parallel_sync)
+    this->comm().min(no_boundary_nodes);
+  if (no_boundary_nodes)
     {
       libMesh::out << "No boundary node IDs have been added: cannot build side list!" << std::endl;
       return;
@@ -2625,10 +3029,56 @@ void BoundaryInfo::build_side_list_from_node_list()
   ElemSideBuilder side_builder;
   // Pull objects out of the loop to reduce heap operations
   const Elem * side_elem;
+  std::vector<boundary_id_type> matched_ids;
+
+  // Add elem's side to each of the given sidesets, making sure each
+  // sideset inherits its nodeset's name, if there is one.
+  auto add_matched_side =
+    [this]
+    (const Elem * elem,
+     unsigned short int side,
+     const std::vector<boundary_id_type> & bids)
+    {
+      for (const auto & bid : bids)
+        {
+          add_side(elem, side, bid);
+
+          // Let the sideset inherit any non-empty name from the nodeset
+          std::string & nset_name = nodeset_name(bid);
+
+          if (nset_name != "")
+            sideset_name(bid) = nset_name;
+        }
+    };
+
+  // Sides whose nodes are all in the nodeset, but whose neighbor is
+  // an unresolved RemoteElem: we can't tell locally whether they're
+  // truly interior to a subdomain, since RemoteElem doesn't carry a
+  // meaningful subdomain_id().  We resolve them below by asking
+  // whichever processor owns each element: since that processor owns
+  // the element, its neighbor connectivity for it is guaranteed to be
+  // fully resolved, unlike ours.  For each owning processor we keep
+  // the (elem id, side) queries and, in the same order, the sidesets
+  // each side would be added to.
+  typedef std::pair<dof_id_type, unsigned short int> elem_side_type;
+  std::unordered_map<processor_id_type, std::vector<elem_side_type>> sides_requested;
+  std::unordered_map<processor_id_type, std::vector<std::vector<boundary_id_type>>>
+    requested_boundary_ids;
 
   for (const auto & elem : _mesh->active_element_ptr_range())
     for (auto side : elem->side_index_range())
       {
+        // A side whose neighbor is in the same subdomain is interior to
+        // a block, not a true boundary or subdomain interface, even if
+        // all of its nodes happen to lie in the nodeset (e.g. on a mesh
+        // that is only one element deep in some direction).  Skip it
+        // if the caller has opted in to that behavior.
+        const Elem * neigh = skip_interior_sides ? elem->neighbor_ptr(side) : nullptr;
+
+        if (neigh && neigh != remote_elem &&
+            neigh->subdomain_id() == elem->subdomain_id())
+          continue;
+
         side_elem = &side_builder(*elem, side);
 
         // map from nodeset_id to count for that ID
@@ -2638,58 +3088,98 @@ void BoundaryInfo::build_side_list_from_node_list()
         // nodeset ID count
         for (const auto & node : side_elem->node_ref_range())
           for (const auto & pr : as_range(_boundary_node_id.equal_range(&node)))
-            nodesets_node_count[pr.second]++;
+            if (nodeset_list.empty() || nodeset_list.count(pr.second))
+              nodesets_node_count[pr.second]++;
 
         // Now check to see what nodeset_counts have the correct
-        // number of nodes in them.  For any that do, add this side to
-        // the sideset, making sure the sideset inherits the
-        // nodeset's name, if there is one.
+        // number of nodes in them.
+        // Note that matched_ids may have been moved from on a prior
+        // iteration, so clear() rather than assuming it's empty.
+        matched_ids.clear();
         for (const auto & pr : nodesets_node_count)
           if (pr.second == side_elem->n_nodes())
-            {
-              add_side(elem, side, pr.first);
+            matched_ids.push_back(pr.first);
 
-              // Let the sideset inherit any non-empty name from the nodeset
-              std::string & nset_name = nodeset_name(pr.first);
+        if (matched_ids.empty())
+          continue;
 
-              if (nset_name != "")
-                sideset_name(pr.first) = nset_name;
-            }
+        // We don't yet know whether this side is truly interior;
+        // defer the decision until we've resolved neigh's real
+        // subdomain id.
+        if (neigh == remote_elem)
+          {
+            const processor_id_type pid = elem->processor_id();
+            sides_requested[pid].emplace_back(elem->id(), side);
+            requested_boundary_ids[pid].push_back(std::move(matched_ids));
+            continue;
+          }
+
+        add_matched_side(elem, side, matched_ids);
       } // end for side
-}
 
-
-
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-void BoundaryInfo::build_side_list (std::vector<dof_id_type> & el,
-                                    std::vector<unsigned short int> & sl,
-                                    std::vector<boundary_id_type> & il) const
-{
-  libmesh_deprecated();
-
-  // Call the non-deprecated version of this function.
-  auto bc_tuples = this->build_side_list();
-
-  // Clear the input vectors, just in case they were used for
-  // something else recently...
-  el.clear();
-  sl.clear();
-  il.clear();
-
-  // Reserve the size, then use push_back
-  el.reserve (bc_tuples.size());
-  sl.reserve (bc_tuples.size());
-  il.reserve (bc_tuples.size());
-
-  for (const auto & t : bc_tuples)
+  // If we're not resolving RemoteElem neighbors then nothing was
+  // deferred, and we must not communicate: see need_parallel_sync
+  // above.
+  if (!need_parallel_sync)
     {
-      el.push_back(std::get<0>(t));
-      sl.push_back(std::get<1>(t));
-      il.push_back(std::get<2>(t));
+      libmesh_assert(sides_requested.empty());
+      return;
     }
+
+  // Even if this processor has no deferred sides of its own, it may
+  // still own elements that other processors need to query, so every
+  // processor has to participate in the collective communication
+  // below rather than skipping it when its own request list is empty.
+
+  auto neighbor_subdomain_gather_functor =
+    [this]
+    (processor_id_type,
+     const std::vector<elem_side_type> & elem_sides,
+     std::vector<subdomain_id_type> & neighbor_subdomains)
+    {
+      neighbor_subdomains.resize(elem_sides.size());
+      for (auto i : index_range(elem_sides))
+        {
+          const Elem & elem = _mesh->elem_ref(elem_sides[i].first);
+          const Elem * neigh = elem.neighbor_ptr(elem_sides[i].second);
+
+          // The requester saw a RemoteElem neighbor here, so there is
+          // a neighbor, and we own elem, so our connectivity for it is
+          // guaranteed to be fully resolved.
+          libmesh_assert(neigh);
+          libmesh_assert(neigh != remote_elem);
+
+          neighbor_subdomains[i] = neigh->subdomain_id();
+        }
+    };
+
+  auto neighbor_subdomain_action_functor =
+    [this, &requested_boundary_ids, &add_matched_side]
+    (processor_id_type pid,
+     const std::vector<elem_side_type> & elem_sides,
+     const std::vector<subdomain_id_type> & neighbor_subdomains)
+    {
+      const auto & bids = libmesh_map_find(requested_boundary_ids, pid);
+      libmesh_assert_equal_to(bids.size(), elem_sides.size());
+
+      for (auto i : index_range(elem_sides))
+        {
+          const Elem * elem = _mesh->elem_ptr(elem_sides[i].first);
+
+          // If the side turned out to be truly interior after all,
+          // skip it.
+          if (neighbor_subdomains[i] != elem->subdomain_id())
+            add_matched_side(elem, elem_sides[i].second, bids[i]);
+        }
+    };
+
+  subdomain_id_type * datum_type_ex = nullptr;
+  Parallel::pull_parallel_vector_data
+    (this->comm(), sides_requested, neighbor_subdomain_gather_functor,
+     neighbor_subdomain_action_functor, datum_type_ex);
 }
-#endif
+
+
 
 
 std::vector<BoundaryInfo::BCTuple>
@@ -2719,37 +3209,6 @@ BoundaryInfo::build_side_list(BCTupleSortBy sort_by) const
   return bc_triples;
 }
 
-
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-void BoundaryInfo::build_active_side_list (std::vector<dof_id_type> & el,
-                                           std::vector<unsigned short int> & sl,
-                                           std::vector<boundary_id_type> & il) const
-{
-  libmesh_deprecated();
-
-  // Call the non-deprecated version of this function.
-  auto bc_tuples = this->build_active_side_list();
-
-  // Clear the input vectors, just in case they were used for
-  // something else recently...
-  el.clear();
-  sl.clear();
-  il.clear();
-
-  // Reserve the size, then use push_back
-  el.reserve (bc_tuples.size());
-  sl.reserve (bc_tuples.size());
-  il.reserve (bc_tuples.size());
-
-  for (const auto & t : bc_tuples)
-    {
-      el.push_back(std::get<0>(t));
-      sl.push_back(std::get<1>(t));
-      il.push_back(std::get<2>(t));
-    }
-}
-#endif
 
 
 std::vector<BoundaryInfo::BCTuple>
@@ -2785,37 +3244,6 @@ BoundaryInfo::build_active_side_list () const
 }
 
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-void BoundaryInfo::build_edge_list (std::vector<dof_id_type> & el,
-                                    std::vector<unsigned short int> & sl,
-                                    std::vector<boundary_id_type> & il) const
-{
-  libmesh_deprecated();
-
-  // Call the non-deprecated version of this function.
-  auto bc_tuples = this->build_edge_list();
-
-  // Clear the input vectors, just in case they were used for
-  // something else recently...
-  el.clear();
-  sl.clear();
-  il.clear();
-
-  // Reserve the size, then use push_back
-  el.reserve (bc_tuples.size());
-  sl.reserve (bc_tuples.size());
-  il.reserve (bc_tuples.size());
-
-  for (const auto & t : bc_tuples)
-    {
-      el.push_back(std::get<0>(t));
-      sl.push_back(std::get<1>(t));
-      il.push_back(std::get<2>(t));
-    }
-}
-#endif
-
-
 std::vector<BoundaryInfo::BCTuple>
 BoundaryInfo::build_edge_list() const
 {
@@ -2831,37 +3259,6 @@ BoundaryInfo::build_edge_list() const
 
   return bc_triples;
 }
-
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-void BoundaryInfo::build_shellface_list (std::vector<dof_id_type> & el,
-                                         std::vector<unsigned short int> & sl,
-                                         std::vector<boundary_id_type> & il) const
-{
-  libmesh_deprecated();
-
-  // Call the non-deprecated version of this function.
-  auto bc_tuples = this->build_shellface_list();
-
-  // Clear the input vectors, just in case they were used for
-  // something else recently...
-  el.clear();
-  sl.clear();
-  il.clear();
-
-  // Reserve the size, then use push_back
-  el.reserve (bc_tuples.size());
-  sl.reserve (bc_tuples.size());
-  il.reserve (bc_tuples.size());
-
-  for (const auto & t : bc_tuples)
-    {
-      el.push_back(std::get<0>(t));
-      sl.push_back(std::get<1>(t));
-      il.push_back(std::get<2>(t));
-    }
-}
-#endif
 
 
 std::vector<BoundaryInfo::BCTuple>
@@ -3102,11 +3499,28 @@ void BoundaryInfo::_find_id_maps(const std::set<boundary_id_type> & requested_bo
                                  std::map<std::pair<dof_id_type, unsigned char>, dof_id_type> * side_id_map,
                                  const std::set<subdomain_id_type> & subdomains_relative_to)
 {
-  // We'll do the same modulus trick that DistributedMesh uses to avoid
-  // id conflicts between different processors
+  // We'll use the standard DistributedMesh trick of dividing up id
+  // ranges by processor_id to avoid picking duplicate node ids.
   dof_id_type
-    next_node_id = first_free_node_id + this->processor_id(),
-    next_elem_id = first_free_elem_id + this->processor_id();
+    next_node_id = first_free_node_id + this->processor_id();
+
+  // We have to be careful how we select different element ids on
+  // different processors, because we may be adding sides of refined
+  // elements and sides of their parents (which are thereby also
+  // parents of their sides), but libMesh convention requires (and
+  // some libMesh communication code assumes) that parent elements
+  // have lower ids than their children.
+  //
+  // We'll start with temporary ids in a temporary map stratefied by
+  // element level, so we can sort by element level after.
+  // Make sure we're sorting by ids here, not anything that might
+  // differ from processor to processor, so we can do an
+  // embarrassingly parallel sort.  This is a serialized data
+  // structure, but it's at worst O(N^2/3) so we'll hold off on doing
+  // this distributed until someone's benchmark screams at us.
+  std::vector
+    <std::set<std::pair<dof_id_type, unsigned char>>>
+    side_id_set_by_level;
 
   // For avoiding extraneous element side construction
   ElemSideBuilder side_builder;
@@ -3139,14 +3553,19 @@ void BoundaryInfo::_find_id_maps(const std::set<boundary_id_type> & requested_bo
 
           // Join up the local results from other processors
           if (side_id_map)
-            this->comm().set_union(*side_id_map);
+          {
+            std::size_t n_levels = side_id_set_by_level.size();
+            this->comm().max(n_levels);
+            side_id_set_by_level.resize(n_levels);
+            for (auto l : make_range(n_levels))
+              this->comm().set_union(side_id_set_by_level[l]);
+          }
           if (node_id_map)
             this->comm().set_union(*node_id_map);
 
           // Finally we'll pass through any unpartitioned elements to add them
           // to the maps and counts.
           next_node_id = first_free_node_id + this->n_processors();
-          next_elem_id = first_free_elem_id + this->n_processors();
 
           el = _mesh->pid_elements_begin(DofObject::invalid_processor_id);
           if (el == end_unpartitioned_el)
@@ -3203,9 +3622,12 @@ void BoundaryInfo::_find_id_maps(const std::set<boundary_id_type> & requested_bo
                     DofObject::invalid_processor_id)))
                 {
                   std::pair<dof_id_type, unsigned char> side_pair(elem->id(), s);
-                  libmesh_assert (!side_id_map->count(side_pair));
-                  (*side_id_map)[side_pair] = next_elem_id;
-                  next_elem_id += this->n_processors() + 1;
+                  auto level = elem->level();
+                  if (side_id_set_by_level.size() <= level)
+                    side_id_set_by_level.resize(level+1);
+                  auto & level_side_id_set = side_id_set_by_level[level];
+                  libmesh_assert (!level_side_id_set.count(side_pair));
+                  level_side_id_set.insert(side_pair);
                 }
 
               side = &side_builder(*elem, s);
@@ -3230,8 +3652,21 @@ void BoundaryInfo::_find_id_maps(const std::set<boundary_id_type> & requested_bo
         }
     }
 
-  // FIXME: ought to renumber side/node_id_map image to be contiguous
-  // to save memory, also ought to reserve memory
+  // FIXME: should we renumber node_id_map's image to be contiguous
+  // here, rather than waiting for renumbering in mesh preparation to
+  // do it later?
+
+  // We do need to build up side_id_map here, to handle proper sorting
+  // by level.
+  if (side_id_map)
+    {
+      dof_id_type next_elem_id = first_free_elem_id;
+      for (auto level : make_range(side_id_set_by_level.size()))
+        {
+          for (auto side_pair : side_id_set_by_level[level])
+            (*side_id_map)[side_pair] = next_elem_id++;
+        }
+    }
 }
 
 void BoundaryInfo::clear_stitched_boundary_side_ids (const boundary_id_type sideset_id,
@@ -3325,7 +3760,7 @@ void BoundaryInfo::clear_stitched_boundary_side_ids (const boundary_id_type side
 const std::set<boundary_id_type> &
 BoundaryInfo::get_global_boundary_ids() const
 {
-  libmesh_assert(_mesh && _mesh->is_prepared());
+  libmesh_assert(_mesh && _mesh->_preparation.has_boundary_id_sets);
   return _global_boundary_ids;
 }
 

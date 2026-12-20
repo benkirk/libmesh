@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -23,10 +23,11 @@
 namespace libMesh
 {
 
-// Helper function to orient a vector in the positive x/y/z direction
+// Helper function to orient a unit vector in the positive x/y/z direction
 auto get_positive_vector = [](const Point & vec) -> Point {
-  libmesh_error_msg_if(vec.norm() < TOLERANCE,
-                       "Can't define a positively-oriented vector with a zero vector.");
+  // unit() rounds to within a few ulps of length 1, so TOLERANCE only
+  // rejects vectors that were never normalized
+  libmesh_assert(absolute_fuzzy_equals(vec.norm(), 1., TOLERANCE));
 
   // Choose sign such that direction vector points in the positive x/y/z
   // direction This helps to eliminate duplicate lines/planes
@@ -42,7 +43,7 @@ auto get_positive_vector = [](const Point & vec) -> Point {
   const auto dot_prod = vec * canonical;
   libmesh_assert(!absolute_fuzzy_equals(dot_prod, 0.));
 
-  return (dot_prod > 0) ? vec.unit() : -vec.unit();
+  return (dot_prod > 0) ? vec : Point(-vec);
 };
 
 PointConstraint::PointConstraint(const Point & point, const Real & tol) : _point(point), _tol(tol)
@@ -79,8 +80,8 @@ ConstraintVariant PointConstraint::intersect(const ConstraintVariant & other) co
 LineConstraint::LineConstraint(const Point & point, const Point & direction, const Real & tol)
   : _point(point), _direction(get_positive_vector(direction)), _tol(tol)
 {
-  libmesh_error_msg_if(_direction.norm() < _tol,
-                       "Can't define a line with zero magnitude direction vector.");
+  libmesh_assert_msg(_direction.norm() >= _tol,
+                     "Can't define a line with zero magnitude direction vector.");
 }
 
 bool LineConstraint::operator<(const LineConstraint & other) const
@@ -115,7 +116,7 @@ bool LineConstraint::is_parallel(const LineConstraint & l) const
 
 bool LineConstraint::is_parallel(const PlaneConstraint & p) const
 {
-  return _direction * p.normal() < _tol;
+  return std::abs(_direction * p.normal()) < _tol;
 }
 
 ConstraintVariant LineConstraint::intersect(const ConstraintVariant & other) const
@@ -179,8 +180,8 @@ ConstraintVariant LineConstraint::intersect(const ConstraintVariant & other) con
 PlaneConstraint::PlaneConstraint(const Point & point, const Point & normal, const Real & tol)
   : _point(point), _normal(get_positive_vector(normal)), _tol(tol)
 {
-  libmesh_error_msg_if(_normal.norm() < _tol,
-                       "Can't define a plane with zero magnitude direction vector.");
+  libmesh_assert_msg(_normal.norm() >= _tol,
+                     "Can't define a plane with zero magnitude direction vector.");
 }
 
 bool PlaneConstraint::operator<(const PlaneConstraint & other) const
@@ -202,7 +203,10 @@ bool PlaneConstraint::operator==(const PlaneConstraint & other) const
 
 bool PlaneConstraint::is_parallel(const PlaneConstraint & p) const
 {
-  return _normal.absolute_fuzzy_equals(p.normal(), _tol);
+  // |n1 x n2| is the sine of the angle between the unit normals, and its
+  // square is the determinant that intersect() divides by, so any pair of
+  // planes that fails this test can be intersected.
+  return _normal.cross(p.normal()).norm() <= _tol;
 }
 
 bool PlaneConstraint::is_parallel(const LineConstraint & l) const { return l.is_parallel(*this); }
@@ -256,19 +260,22 @@ ConstraintVariant PlaneConstraint::intersect(const ConstraintVariant & other) co
             const Point w = _point - o.point();
 
             // Dot product terms used in 2x2 system
-            const Real n1_dot_n1 = _normal * _normal;
             const Real n1_dot_n2 = _normal * o.normal();
             const Real n2_dot_n2 = o.normal() * o.normal();
             const Real n1_dot_w = _normal * w;
             const Real n2_dot_w = o.normal() * w;
 
-            const Real denom = -(n1_dot_n1 * n2_dot_n2 - n1_dot_n2 * n1_dot_n2);
-            libmesh_assert(std::abs(denom) > _tol);
+            // By Lagrange's identity the determinant
+            // -(n1.n1 * n2.n2 - (n1.n2)^2) equals -|n1 x n2|^2, which is
+            // nonzero because the planes are not parallel. Computing it from
+            // dir avoids the cancellation in 1 - cos^2 for nearly parallel
+            // planes.
+            const Real denom = -dir.norm_sq();
 
             const Real s = -(n1_dot_n2 * n2_dot_w - n2_dot_n2 * n1_dot_w) / denom;
             const Point p0 = _point + s * _normal;
 
-            return LineConstraint{p0, dir};
+            return LineConstraint{p0, dir.unit()};
           }
 
         else if constexpr (std::is_same_v<T, LineConstraint>)
@@ -308,10 +315,32 @@ ConstraintVariant PlaneConstraint::intersect(const ConstraintVariant & other) co
       other);
 }
 
-VariationalSmootherConstraint::VariationalSmootherConstraint(
-    System & sys, const bool & preserve_subdomain_boundaries)
-  : Constraint(), _sys(sys), _preserve_subdomain_boundaries(preserve_subdomain_boundaries)
+std::ostream &operator<<(std::ostream &os, const ConstraintVariant & c)
 {
+  if (std::holds_alternative<PointConstraint>(c))
+    os << "point constraint: point=" << std::get<PointConstraint>(c).point();
+
+  else if (std::holds_alternative<LineConstraint>(c))
+    {
+      const auto & line = std::get<LineConstraint>(c);
+      os << "line constraint: point=" << line.point() << ", direction=" << line.direction();
+    }
+
+  else if (std::holds_alternative<PlaneConstraint>(c))
+    {
+      const auto & plane = std::get<PlaneConstraint>(c);
+      os << "plane constraint: point=" << plane.point() << ", normal=" << plane.normal();
+    }
+
+  else if (std::holds_alternative<InvalidConstraint>(c))
+    os << "invalid constraint";
+
+  return os;
+}
+
+VariationalSmootherConstraint::VariationalSmootherConstraint(
+    System & sys, const bool & preserve_subdomain_boundaries, const unsigned int verbosity)
+  : Constraint(), _verbosity(verbosity), _sys(sys), _preserve_subdomain_boundaries(preserve_subdomain_boundaries) {
 }
 
 VariationalSmootherConstraint::~VariationalSmootherConstraint() = default;
@@ -320,6 +349,7 @@ void VariationalSmootherConstraint::constrain()
 {
   const auto & mesh = _sys.get_mesh();
   const auto dim = mesh.mesh_dimension();
+  const auto & proc_id = mesh.processor_id();
 
   // Only compute the node to elem map once
   std::unordered_map<dof_id_type, std::vector<const Elem *>> nodes_to_elem_map;
@@ -351,8 +381,11 @@ void VariationalSmootherConstraint::constrain()
               for (const auto local_node_id : elem->nodes_on_side(side))
                 {
                   const auto & node = mesh.node_ref(elem->node_id(local_node_id));
-                  // Make sure we haven't already processed this node
-                  if (subdomain_boundary_map.count(node.id()))
+                  // Make sure we haven't already processed this node.
+                  // We leave the responsibility of computing the constraint to
+                  // the proc that owns the node.
+                  if (subdomain_boundary_map.count(node.id()) ||
+                      node.processor_id() != proc_id)
                     continue;
 
                   // Get the relevant nodal neighbors for the subdomain constraint
@@ -367,7 +400,14 @@ void VariationalSmootherConstraint::constrain()
                   // This subdomain boundary node does not lie on an external boundary,
                   // go ahead and impose constraint
                   if (boundary_node_ids.find(node.id()) == boundary_node_ids.end())
-                    this->impose_constraint(node, subdomain_constraint);
+                    {
+                      if (_verbosity > 20)
+                        libMesh::out << "Imposing subdomain constraint on "
+                                     << std::endl << "  " << node << std::endl
+                                     << "    " << subdomain_constraint << std::endl;
+
+                      this->impose_constraint(node, subdomain_constraint);
+                    }
 
                   // This subdomain boundary node could lie on an external boundary, save it
                   // for later to combine with the external boundary constraint.
@@ -386,6 +426,10 @@ void VariationalSmootherConstraint::constrain()
   for (const auto & bid : boundary_node_ids)
     {
       const auto & node = mesh.node_ref(bid);
+      // We leave the responsibility of computing the constraint to the proc
+      // that owns the node.
+      if (node.processor_id() != proc_id)
+        continue;
 
       // Get the relevant nodal neighbors for the boundary constraint
       const auto side_grouped_boundary_neighbors = get_neighbors_for_boundary_constraint(
@@ -408,11 +452,23 @@ void VariationalSmootherConstraint::constrain()
           if (std::holds_alternative<InvalidConstraint>(combined_constraint))
             combined_constraint = PointConstraint(node);
 
+          if (_verbosity > 20)
+            libMesh::out << "Imposing boundary/subdomain constraint on "
+                         << std::endl << "  " << node << std::endl
+                         << "    " << combined_constraint << std::endl;
+
           this->impose_constraint(node, combined_constraint);
         }
 
       else
-        this->impose_constraint(node, boundary_constraint);
+        {
+          if (_verbosity > 20)
+            libMesh::out << "Imposing boundary constraint on "
+                         << std::endl << node << std::endl
+                         << "    " << boundary_constraint << std::endl;
+
+          this->impose_constraint(node, boundary_constraint);
+        }
 
     } // end bid
 }
@@ -521,45 +577,6 @@ void VariationalSmootherConstraint::constrain_node_to_line(const Node & node,
     }
 }
 
-void VariationalSmootherConstraint::find_nodal_or_face_neighbors(
-    const MeshBase & mesh,
-    const Node & node,
-    const std::unordered_map<dof_id_type, std::vector<const Elem *>> & nodes_to_elem_map,
-    std::vector<const Node *> & neighbors)
-{
-  // Find all the nodal neighbors... that is the nodes directly connected
-  // to this node through one edge.
-  MeshTools::find_nodal_neighbors(mesh, node, nodes_to_elem_map, neighbors);
-
-  // If no neighbors are found, use all nodes on the containing side as
-  // neighbors.
-  if (!neighbors.size())
-    {
-      // Grab the element containing node
-      const auto * elem = libmesh_map_find(nodes_to_elem_map, node.id()).front();
-      // Find the element side containing node
-      for (const auto &side : elem->side_index_range())
-        {
-          const auto &nodes_on_side = elem->nodes_on_side(side);
-          const auto it =
-              std::find_if(nodes_on_side.begin(), nodes_on_side.end(), [&](auto local_node_id) {
-                return elem->node_id(local_node_id) == node.id();
-              });
-
-          if (it != nodes_on_side.end())
-            {
-              for (const auto &local_node_id : nodes_on_side)
-                // No need to add node itself as a neighbor
-                if (const auto *node_ptr = elem->node_ptr(local_node_id);
-                    *node_ptr != node)
-                  neighbors.push_back(node_ptr);
-              break;
-            }
-        }
-    }
-  libmesh_assert(neighbors.size());
-}
-
 // Utility function to determine whether two nodes share a boundary ID.
 // The motivation for this is that a sliding boundary node on a triangular
 // element can have a neighbor boundary node in the same element that is not
@@ -630,7 +647,7 @@ VariationalSmootherConstraint::get_neighbors_for_subdomain_constraint(
   // to this node through one edge, or if none exists, use other nodes on the
   // containing face
   std::vector<const Node *> neighbors;
-  VariationalSmootherConstraint::find_nodal_or_face_neighbors(
+  MeshTools::find_nodal_or_face_neighbors(
       mesh, node, nodes_to_elem_map, neighbors);
 
   // Each constituent set corresponds to neighbors sharing a face on the
@@ -716,7 +733,7 @@ VariationalSmootherConstraint::get_neighbors_for_boundary_constraint(
   // to this node through one edge, or if none exists, use other nodes on the
   // containing face
   std::vector<const Node *> neighbors;
-  VariationalSmootherConstraint::find_nodal_or_face_neighbors(
+  MeshTools::find_nodal_or_face_neighbors(
       mesh, node, nodes_to_elem_map, neighbors);
 
   // Each constituent set corresponds to neighbors sharing a face on the
@@ -799,7 +816,10 @@ ConstraintVariant VariationalSmootherConstraint::determine_constraint(
     neighbors.insert(neighbors.end(), side.begin(), side.end());
 
   // Constrain the node to it's current location
-  if (dim == 1 || neighbors.size() == 1)
+  // Note that neighbors.size() <= 1 is used here instead of == 1 so we don't
+  // crash when trying to access *neighbors[0] a few lines below in the
+  // dim == 2 case
+  if (dim == 1 || neighbors.size() <= 1)
     return PointConstraint{node};
 
   if (dim == 2 || neighbors.size() == 2)
@@ -840,7 +860,7 @@ ConstraintVariant VariationalSmootherConstraint::determine_constraint(
               if (candidate_normal.norm() <= TOLERANCE)
                 continue;
 
-              const PlaneConstraint candidate_plane{node, candidate_normal};
+              const PlaneConstraint candidate_plane{node, candidate_normal.unit()};
               valid_planes.emplace(candidate_plane);
             }
         }

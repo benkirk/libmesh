@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -63,20 +63,6 @@ public:
    * Destructor.
    */
   virtual ~DifferentiableQoI () = default;
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  /**
-   * Initialize system qoi.  This version of the function required
-   * direct vector access, and is now deprecated.
-   */
-  virtual void init_qoi( std::vector<Number> & /*sys_qoi*/){}
-#else
-  /**
-   * Non-virtual, to try to help deprecated user code catch this
-   * change at compile time (if they specified override)
-   */
-  void init_qoi( std::vector<Number> & /*sys_qoi*/){}
-#endif
 
   /**
    * Initialize system qoi.  Often this will just call

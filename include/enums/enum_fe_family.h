@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -69,6 +69,10 @@ enum FEFamily : int {
                RATIONAL_BERNSTEIN = 61,
                // Side-supported basis functions
                SIDE_HIERARCHIC = 71,
+               // Nodal basis functions on the Gauss-Lobatto (Gauss-Lobatto-Legendre)
+               // points, collocated with the QGaussLobatto rule on the same points
+               L2_LAGRANGE_GLL = 81,
+               LAGRANGE_GLL    = 82,
                // Invalid
                INVALID_FE   = 99};
 

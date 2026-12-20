@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -39,22 +39,6 @@ namespace libMesh
 //--------------------------------------------------------------------------
 namespace Parallel {
 namespace Utils {
-
-/**
- * \returns \p true if the vector \p v is sorted, \p false otherwise.
- *
- * This was implemented because std::is_sorted() was an STL extension
- * at the time.
- */
-#ifdef LIBMESH_ENABLE_DEPRECATED
-template <typename KeyType>
-inline
-bool is_sorted (const std::vector<KeyType> & v)
-{
-  libmesh_deprecated();
-  return std::is_sorted(v.begin(), v.end());
-}
-#endif // LIBMESH_ENABLE_DEPRECATED
 
 /**
  * A utility function which converts whatever \p KeyType is to

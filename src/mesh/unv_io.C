@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -519,7 +519,7 @@ void UNVIO::groups_in (std::istream & in_file)
                     // Set the current group number as the lower-dimensional element's subdomain ID.
                     // We will use this later to set a boundary ID.
                     group_elem->subdomain_id() =
-                      cast_int<subdomain_id_type>(group_number);
+                      restrict_int<subdomain_id_type>(group_number);
 
                     // Store the lower-dimensional element in the provide_bcs container.
                     provide_bcs.emplace(group_elem->key(), group_elem);
@@ -530,7 +530,7 @@ void UNVIO::groups_in (std::istream & in_file)
                   {
                     is_subdomain_group = true;
                     group_elem->subdomain_id() =
-                      cast_int<subdomain_id_type>(group_number);
+                      restrict_int<subdomain_id_type>(group_number);
                   }
 
                 else
@@ -548,8 +548,8 @@ void UNVIO::groups_in (std::istream & in_file)
           (cast_int<boundary_id_type>(group_number)) = group_name;
 
       if (is_subdomain_group)
-        mesh.subdomain_name
-          (cast_int<subdomain_id_type>(group_number)) = group_name;
+        mesh.set_subdomain_name
+          (cast_int<subdomain_id_type>(group_number), group_name);
 
     } // end while (true)
 

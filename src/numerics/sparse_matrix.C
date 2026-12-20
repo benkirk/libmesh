@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -39,6 +39,11 @@
 # include "gzstream.h"
 #endif
 
+#ifdef LIBMESH_HAVE_HDF5
+// Sticking to the C API to be safest on portability
+# include "hdf5.h"
+#endif
+
 // C++ includes
 #include <memory>
 #include <fstream>
@@ -46,6 +51,29 @@
 #ifdef LIBMESH_HAVE_CXX11_REGEX
 #include <regex>
 #endif
+
+// Anonymous namespace for helper functions
+namespace
+{
+#ifdef LIBMESH_HAVE_HDF5
+  void check_open(const std::string & filename,
+                  hid_t id,
+                  const std::string & objname)
+  {
+    if (id == H5I_INVALID_HID)
+      libmesh_error_msg("Couldn't open " + objname + " in " + filename);
+
+  }
+
+  template <typename T>
+  void check_hdf5(const std::string & filename, T hdf5val, const std::string & objname)
+  {
+    if (hdf5val < 0)
+      libmesh_error_msg("HDF5 error from " + objname + " in " + filename);
+  }
+#endif
+}
+
 
 
 namespace libMesh
@@ -490,7 +518,154 @@ void SparseMatrix<T>::print_matlab(const std::string & name) const
 
 
 template <typename T>
-void SparseMatrix<T>::print_petsc_binary(const std::string &)
+void SparseMatrix<T>::print_coreform_hdf5(const std::string & filename,
+                                          const std::string & groupname) const
+{
+#if defined(LIBMESH_USE_COMPLEX_NUMBERS) || !defined(LIBMESH_HAVE_HDF5)
+  // TODO: HDF5 version 2.0.0 and later adds native support for
+  // complex numbers with the H5T_NATIVE_DOUBLE_COMPLEX type [0], so
+  // we could consider supporting T==std::complex<Real> in the future.
+  // [0]: https://forum.hdfgroup.org/t/coming-in-the-next-hdf5-release-native-support-for-complex-number-datatypes/13543
+  libmesh_ignore(filename, groupname);
+  libmesh_error_msg("ERROR: need HDF5 support to handle .h5 files!!!");
+#else
+  LOG_SCOPE("print_coreform_hdf5()", "SparseMatrix");
+
+  // In this implementation, we copy the SparseMatrix entries into a
+  // std::vector<double>, so this won't work for any Number type for
+  // which sizeof(Number) > sizeof(double).
+  if constexpr (sizeof(T) > sizeof(double))
+    libmesh_not_implemented();
+
+  const numeric_index_type first_dof = this->row_start(),
+                           end_dof   = this->row_stop();
+
+  std::vector<std::size_t> cols, row_offsets;
+  std::vector<double> vals;
+
+  if (this->processor_id() == 0)
+    row_offsets.push_back(0);
+
+  for (numeric_index_type i : make_range(first_dof, end_dof))
+    {
+      for (auto j : make_range(this->n()))
+        {
+          T c = (*this)(i,j);
+          if (c != static_cast<T>(0.0))
+            {
+              cols.push_back(j);
+              vals.push_back(c);
+            }
+        }
+      // This is a *local* row offset; proc 0 may need to adjust later
+      row_offsets.push_back(cols.size());
+    }
+
+  if (this->processor_id() == 0)
+    {
+      const hid_t file = H5Fcreate(filename.c_str(), H5F_ACC_TRUNC,
+                                   H5P_DEFAULT, H5P_DEFAULT);
+      if (file == H5I_INVALID_HID)
+        libmesh_file_error(filename);
+
+      const hid_t group =
+        H5Gcreate2(file, groupname.c_str(), H5P_DEFAULT, H5P_DEFAULT,
+                   H5P_DEFAULT);
+      check_open(filename, group, groupname);
+
+      auto write_size_attribute = [&filename, &group]
+        (const std::string & attribute_name, unsigned long long writeval)
+      {
+        const hid_t fspace = H5Screate(H5S_SCALAR);
+        check_hdf5(filename, fspace, attribute_name + " fspace");
+
+        const hid_t attr = H5Acreate2(group, attribute_name.c_str(),
+                                      H5T_STD_I64LE, fspace,
+                                      H5P_DEFAULT, H5P_DEFAULT);
+        check_hdf5(filename, attr, attribute_name);
+
+        // HDF5 is supposed to handle both upscaling and endianness
+        // conversions here
+        const herr_t errval = H5Awrite(attr, H5T_NATIVE_ULLONG, &writeval);
+        check_hdf5(filename, errval, attribute_name + " write");
+
+        H5Aclose(attr);
+        H5Sclose(fspace);
+      };
+
+      write_size_attribute("num_cols", this->n());
+      write_size_attribute("num_rows", this->m());
+
+      auto write_vector = [&filename, &group]
+        (const std::string & dataname, auto hdf5_file_type,
+         auto hdf5_native_type, auto & datavec)
+      {
+        const hsize_t len[1] = {cast_int<hsize_t>(datavec.size())};
+
+        const hid_t space = H5Screate_simple(1, len, nullptr);
+        check_hdf5(filename, space, dataname + " space");
+
+        const hid_t data =
+          H5Dcreate2(group, dataname.c_str(), hdf5_file_type, space,
+                     H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        check_hdf5(filename, data, dataname + " data");
+
+        const hid_t errval =
+          H5Dwrite(data, hdf5_native_type, H5S_ALL, H5S_ALL,
+                   H5P_DEFAULT, datavec.data());
+        check_hdf5(filename, errval, dataname + " write");
+
+        H5Dclose(data);
+        H5Sclose(space);
+      };
+
+      std::vector<std::size_t> vals_sizes, first_dofs;
+      this->comm().gather(0, vals.size(), vals_sizes);
+      this->comm().gather(0, cast_int<std::size_t>(first_dof), first_dofs);
+      first_dofs.push_back(this->m());
+
+      this->comm().allgather(cols);
+      this->comm().allgather(vals);
+      this->comm().allgather(row_offsets);
+
+      libmesh_assert_equal_to(vals.size(),
+                              cols.size());
+      libmesh_assert_equal_to(vals.size(),
+                              std::accumulate(vals_sizes.begin(),
+                                              vals_sizes.end(),
+                                              std::size_t(0)));
+
+      std::size_t extra_offset = 0;
+      for (auto p : make_range(processor_id_type(1), this->n_processors()))
+        {
+          extra_offset += vals_sizes[p-1];
+          for (auto i : make_range(first_dofs[p]+1, first_dofs[p+1]+1))
+            row_offsets[i] += extra_offset;
+        }
+
+      write_vector("cols", H5T_STD_U64LE, H5T_NATIVE_ULLONG, cols);
+      write_vector("row_offsets", H5T_STD_U64LE, H5T_NATIVE_ULLONG, row_offsets);
+      write_vector("vals", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, vals);
+
+      H5Gclose(group);
+      H5Fclose(file);
+    }
+  else
+    {
+      std::vector<std::size_t> dummy;
+      this->comm().gather(0, vals.size(), dummy);
+      this->comm().gather(0, cast_int<std::size_t>(first_dof), dummy);
+      this->comm().allgather(cols);
+      this->comm().allgather(vals);
+      this->comm().allgather(row_offsets);
+    }
+#endif // LIBMESH_HAVE_HDF5
+}
+
+
+
+template <typename T>
+void SparseMatrix<T>::print_petsc_binary(const std::string &) const
 {
   libmesh_not_implemented_msg
     ("libMesh cannot write PETSc binary-format files from non-PETSc matrices");
@@ -499,7 +674,7 @@ void SparseMatrix<T>::print_petsc_binary(const std::string &)
 
 
 template <typename T>
-void SparseMatrix<T>::print_petsc_hdf5(const std::string &)
+void SparseMatrix<T>::print_petsc_hdf5(const std::string &) const
 {
   libmesh_not_implemented_msg
     ("libMesh cannot write PETSc HDF5-format files from non-PETSc matrices");
@@ -532,11 +707,12 @@ void SparseMatrix<T>::read(const std::string & filename)
 #ifndef LIBMESH_HAVE_PETSC
       libmesh_error_msg("Cannot load PETSc matrix file " <<
                         filename << " without PETSc-enabled libMesh.");
-#endif
-#if LIBMESH_DOF_ID_BYTES != 8
+#elif LIBMESH_DOF_ID_BYTES != 8
       libmesh_error_msg("Cannot load 64-bit PETSc matrix file " <<
                         filename << " with non-64-bit libMesh.");
 #endif
+      if (gzipped_file)
+        libmesh_not_implemented_msg("Gzipped PETSc matrices are not currently supported");
       this->read_petsc_binary(filename);
     }
   else if (Utility::ends_with(basename, ".petsc32"))
@@ -544,23 +720,330 @@ void SparseMatrix<T>::read(const std::string & filename)
 #ifndef LIBMESH_HAVE_PETSC
       libmesh_error_msg("Cannot load PETSc matrix file " <<
                         filename << " without PETSc-enabled libMesh.");
-#endif
-#if LIBMESH_DOF_ID_BYTES != 4
+#elif LIBMESH_DOF_ID_BYTES != 4
       libmesh_error_msg("Cannot load 32-bit PETSc matrix file " <<
                         filename << " with non-32-bit libMesh.");
 #endif
+      if (gzipped_file)
+        libmesh_not_implemented_msg("Gzipped PETSc matrices are not currently supported");
       this->read_petsc_binary(filename);
+    }
+  else if (Utility::ends_with(basename, ".h5"))
+    {
+      if (gzipped_file)
+        libmesh_not_implemented_msg("Gzipped HDF5 matrices are not currently supported");
+      this->read_coreform_hdf5(filename);
     }
   else
     libmesh_error_msg(" ERROR: Unrecognized matrix file extension on: "
                       << basename
                       << "\n   I understand the following:\n\n"
-                      << "     *.matlab  -- Matlab sparse matrix format\n"
-                      << "     *.m       -- Matlab sparse matrix format\n"
-                      << "     *.petsc32 -- PETSc binary format, 32-bit\n"
-                      << "     *.petsc64 -- PETSc binary format, 64-bit\n"
+                      << "     *.h5        -- CoreForm HDF5 sparse matrix format\n"
+                      << "     *.matlab    -- Matlab sparse matrix format\n"
+                      << "     *.matlab.gz -- Matlab sparse matrix format, gzipped\n"
+                      << "     *.m         -- Matlab sparse matrix format\n"
+                      << "     *.m.gz      -- Matlab sparse matrix format, gzipped\n"
+                      << "     *.petsc32   -- PETSc binary format, 32-bit\n"
+                      << "     *.petsc64   -- PETSc binary format, 64-bit\n"
                      );
 }
+
+
+
+template <typename T>
+void SparseMatrix<T>::print(const std::string & filename) const
+{
+  {
+    std::ofstream outstr (filename.c_str());
+    libmesh_error_msg_if
+      (!outstr.good(), "ERROR: cannot write to file:\n\t" <<
+       filename);
+  }
+
+  std::string_view basename = Utility::basename_of(filename);
+
+  const bool gzipped_file = Utility::ends_with(filename, ".gz");
+
+  if (gzipped_file)
+    basename.remove_suffix(3);
+
+  if (Utility::ends_with(basename, ".matlab") ||
+      Utility::ends_with(basename, ".m"))
+    this->print_matlab(filename);
+  else if (Utility::ends_with(basename, ".petsc64"))
+    {
+#ifndef LIBMESH_HAVE_PETSC
+      libmesh_error_msg("Cannot load PETSc matrix file " <<
+                        filename << " without PETSc-enabled libMesh.");
+#elif LIBMESH_DOF_ID_BYTES != 8
+      libmesh_error_msg("Cannot load 64-bit PETSc matrix file " <<
+                        filename << " with non-64-bit libMesh.");
+#endif
+      if (gzipped_file)
+        libmesh_not_implemented_msg("Gzipped PETSc matrices are not currently supported");
+      this->print_petsc_binary(filename);
+    }
+  else if (Utility::ends_with(basename, ".petsc32"))
+    {
+#ifndef LIBMESH_HAVE_PETSC
+      libmesh_error_msg("Cannot load PETSc matrix file " <<
+                        filename << " without PETSc-enabled libMesh.");
+#elif LIBMESH_DOF_ID_BYTES != 4
+      libmesh_error_msg("Cannot load 32-bit PETSc matrix file " <<
+                        filename << " with non-32-bit libMesh.");
+#endif
+      if (gzipped_file)
+        libmesh_not_implemented_msg("Gzipped PETSc matrices are not currently supported");
+      this->print_petsc_binary(filename);
+    }
+  else if (Utility::ends_with(basename, ".h5"))
+    {
+      if (gzipped_file)
+        libmesh_not_implemented_msg("Gzipped HDF5 matrices are not currently supported");
+      this->print_coreform_hdf5(filename);
+    }
+  else
+    libmesh_error_msg(" ERROR: Unrecognized matrix file extension on: "
+                      << basename
+                      << "\n   I understand the following:\n\n"
+                      << "     *.h5        -- CoreForm HDF5 sparse matrix format\n"
+                      << "     *.matlab    -- Matlab sparse matrix format\n"
+                      << "     *.matlab.gz -- Matlab sparse matrix format, gzipped\n"
+                      << "     *.m         -- Matlab sparse matrix format\n"
+                      << "     *.m.gz      -- Matlab sparse matrix format, gzipped\n"
+                      << "     *.petsc32   -- PETSc binary format, 32-bit\n"
+                      << "     *.petsc64   -- PETSc binary format, 64-bit\n"
+                     );
+}
+
+
+
+template <typename T>
+void SparseMatrix<T>::read_coreform_hdf5(const std::string & filename,
+                                         const std::string & groupname)
+{
+#ifndef LIBMESH_HAVE_HDF5
+  libmesh_ignore(filename, groupname);
+  libmesh_error_msg("ERROR: need HDF5 support to handle .h5 files!!!");
+#else
+  LOG_SCOPE("read_coreform_hdf5()", "SparseMatrix");
+
+  std::size_t num_rows = 0, num_cols = 0;
+
+  // These are only used on pid 0, but avoid "uninitialized" warnings
+  hid_t group = H5I_INVALID_HID;
+  hid_t file = H5I_INVALID_HID;
+
+  if (this->processor_id() == 0)
+    {
+      file = H5Fopen(filename.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+
+      if (file == H5I_INVALID_HID)
+        libmesh_file_error(filename);
+
+      group = H5Gopen(file, groupname.c_str(), H5P_DEFAULT);
+      check_open(filename, group, groupname);
+
+      auto read_size_attribute = [&filename, &group]
+        (const std::string & attribute_name)
+      {
+        unsigned long long returnval = 0;
+
+        const hid_t attr = H5Aopen(group, attribute_name.c_str(), H5P_DEFAULT);
+        check_open(filename, attr, attribute_name);
+
+        const hid_t attr_type = H5Aget_type(attr);
+        check_hdf5(filename, attr_type, attribute_name + " type");
+
+        // HDF5 will convert between the file's integer type and ours, but
+        // we do expect an integer type.
+        if (H5Tget_class(attr_type) != H5T_INTEGER)
+          libmesh_error_msg("Non-integer type for " + attribute_name + " in " + filename);
+
+        H5Tclose(attr_type);
+
+        // HDF5 is supposed to handle both upscaling and endianness
+        // conversions here
+        const herr_t errval = H5Aread(attr, H5T_NATIVE_ULLONG, &returnval);
+        check_hdf5(filename, errval, attribute_name + " read");
+
+        H5Aclose(attr);
+
+        return returnval;
+      };
+
+      num_cols = read_size_attribute("num_cols");
+      num_rows = read_size_attribute("num_rows");
+
+      this->comm().broadcast(num_cols);
+      this->comm().broadcast(num_rows);
+    }
+  else
+    {
+      this->comm().broadcast(num_cols);
+      this->comm().broadcast(num_rows);
+    }
+
+  numeric_index_type new_row_start, new_row_stop,
+                     new_col_start, new_col_stop;
+
+  // If we need to reinit, we need to determine which rows+columns
+  // each processor is in charge of.
+  std::vector<numeric_index_type> new_row_starts, new_row_stops,
+                                  new_col_starts, new_col_stops;
+
+  if (this->initialized() &&
+      num_cols == this->n() &&
+      num_rows == this->m())
+    {
+      new_row_start = this->row_start(),
+      new_row_stop  = this->row_stop();
+
+      new_col_start = this->col_start(),
+      new_col_stop  = this->col_stop();
+    }
+  else
+    {
+      // Determine which rows/columns each processor will be in charge of
+      new_row_start =     this->processor_id() * num_rows / this->n_processors(),
+      new_row_stop  = (this->processor_id()+1) * num_rows / this->n_processors();
+
+      new_col_start =     this->processor_id() * num_cols / this->n_processors(),
+      new_col_stop  = (this->processor_id()+1) * num_cols / this->n_processors();
+    }
+
+  this->comm().gather(0, new_row_start, new_row_starts);
+  this->comm().gather(0, new_row_stop, new_row_stops);
+  this->comm().gather(0, new_col_start, new_col_starts);
+  this->comm().gather(0, new_col_stop, new_col_stops);
+
+  numeric_index_type on_diagonal_nonzeros = 0,
+                     off_diagonal_nonzeros = 0;
+
+  std::vector<std::size_t> cols, row_offsets;
+  std::vector<double> vals;
+
+  if (this->processor_id() == 0)
+    {
+      auto read_vector = [&filename, &group]
+        (const std::string & dataname, auto hdf5_class,
+         auto hdf5_type, auto & datavec)
+      {
+        const hid_t data = H5Dopen1(group, dataname.c_str());
+        check_open(filename, data, dataname.c_str());
+
+        const hid_t data_type = H5Dget_type(data);
+        check_hdf5(filename, data_type, dataname + " type");
+
+        // HDF5 will convert between the file's integer type and ours, but
+        // we do expect an integer type.
+        if (H5Tget_class(data_type) != hdf5_class)
+          libmesh_error_msg("Unexpected type for " + dataname + " in " + filename);
+
+        H5Tclose(data_type);
+
+        const hid_t dataspace = H5Dget_space(data);
+        check_hdf5(filename, dataspace, dataname + " space");
+
+        int ndims = H5Sget_simple_extent_ndims(dataspace);
+        if (ndims != 1)
+          libmesh_error_msg("Non-vector space for " + dataname + " in " + filename);
+
+        hsize_t len, maxlen;
+        herr_t errval = H5Sget_simple_extent_dims(dataspace, &len, &maxlen);
+        check_hdf5(filename, errval, dataname + " dims");
+
+        datavec.resize(len);
+
+        errval = H5Dread(data, hdf5_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, datavec.data());
+        check_hdf5(filename, errval, dataname + " read");
+
+        H5Dclose(data);
+      };
+
+      read_vector("cols", H5T_INTEGER, H5T_NATIVE_ULLONG, cols);
+      read_vector("row_offsets", H5T_INTEGER, H5T_NATIVE_ULLONG, row_offsets);
+      read_vector("vals", H5T_FLOAT, H5T_NATIVE_DOUBLE, vals);
+
+      if (cols.size() != vals.size())
+        libmesh_error_msg("Inconsistent cols/vals sizes in " + filename);
+
+      if (row_offsets.size() != num_rows + 1)
+        libmesh_error_msg("Inconsistent row_offsets size in " + filename);
+
+      // Data for the row we're working on
+      numeric_index_type current_row = 0;
+      processor_id_type current_proc = 0;
+      numeric_index_type current_on_diagonal_nonzeros = 0;
+      numeric_index_type current_off_diagonal_nonzeros = 0;
+      if (row_offsets[0] != 0)
+        libmesh_error_msg("Unexpected row_offsets[0] in " + filename);
+
+      for (auto i : index_range(cols))
+        {
+          while (row_offsets[current_row+1] <= i)
+            {
+              ++current_row;
+              if (row_offsets[current_row] < row_offsets[current_row-1])
+                libmesh_error_msg("Non-monotonic row_offsets in " + filename);
+              current_on_diagonal_nonzeros = 0;
+              current_off_diagonal_nonzeros = 0;
+            }
+
+          while (current_row >= new_row_stops[current_proc])
+            ++current_proc;
+
+          // 0-based indexing in file
+          if (cols[i] >= new_col_starts[current_proc] &&
+              cols[i] < new_col_stops[current_proc])
+            {
+              ++current_on_diagonal_nonzeros;
+              on_diagonal_nonzeros =
+                std::max(on_diagonal_nonzeros,
+                         current_on_diagonal_nonzeros);
+            }
+          else
+            {
+              ++current_off_diagonal_nonzeros;
+              off_diagonal_nonzeros =
+                std::max(off_diagonal_nonzeros,
+                         current_off_diagonal_nonzeros);
+            }
+        }
+    }
+
+  this->comm().broadcast(on_diagonal_nonzeros);
+  this->comm().broadcast(off_diagonal_nonzeros);
+
+  this->init(num_rows, num_cols,
+             new_row_stop-new_row_start,
+             new_col_stop-new_col_start,
+             on_diagonal_nonzeros,
+             off_diagonal_nonzeros);
+
+  // Set the matrix values last.
+  if (this->processor_id() == 0)
+    {
+      numeric_index_type current_row = 0;
+      for (auto i : index_range(cols))
+        {
+          while (row_offsets[current_row+1] <= i)
+            {
+              ++current_row;
+              libmesh_assert_greater_equal (row_offsets[current_row],
+                                            row_offsets[current_row-1]);
+            }
+          this->set(current_row, cols[i], vals[i]);
+        }
+
+      H5Gclose(group);
+      H5Fclose(file);
+    }
+
+  this->close();
+#endif // LIBMESH_HAVE_HDF5
+}
+
 
 
 template <typename T>

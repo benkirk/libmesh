@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -23,6 +23,7 @@
 // libMesh includes
 #include "libmesh/libmesh_config.h"
 #include "libmesh/elem.h"
+#include "libmesh/elem_range.h"
 #include "libmesh/enum_partitioner_type.h"
 #include "libmesh/libmesh_logging.h"
 #include "libmesh/mesh_base.h"
@@ -32,6 +33,7 @@
 #include "libmesh/metis_partitioner.h"
 #include "libmesh/parallel_only.h"
 #include "libmesh/parmetis_helper.h"
+#include "libmesh/utility.h"
 
 // TIMPI includes
 #include "timpi/communicator.h"    // also includes mpi.h
@@ -57,6 +59,7 @@ extern "C" {
 
 // C++ includes
 #include <unordered_map>
+#include <unordered_set>
 
 
 namespace libMesh
@@ -373,48 +376,52 @@ void ParmetisPartitioner::initialize (const MeshBase & mesh,
 
     libmesh_assert_equal_to (subdomain_bounds.back(), n_active_elem);
 
-    for (const auto & elem : mesh.active_local_element_ptr_range())
-      {
-        libmesh_assert (_global_index_by_pid_map.count(elem->id()));
-        const dof_id_type global_index_by_pid =
-          _global_index_by_pid_map[elem->id()];
-        libmesh_assert_less (global_index_by_pid, n_active_elem);
+    Threads::parallel_for_each
+      (mesh.active_local_element_stored_range(),
+       [first_local_elem, n_active_elem, n_active_local_elem, this,
+        &global_index_map, &subdomain_bounds](const Elem * elem)
+       {
+         const dof_id_type global_index_by_pid =
+           libmesh_map_find(_global_index_by_pid_map, elem->id());
+         libmesh_assert_less (global_index_by_pid, n_active_elem);
 
-        const dof_id_type local_index =
-          global_index_by_pid - first_local_elem;
+         const dof_id_type local_index =
+           global_index_by_pid - first_local_elem;
 
-        libmesh_assert_less (local_index, n_active_local_elem);
-        libmesh_assert_less (local_index, _pmetis->vwgt.size());
+         libmesh_assert_less (local_index, n_active_local_elem);
+         libmesh_assert_less (local_index, _pmetis->vwgt.size());
 
-        // Spline nodes are a special case (storing all the
-        // unconstrained DoFs in an IGA simulation), but in general
-        // we'll try to distribute work by expecting it to be roughly
-        // proportional to DoFs, which are roughly proportional to
-        // nodes.
-        if (elem->type() == NODEELEM &&
-            elem->mapping_type() == RATIONAL_BERNSTEIN_MAP)
-          _pmetis->vwgt[local_index] = 50;
-        else
-          _pmetis->vwgt[local_index] = elem->n_nodes();
+         libmesh_ignore(n_active_elem); // unused outside dbg/devel
+         libmesh_ignore(n_active_local_elem); // unused outside dbg/devel
 
-        // find the subdomain this element belongs in
-        libmesh_assert (global_index_map.count(elem->id()));
-        const dof_id_type global_index =
-          global_index_map[elem->id()];
+         // Spline nodes are a special case (storing all the
+         // unconstrained DoFs in an IGA simulation), but in general
+         // we'll try to distribute work by expecting it to be roughly
+         // proportional to DoFs, which are roughly proportional to
+         // nodes.
+         if (elem->type() == NODEELEM &&
+             elem->mapping_type() == RATIONAL_BERNSTEIN_MAP)
+           _pmetis->vwgt[local_index] = 50;
+         else
+           _pmetis->vwgt[local_index] = elem->n_nodes();
 
-        libmesh_assert_less (global_index, subdomain_bounds.back());
+         // find the subdomain this element belongs in
+         const dof_id_type global_index =
+           libmesh_map_find(global_index_map, elem->id());
 
-        const unsigned int subdomain_id =
-          cast_int<unsigned int>
-          (std::distance(subdomain_bounds.begin(),
-                         std::lower_bound(subdomain_bounds.begin(),
-                                          subdomain_bounds.end(),
-                                          global_index)));
-        libmesh_assert_less (subdomain_id, _pmetis->nparts);
-        libmesh_assert_less (local_index, _pmetis->part.size());
+         libmesh_assert_less (global_index, subdomain_bounds.back());
 
-        _pmetis->part[local_index] = subdomain_id;
-      }
+         const unsigned int subdomain_id =
+           cast_int<unsigned int>
+           (std::distance(subdomain_bounds.begin(),
+                          std::lower_bound(subdomain_bounds.begin(),
+                                           subdomain_bounds.end(),
+                                           global_index)));
+         libmesh_assert_less (subdomain_id, _pmetis->nparts);
+         libmesh_assert_less (local_index, _pmetis->part.size());
+
+         _pmetis->part[local_index] = subdomain_id;
+       });
   }
 }
 
@@ -431,30 +438,44 @@ void ParmetisPartitioner::build_graph (const MeshBase & mesh)
 
   Partitioner::build_graph(mesh);
 
-  dof_id_type graph_size=0;
+  dof_id_type graph_size_upper_bound = 0;
 
   for (auto & row: _dual_graph)
-   graph_size += cast_int<dof_id_type>(row.size());
+    graph_size_upper_bound += cast_int<dof_id_type>(row.size());
 
   // Reserve space in the adjacency array
   _pmetis->xadj.clear();
   _pmetis->xadj.reserve (n_active_local_elem + 1);
   _pmetis->adjncy.clear();
-  _pmetis->adjncy.reserve (graph_size);
+  _pmetis->adjncy.reserve (graph_size_upper_bound);
 
-  for (auto & graph_row : _dual_graph)
+  const dof_id_type first_local_elem =
+    _pmetis->vtxdist[mesh.processor_id()];
+  std::unordered_set<dof_id_type> unique_neighbors;
+
+  // ParMETIS requires a simple graph.  Preserve first-occurrence order
+  // while filtering so valid graph rows remain otherwise unchanged.
+  for (auto i : index_range(_dual_graph))
     {
       _pmetis->xadj.push_back(cast_int<int>(_pmetis->adjncy.size()));
-      _pmetis->adjncy.insert(_pmetis->adjncy.end(),
-                             graph_row.begin(),
-                             graph_row.end());
+
+      const dof_id_type global_index =
+        first_local_elem + cast_int<dof_id_type>(i);
+      const auto & graph_row = _dual_graph[i];
+      unique_neighbors.clear();
+
+      for (const auto neighbor : graph_row)
+        if (neighbor != global_index &&
+            unique_neighbors.insert(neighbor).second)
+          _pmetis->adjncy.push_back(neighbor);
     }
 
   // The end of the adjacency array for the last elem
   _pmetis->xadj.push_back(cast_int<int>(_pmetis->adjncy.size()));
 
   libmesh_assert_equal_to (_pmetis->xadj.size(), n_active_local_elem+1);
-  libmesh_assert_equal_to (_pmetis->adjncy.size(), graph_size);
+  libmesh_assert_less_equal (_pmetis->adjncy.size(),
+                             graph_size_upper_bound);
 }
 
 #endif // #ifdef LIBMESH_HAVE_PARMETIS

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -89,6 +89,12 @@ public:
   {
     return std::make_unique<SubdomainPartitioner>(*this);
   }
+
+  /**
+   * Each subdomain group is handed to the internal partitioner as a range, so the
+   * partitioning the mesh arrives with is not used.
+   */
+  virtual bool partitions_from_scratch () const override { return true; }
 
   /**
    * Each entry of "chunks" represents a set of subdomains which are

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -36,6 +36,7 @@
 #include <iomanip>
 #include <vector>
 #include <memory>
+#include <string>
 
 namespace libMesh
 {
@@ -448,6 +449,20 @@ public:
   virtual void print_personal(std::ostream & os=libMesh::out) const = 0;
 
   /**
+   * Print the contents of the matrix to a file, with a file format
+   * depending on the extension of \p filename
+   */
+  void print(const std::string & filename) const;
+
+  /**
+   * Print the contents of the matrix to a file, with the HDF5 sparse
+   * matrix format used by CoreForm, putting CSR sparse matrix data in
+   * the group given by \p groupname.
+   */
+  virtual void print_coreform_hdf5(const std::string & filename,
+                                   const std::string & groupname = "extraction") const;
+
+  /**
    * Print the contents of the matrix in Matlab's sparse matrix
    * format. Optionally prints the matrix to the file named \p name.
    * If \p name is not specified it is dumped to the screen.
@@ -458,20 +473,31 @@ public:
    * Write the contents of the matrix to a file in PETSc's binary
    * sparse matrix format.
    */
-  virtual void print_petsc_binary(const std::string & filename);
+  virtual void print_petsc_binary(const std::string & filename) const;
 
   /**
    * Write the contents of the matrix to a file in PETSc's HDF5
    * sparse matrix format.
    */
-  virtual void print_petsc_hdf5(const std::string & filename);
-
+  virtual void print_petsc_hdf5(const std::string & filename) const;
 
   /**
    * Read the contents of the matrix from a file, with the file format
    * inferred from the extension of \p filename.
    */
   virtual void read(const std::string & filename);
+
+  /**
+   * Read the contents of the matrix from a file, with the HDF5 sparse
+   * matrix format used by CoreForm, expecing sparse matrix data in
+   * the group given by \p groupname.
+   *
+   * This will be initialized with the sparsity from the file,
+   * linearly partitioned onto the number of processors available
+   * unless \p this matrix is pre-sized and pre-partitionsed.
+   */
+  virtual void read_coreform_hdf5(const std::string & filename,
+                                  const std::string & groupname = "extraction");
 
   /**
    * Read the contents of the matrix from the Matlab-script sparse
@@ -609,6 +635,18 @@ public:
   bool use_hash_table() const { return _use_hash_table; }
 
   /**
+   * Sets the prefix that solver packages prepend to option names when
+   * they configure this matrix, e.g. a PETSc options prefix. The
+   * prefix takes effect at the next init() of the matrix.
+   */
+  void set_options_prefix(std::string prefix) { _options_prefix = std::move(prefix); }
+
+  /**
+   * \returns The options prefix of this matrix. See set_options_prefix().
+   */
+  const std::string & options_prefix() const { return _options_prefix; }
+
+  /**
    * Reset the memory storage of the matrix. Unlike \p clear(), this does not destroy the matrix but
    * rather will reset the matrix to use the original preallocation or when using hash table matrix
    * assembly (see \p use_hash_table()) will reset (clear) the hash table used for assembly. In the
@@ -656,6 +694,11 @@ protected:
    * Flag indicating whether the matrix is assembled using a hash table
    */
   bool _use_hash_table;
+
+  /**
+   * Prefix for solver-package options. See set_options_prefix().
+   */
+  std::string _options_prefix;
 };
 
 

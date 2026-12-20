@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -137,6 +137,23 @@ void Elem::refine (MeshRefinement & mesh_refinement)
               current_child->set_p_level(parent_p_level);
               current_child->set_p_refinement_flag(this->p_refinement_flag());
             }
+        }
+    }
+
+  // Get any new remote neighbor links right; even find_neighbors
+  // relies on those
+  for (unsigned int s : this->side_index_range())
+    {
+      if (this->neighbor_ptr(s) != remote_elem)
+        continue;
+
+      for (unsigned int c = 0; c != nc; c++)
+        {
+          Elem * current_child = this->child_ptr(c);
+          if (current_child != remote_elem &&
+              this->is_child_on_side(c, s))
+            current_child->set_neighbor
+              (s, const_cast<RemoteElem *>(remote_elem));
         }
     }
 

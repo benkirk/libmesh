@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -29,6 +29,7 @@
 #include "libmesh/print_trace.h"
 #include "libmesh/enum_solver_package.h"
 #include "libmesh/perf_log.h"
+#include "libmesh/thread_buffered_syncbuf.h"
 
 // TIMPI includes
 #include "timpi/communicator.h"
@@ -41,6 +42,7 @@
 
 #ifdef LIBMESH_ENABLE_EXCEPTIONS
 #include <exception>
+#include <optional>
 #endif
 
 #ifdef LIBMESH_HAVE_OPENMP
@@ -48,16 +50,6 @@
 #endif
 
 #include "stdlib.h" // C, not C++ - we need setenv() from POSIX
-#include "signal.h"
-
-
-// floating-point exceptions
-#ifdef LIBMESH_HAVE_FENV_H
-#  include <fenv.h>
-#endif
-#ifdef LIBMESH_HAVE_XMMINTRIN_H
-#  include <xmmintrin.h>
-#endif
 
 
 #if defined(LIBMESH_HAVE_MPI)
@@ -99,6 +91,10 @@ namespace nglib {
 #include "libmesh/restore_warnings.h"
 #endif
 
+#ifdef PETSC_HAVE_UMPIRE
+#include "umpire/util/io.hpp"
+#endif
+
 #include <mutex>
 
 // --------------------------------------------------------
@@ -124,56 +120,7 @@ bool libmesh_initialized_petsc = false;
 bool libmesh_initialized_slepc = false;
 #endif
 
-
-
-/**
- * Floating point exception handler -- courtesy of Cody Permann & MOOSE team
- */
-#if LIBMESH_HAVE_DECL_SIGACTION
-void libmesh_handleFPE(int /*signo*/, siginfo_t * info, void * /*context*/)
-{
-  libMesh::err << std::endl;
-  libMesh::err << "Floating point exception signaled (";
-  switch (info->si_code)
-    {
-    case FPE_INTDIV: libMesh::err << "integer divide by zero"; break;
-    case FPE_INTOVF: libMesh::err << "integer overflow"; break;
-    case FPE_FLTDIV: libMesh::err << "floating point divide by zero"; break;
-    case FPE_FLTOVF: libMesh::err << "floating point overflow"; break;
-    case FPE_FLTUND: libMesh::err << "floating point underflow"; break;
-    case FPE_FLTRES: libMesh::err << "floating point inexact result"; break;
-    case FPE_FLTINV: libMesh::err << "invalid floating point operation"; break;
-    case FPE_FLTSUB: libMesh::err << "subscript out of range"; break;
-    default:         libMesh::err << "unrecognized"; break;
-    }
-  libMesh::err << ")!" << std::endl;
-
-  libmesh_error_msg("\nTo track this down, compile in debug mode, then in gdb do:\n" \
-                    << "  break libmesh_handleFPE\n"                    \
-                    << "  run ...\n"                                    \
-                    << "  bt");
-}
-
-
-void libmesh_handleSEGV(int /*signo*/, siginfo_t * info, void * /*context*/)
-{
-  libMesh::err << std::endl;
-  libMesh::err << "Segmentation fault exception signaled (";
-  switch (info->si_code)
-    {
-    case SEGV_MAPERR: libMesh::err << "Address not mapped"; break;
-    case SEGV_ACCERR: libMesh::err << "Invalid permissions"; break;
-    default:         libMesh::err << "unrecognized"; break;
-    }
-  libMesh::err << ")!" << std::endl;
-
-  libmesh_error_msg("\nTo track this down, compile in debug mode, then in gdb do:\n" \
-                    << "  break libmesh_handleSEGV\n"                    \
-                    << "  run ...\n"                                    \
-                    << "  bt");
-}
-#endif
-}
+} // anonymous namespace
 
 
 
@@ -217,8 +164,108 @@ MPI_Comm           GLOBAL_COMM_WORLD = MPI_COMM_NULL;
 int                GLOBAL_COMM_WORLD = 0;
 #endif
 
+#ifdef LIBMESH_ENABLE_EXCEPTIONS
+std::terminate_handler LibMeshInit::_old_terminate_handler;
+#endif
+
 OStreamProxy out(std::cout);
 OStreamProxy err(std::cerr);
+
+// Our thread-safe wrappers and the “pre-wrap” sink pointers
+std::unique_ptr<ThreadBufferedSyncbuf> _out_syncd_thread_buffer;
+std::unique_ptr<ThreadBufferedSyncbuf> _err_syncd_thread_buffer;
+std::streambuf * _out_prewrap_buf = nullptr;
+std::streambuf * _err_prewrap_buf = nullptr;
+
+// Install after redirection/drop decisions
+void install_thread_buffered_sync()
+{
+  auto check_stored_buffer = [](const auto * const libmesh_dbg_var(stored_buffer)) {
+    libmesh_assert_msg(!stored_buffer,
+                       "Oops, we've already stored a prewrapped buffer. We must be calling this "
+                       "function a second time in which case we're going to lose the already "
+                       "stored prewrapped buffer forever");
+  };
+
+  // libMesh::out
+  if (auto * ob = libMesh::out.rdbuf(); ob)
+    {
+      check_stored_buffer(_out_prewrap_buf);
+      _out_prewrap_buf = ob;
+      _out_syncd_thread_buffer =
+          std::make_unique<ThreadBufferedSyncbuf>(*ob, /*flush_on_newline=*/true);
+      libMesh::out.rdbuf(_out_syncd_thread_buffer.get());
+    }
+
+  // libMesh::err
+  if (auto * eb = libMesh::err.rdbuf(); eb)
+    {
+      check_stored_buffer(_err_prewrap_buf);
+      _err_prewrap_buf = eb;
+      _err_syncd_thread_buffer =
+          std::make_unique<ThreadBufferedSyncbuf>(*eb, /*flush_on_newline=*/true);
+      libMesh::err.rdbuf(_err_syncd_thread_buffer.get());
+    }
+}
+
+// Uninstall before restoring/redirection teardown
+void uninstall_thread_buffered_sync()
+{
+  if (_out_syncd_thread_buffer)
+    {
+      // flush any thread-local leftovers on this thread
+      libMesh::out << std::flush;
+      libMesh::out.rdbuf(_out_prewrap_buf);
+      _out_syncd_thread_buffer.reset();
+      _out_prewrap_buf = nullptr;
+    }
+  if (_err_syncd_thread_buffer)
+    {
+      libMesh::err << std::flush;
+      libMesh::err.rdbuf(_err_prewrap_buf);
+#ifdef PETSC_HAVE_UMPIRE
+      // Our libMesh::out and libMesh::err stream proxies are very thin wrappers around,
+      // by default, std::cout and std::cerr. So when other libraries or users access the
+      // rdbuf of those streams, then they directly access our thread sync'd custom stream
+      // buffer. Umpire doesn't use the rdbuf of std::cout, but they *do* use the rdbuf of
+      // std::cerr, which means they're using our thread sync'd stream buffer. Consequently,
+      // we must release umpire's reference to our buffer before we destroy it
+      umpire::util::finalize_io();
+#endif
+      _err_syncd_thread_buffer.reset();
+      _err_prewrap_buf = nullptr;
+    }
+}
+
+
+/**
+ * Helper to do cleanup from both destructor and terminate
+ */
+void cleanup_stream_buffers()
+{
+  // Before resetting the stream buffers, let's remove our thread wrappers
+  if (!libMesh::on_command_line ("--disable-thread-safe-output"))
+    uninstall_thread_buffered_sync();
+
+  if (libMesh::on_command_line ("--redirect-stdout") ||
+      libMesh::on_command_line ("--redirect-output"))
+    {
+      // If stdout/stderr were redirected to files, reset them now.
+      libMesh::out.rdbuf (out_buf);
+      libMesh::err.rdbuf (err_buf);
+    }
+
+  // If we built our own output streams, we want to clean them up.
+  if (libMesh::on_command_line ("--separate-libmeshout"))
+    {
+      delete libMesh::out.get();
+      delete libMesh::err.get();
+
+      libMesh::out.reset(std::cout);
+      libMesh::err.reset(std::cerr);
+    }
+}
+
 
 bool warned_about_auto_ptr(false);
 
@@ -254,6 +301,7 @@ processor_id_type libMesh::libMeshPrivateData::_n_processors = 1;
 processor_id_type libMesh::libMeshPrivateData::_processor_id = 0;
 #endif
 int           libMesh::libMeshPrivateData::_n_threads = 1; /* Threads::task_scheduler_init::automatic; */
+unsigned int  libMesh::libMeshPrivateData::_default_grainsize = 1000;
 bool          libMesh::libMeshPrivateData::_is_initialized = false;
 SolverPackage libMesh::libMeshPrivateData::_solver_package =
 #if   defined(LIBMESH_HAVE_PETSC)    // PETSc is the default
@@ -286,62 +334,15 @@ bool closed()
 }
 
 
-#ifdef LIBMESH_ENABLE_EXCEPTIONS
-std::terminate_handler old_terminate_handler;
-#endif
 
-void libmesh_terminate_handler()
+void libmesh_abort()
 {
-#ifdef LIBMESH_ENABLE_EXCEPTIONS
-  // If we have an active exception, it may have an error message that
-  // we should print.
-  libMesh::err << "libMesh terminating";
-  std::exception_ptr ex = std::current_exception();
-  if (ex)
-    {
-      try
-        {
-          std::rethrow_exception(ex);
-        }
-      catch (const std::exception & std_ex)
-        {
-          libMesh::err << ":\n" << std_ex.what();
-        }
-    }
-  libMesh::err << std::endl;
-#endif
-
-  // If this got called then we're probably crashing; let's print a
-  // stack trace.  The trace files that are ultimately written depend on:
-  // 1.) Who throws the exception.
-  // 2.) Whether the C++ runtime unwinds the stack before the
-  //     terminate_handler is called (this is implementation defined).
-  //
-  // The various cases are summarized in the table below:
-  //
-  //                        | libmesh exception | other exception
-  //                        -------------------------------------
-  // stack unwinds          |        A          |       B
-  // stack does not unwind  |        C          |       D
-  //
-  // Case A: There will be two stack traces in the file: one "useful"
-  //         one, and one nearly empty one due to stack unwinding.
-  // Case B: You will get one nearly empty stack trace (not great, Bob!)
-  // Case C: You will get two nearly identical stack traces, ignore one of them.
-  // Case D: You will get one useful stack trace.
-  //
-  // Cases A and B (where the stack unwinds when an exception leaves
-  // main) appear to be non-existent in practice.  I don't have a
-  // definitive list, but the stack does not unwind for GCC on either
-  // Mac or Linux.  I think there's good reasons for this behavior too:
-  // it's much easier to get a stack trace when the stack doesn't
-  // unwind, for example.
-  libMesh::write_traceout();
-
-  // We may care about performance data pre-crash; it would be sad to
-  // throw that away.
-  libMesh::perflog.print_log();
   libMesh::perflog.clear();
+
+  // Now that we're done with output we should clean up our stream
+  // buffers; if we fail to uninstall_thread_buffered_sync() when
+  // needed we can end up seeing a segfault in iostreams destructors
+  cleanup_stream_buffers();
 
   // If we have MPI and it has been initialized, we need to be sure
   // and call MPI_Abort instead of std::abort, so that the parallel
@@ -357,7 +358,7 @@ void libmesh_terminate_handler()
 #ifdef LIBMESH_ENABLE_EXCEPTIONS
   // The system terminate_handler may do useful things, or the user
   // may have set their own terminate handler that we want to call.
-  old_terminate_handler();
+  LibMeshInit::_old_terminate_handler();
 #endif
 
   // The last attempt to die if nothing else has killed us
@@ -423,6 +424,12 @@ LibMeshInit::LibMeshInit (int argc, const char * const * argv,
 
     task_scheduler = std::make_unique<Threads::task_scheduler_init>(libMesh::n_threads());
   }
+
+  // The optimal minimum chunk size for threading is probably fairly
+  // system-dependent.
+  libMesh::libMeshPrivateData::_default_grainsize =
+    libMesh::command_line_value("--default-grainsize",
+                                libMesh::libMeshPrivateData::_default_grainsize);
 
   // Construct singletons who may be at risk of the
   // "static initialization order fiasco"
@@ -594,12 +601,17 @@ LibMeshInit::LibMeshInit (int argc, const char * const * argv,
   // the command line arguments appeared twice in the GetPot object...
   command_line = std::make_unique<GetPot>(argc, argv);
 
-  // The following line is an optimization when simultaneous
+  // Not syncing with stdio is an optimization when simultaneous
   // C and C++ style access to output streams is not required.
   // The amount of benefit which occurs is probably implementation
   // defined, and may be nothing.  On the other hand, I have seen
   // some IO tests where IO performance improves by a factor of two.
-  if (!libMesh::on_command_line ("--sync-with-stdio"))
+  // However, not syncing the streams means thread safety is no longer
+  // guaranteed and we have indeed seen thread sanitizer warnings
+  // during concurrent writes to std::cout when toggling this boolean
+  // to true. We default to preferring safety and correctness instead
+  // of performance
+  if (libMesh::on_command_line ("--dont-sync-with-stdio"))
     std::ios::sync_with_stdio(false);
 
   // Honor the --separate-libmeshout command-line option.
@@ -677,6 +689,10 @@ LibMeshInit::LibMeshInit (int argc, const char * const * argv,
     if (libMesh::global_processor_id() != 0)
       libMesh::err.rdbuf (nullptr);
 
+  // Now that we've finished setting our stream buffers, let's wrap them (if they're non-null) in our thread-safe wrapper
+  if (!libMesh::on_command_line ("--disable-thread-safe-output"))
+    install_thread_buffered_sync();
+
   // Check command line to override printing
   // of reference count information.
   if (libMesh::on_command_line("--disable-refcount-printing"))
@@ -685,7 +701,7 @@ LibMeshInit::LibMeshInit (int argc, const char * const * argv,
 #ifdef LIBMESH_ENABLE_EXCEPTIONS
   // Set our terminate handler to write stack traces in the event of a
   // crash
-  old_terminate_handler = std::set_terminate(libmesh_terminate_handler);
+  _old_terminate_handler = std::set_terminate(libmesh_terminate_handler);
 #endif
 
 
@@ -694,6 +710,9 @@ LibMeshInit::LibMeshInit (int argc, const char * const * argv,
 
   if (libMesh::on_command_line("--enable-segv"))
     libMesh::enableSEGV(true);
+
+  if (libMesh::on_command_line("--enable-sigint"))
+    libMesh::enableSIGINT(true);
 
 #if defined(LIBMESH_HAVE_HDF5) && !defined(_MSC_VER)
   // We may be running with ExodusII configured not to use HDF5 (in
@@ -727,14 +746,21 @@ LibMeshInit::LibMeshInit (int argc, const char * const * argv,
 LibMeshInit::~LibMeshInit()
 {
   // Every processor had better be ready to exit at the same time.
-  // This would be a libmesh_parallel_only() function, except that
-  // libmesh_parallel_only() uses libmesh_assert() which throws an
-  // exception() which causes compilers to scream about exceptions
-  // inside destructors.
-
   // Even if we're not doing parallel_only debugging, we don't want
   // one processor to try to exit until all others are done working.
-  this->comm().barrier();
+
+  // We could be destructing here because we're unwinding the stack
+  // due to a thrown exception, though.  It's possible that an
+  // application is catching exceptions outside of the LibMeshInit
+  // scope, or that we're using a C++ compiler that does unwinding
+  // for uncaught exceptions (the standard says whether to go straight
+  // to terminate() or unwind first is "implementation-defined").  If
+  // *that* is the case then we can't safely communicate with other
+  // processors that might not all be unwinding too.
+#ifdef LIBMESH_ENABLE_EXCEPTIONS
+  if (!std::uncaught_exceptions())
+#endif
+    this->comm().barrier();
 
   // We can't delete, finalize, etc. more than once without
   // reinitializing in between
@@ -746,18 +772,25 @@ LibMeshInit::~LibMeshInit()
   // Clear the thread task manager we started
   task_scheduler.reset();
 
-  // Force the \p ReferenceCounter to print
-  // its reference count information.  This allows
-  // us to find memory leaks.  By default the
-  // \p ReferenceCounter only prints its information
-  // when the last created object has been destroyed.
-  // That does no good if we are leaking memory!
-  ReferenceCounter::print_info ();
+  // If we have a memory leak, we want the details printed.
+  if (ReferenceCounter::n_objects() != 0)
+    ReferenceCounter::enable_print_counter_info();
 
+  // Ask the \p ReferenceCounter to print its reference count
+  // information, if printing is enabled.  This allows us to find
+  // memory leaks.
+  //
+  // If we don't have any leaks, we'll print to cout, only if we've
+  // been told to.  If we do, we'll print to cerr, to make sure the
+  // user doesn't miss a leak that's only on a processor other than 0.
+  if (ReferenceCounter::n_objects() == 0)
+    ReferenceCounter::print_info ();
 
-  // Print an informative message if we detect a memory leak
+  // Scream specifically if we detect a memory leak
   if (ReferenceCounter::n_objects() != 0)
     {
+      ReferenceCounter::print_info (libMesh::err);
+
       libMesh::err << "Memory leak detected!"
                    << std::endl;
 
@@ -768,7 +801,6 @@ LibMeshInit::~LibMeshInit()
                    << "for more information"
                    << std::endl;
 #endif
-
     }
 
   //  print the perflog to individual processor's file.
@@ -787,28 +819,12 @@ LibMeshInit::~LibMeshInit()
   // Set the initialized() flag to false
   libMeshPrivateData::_is_initialized = false;
 
-  if (libMesh::on_command_line ("--redirect-stdout") ||
-      libMesh::on_command_line ("--redirect-output"))
-    {
-      // If stdout/stderr were redirected to files, reset them now.
-      libMesh::out.rdbuf (out_buf);
-      libMesh::err.rdbuf (err_buf);
-    }
-
-  // If we built our own output streams, we want to clean them up.
-  if (libMesh::on_command_line ("--separate-libmeshout"))
-    {
-      delete libMesh::out.get();
-      delete libMesh::err.get();
-
-      libMesh::out.reset(std::cout);
-      libMesh::err.reset(std::cerr);
-    }
+  cleanup_stream_buffers();
 
 #ifdef LIBMESH_ENABLE_EXCEPTIONS
   // Reset the old terminate handler; maybe the user code wants to
   // keep doing C++ stuff after closing libMesh stuff.
-  std::set_terminate(old_terminate_handler);
+  std::set_terminate(_old_terminate_handler);
 #endif
 
 #ifdef LIBMESH_HAVE_NETGEN
@@ -877,78 +893,9 @@ LibMeshInit::~LibMeshInit()
 }
 
 
-
-/**
- * Toggle floating point exceptions -- courtesy of Cody Permann & MOOSE team
- */
-void enableFPE(bool on)
+PerfLog & LibMeshInit::perf_log()
 {
-#if !defined(LIBMESH_HAVE_FEENABLEEXCEPT) && defined(LIBMESH_HAVE_XMMINTRIN_H)
-  static int flags = 0;
-#endif
-
-  if (on)
-    {
-#ifdef LIBMESH_HAVE_FEENABLEEXCEPT
-      feenableexcept(FE_DIVBYZERO | FE_INVALID);
-#elif  LIBMESH_HAVE_XMMINTRIN_H
-      flags = _MM_GET_EXCEPTION_MASK();           // store the flags
-      _MM_SET_EXCEPTION_MASK(flags & ~_MM_MASK_INVALID);
-#endif
-
-#if LIBMESH_HAVE_DECL_SIGACTION
-      struct sigaction new_action, old_action;
-
-      // Set up the structure to specify the new action.
-      new_action.sa_sigaction = libmesh_handleFPE;
-      sigemptyset (&new_action.sa_mask);
-      new_action.sa_flags = SA_SIGINFO;
-
-      sigaction (SIGFPE, nullptr, &old_action);
-      if (old_action.sa_handler != SIG_IGN)
-        sigaction (SIGFPE, &new_action, nullptr);
-#endif
-    }
-  else
-    {
-#ifdef LIBMESH_HAVE_FEDISABLEEXCEPT
-      fedisableexcept(FE_DIVBYZERO | FE_INVALID);
-#elif  LIBMESH_HAVE_XMMINTRIN_H
-      _MM_SET_EXCEPTION_MASK(flags);
-#endif
-      signal(SIGFPE, SIG_DFL);
-    }
-}
-
-
-// Enable handling of SIGSEGV by libMesh
-// (potentially instead of PETSc)
-void enableSEGV(bool on)
-{
-#if LIBMESH_HAVE_DECL_SIGACTION
-  static struct sigaction old_action;
-  static bool was_on = false;
-
-  if (on)
-    {
-      struct sigaction new_action;
-      was_on = true;
-
-      // Set up the structure to specify the new action.
-      new_action.sa_sigaction = libmesh_handleSEGV;
-      sigemptyset (&new_action.sa_mask);
-      new_action.sa_flags = SA_SIGINFO;
-
-      sigaction (SIGSEGV, &new_action, &old_action);
-    }
-  else if (was_on)
-    {
-      was_on = false;
-      sigaction (SIGSEGV, &old_action, nullptr);
-    }
-#else
-  libmesh_error_msg("System call sigaction not supported.");
-#endif
+  return libMesh::perflog;
 }
 
 

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -45,6 +45,7 @@
 
 // C++ Includes
 #include <memory>
+#include <optional>
 
 namespace libMesh
 {
@@ -1300,14 +1301,25 @@ GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::SubFunctor::SubF
       FEAbstract * side_fe = nullptr;
       FEAbstract * edge_fe = nullptr;
 
+      const FEType & fe_type = system.variable_type(var);
+
+      if (fe_type.family == SCALAR)
+        continue;
+
+      // The continuity and field type are properties of the FEType, not of
+      // any particular element dimension, so we query them without building
+      // an FE object.  Some families (e.g. RAVIART_THOMAS) have no
+      // lower-dimensional FE<1,...>::get_continuity() to call at all.
+      const FEContinuity cont = FEInterface::get_continuity(fe_type);
+      this->conts[var] = cont;
+      this->field_types[var] = FEInterface::field_type(fe_type);
+
       const std::set<unsigned char> & elem_dims =
         context.elem_dimensions();
 
       for (const auto & dim : elem_dims)
         {
           context.get_element_fe( var, fe, dim );
-          if (fe->get_fe_type().family == SCALAR)
-            continue;
           if (dim > 1)
             context.get_side_fe( var, side_fe, dim );
           if (dim > 2)
@@ -1331,8 +1343,6 @@ GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::SubFunctor::SubF
               edge_fe->request_phi();
             }
 
-          const FEContinuity cont = fe->get_continuity();
-          this->conts[var] = cont;
           if (cont == C_ONE)
             {
               fe->request_dphi();
@@ -1341,8 +1351,6 @@ GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::SubFunctor::SubF
               if (dim > 2)
                 edge_fe->request_dphi();
             }
-
-          this->field_types[var] = FEInterface::field_type(fe->get_fe_type());
         }
     }
 
@@ -1474,6 +1482,37 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::SubFunctor:
   new_ids_to_save.insert(other.new_ids_to_save.begin(), other.new_ids_to_save.end());
 }
 
+namespace GenericProjectorDetail
+{
+// Representative "side node" used to key (and deduplicate) a side's
+// projection.  Must not depend on how the element happens to number
+// or orient its nodes, since neighbors sharing a side have to agree.
+inline std::optional<unsigned short>
+side_key_node_num (const Elem & elem, unsigned int side)
+{
+  const unsigned int n_vertices = elem.n_vertices();
+  const unsigned int dim = elem.dim();
+  std::optional<unsigned short> best;
+  dof_id_type best_id = DofObject::invalid_id;
+
+  for (const unsigned int n : elem.nodes_on_side(side))
+    {
+      if (n < n_vertices)
+        continue;
+      // In 3D only face nodes can be side nodes (not edge nodes)
+      if (dim == 3 && !elem.is_face(n))
+        continue;
+
+      const dof_id_type id = elem.node_id(n);
+      if (id < best_id)
+        {
+          best_id = id;
+          best = n;
+        }
+    }
+  return best;
+}
+} // end namespace
 
 template <typename FFunctor, typename GFunctor,
           typename FValue, typename ProjectionAction>
@@ -1611,7 +1650,8 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::SortAndCopy
 
       // If we have non-vertex nodes, the first is an edge node, but
       // if we're in 2D we'll call that a side node
-      const bool has_edge_nodes = (n_nodes > n_vertices && dim > 2);
+      const bool has_poly_midnode = (elem->type() == C0POLYHEDRON) && (n_nodes == n_vertices + 1);
+      const bool has_edge_nodes = (n_nodes > n_vertices + has_poly_midnode && dim > 2);
 
       // If we have even more nodes, the next is a side node.
       const bool has_side_nodes =
@@ -1628,9 +1668,7 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::SortAndCopy
           if (!var.active_on_subdomain(elem->subdomain_id()))
             continue;
           const FEType fe_type = var.type();
-          const auto & dof_map = this->projector.system.get_dof_map();
-          const auto vg = dof_map.var_group_from_var_number(v_num);
-          const bool add_p_level = dof_map.should_p_refine(vg);
+          const bool add_p_level = fe_type.p_refinement;
 
           // If we're trying to do projections on an isogeometric
           // analysis mesh, only the finite element nodes constrained
@@ -1735,7 +1773,18 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::SortAndCopy
             }
         };
 
-      for (unsigned int v=0; v != n_vertices; ++v)
+      // Treat polyhedron midnode as a vertex
+      // NOTE: if we start having edge or side nodes on polyhedra, we need to use that +1 offset
+      // in the edge and side nodes code as well!
+#ifndef NDEBUG
+      for (auto v_num : this->projector.variables)
+        {
+          const auto & family = this->projector.system.variable(v_num).type().family;
+          // Add to the list once known to be correctly functioning with the midnode
+          libmesh_assert(!has_poly_midnode || (family == LAGRANGE || family == MONOMIAL || family == XYZ));
+        }
+#endif
+      for (const auto v : make_range(n_vertices + has_poly_midnode))
         {
           const Node * node = elem->node_ptr(v);
 
@@ -1832,26 +1881,12 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::SortAndCopy
         {
           for (unsigned int side=0; side != n_sides; ++side)
             {
-              const Node * node = nullptr;
-              unsigned short node_num = n_vertices+(dim>2)*n_edges+side;
-              if (dim != 3)
-                node = elem->node_ptr(node_num);
-              else
-                {
-                  // In 3D only some sides may have nodes
-                  for (unsigned int n = 0; n != n_nodes; ++n)
-                    {
-                      if (!elem->is_face(n))
-                        continue;
+              const auto node_num_opt = GenericProjectorDetail::side_key_node_num(*elem, side);
+              if (!node_num_opt)
+                continue;
 
-                      if (elem->is_node_on_side(n, side))
-                        {
-                          node_num = n;
-                          node = elem->node_ptr(node_num);
-                          break;
-                        }
-                    }
-                }
+              const unsigned short node_num = *node_num_opt;
+              const Node * node = elem->node_ptr(node_num);
 
               if (!node)
                 continue;
@@ -2305,8 +2340,7 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::ProjectVert
                           base_fe_type,
                           &elem,
                           elem.get_node_index(&vertex),
-                          this->projector.system.get_dof_map().should_p_refine(
-                              this->projector.system.get_dof_map().var_group_from_var_number(var))),
+                          base_fe_type.p_refinement),
                       (unsigned int)(1 + dim));
 
                   const FValue val =
@@ -2528,20 +2562,9 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::ProjectSide
       const var_set & side_vars = std::get<2>(s_pair.second);
 
       const unsigned int side_num = std::get<1>(s_pair.second);
-      unsigned short node_num = elem.n_vertices()+side_num;
-      // In 3D only some sides may have nodes
-      if (dim == 3)
-        for (auto n : make_range(elem.n_nodes()))
-          {
-            if (!elem.is_face(n))
-              continue;
-
-            if (elem.is_node_on_side(n, side_num))
-              {
-                node_num = n;
-                break;
-              }
-          }
+      const auto node_num_opt = GenericProjectorDetail::side_key_node_num(elem, side_num);
+      libmesh_assert(node_num_opt);
+      const unsigned short node_num = *node_num_opt;
 
       context.side = side_num;
       context.pre_fe_reinit(system, &elem);
@@ -2561,8 +2584,7 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::ProjectSide
             continue;
 
           FEType fe_type = base_fe_type;
-          const auto & dof_map = system.get_dof_map();
-          const bool add_p_level = dof_map.should_p_refine_var(var);
+          const bool add_p_level = base_fe_type.p_refinement;
 
           // This may be a p refined element
           fe_type.order = fe_type.order + add_p_level*elem.p_level();
@@ -2577,37 +2599,44 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::ProjectSide
               // If order>1 ... we might still have something tricky
               // like order==2 PRISM20, where some side nodes have
               // DoFs but others don't.  Gotta check.
-              if (fe_type.order > 1 &&
-                  side_node.n_comp(sys_num, var))
-                {
-                  const processor_id_type pid =
-                    side_node.processor_id();
-                  FValue fval = f.eval_at_point
-                    (context, var_component, side_node, system.time,
-                     false);
-
-                  if (fe_type.family == LAGRANGE_VEC)
+              if (fe_type.order > 1)
+                for (const unsigned int n : elem.nodes_on_side(side_num))
                   {
-                    // We will have a number of nodal value DoFs equal to the elem dim
-                    for (auto i : make_range(elem.dim()))
-                    {
-                      const dof_id_type dof_id = side_node.dof_number(sys_num, var, i);
+                    if (elem.is_vertex(n))
+                      continue;
 
-                      // Need this conversion so that this method
-                      // will compile for TYPE_SCALAR instantiations
-                      const auto insert_val =
-                        raw_value<typename ProjectionAction::InsertInput>(fval, i);
+                    // In 3D only face nodes are side nodes
+                    if (dim == 3 && !elem.is_face(n))
+                      continue;
 
-                      insert_id(dof_id, insert_val, pid);
-                    }
+                    const Node & node_n = elem.node_ref(n);
+
+                    if (!node_n.n_comp(sys_num, var))
+                      continue;
+
+                    const processor_id_type pid = node_n.processor_id();
+                    FValue fval = f.eval_at_point
+                      (context, var_component, node_n, system.time, false);
+
+                    if (fe_type.family == LAGRANGE_VEC)
+                      {
+                        // One nodal value DoF per component of the element dimension
+                        for (auto i : make_range(elem.dim()))
+                          {
+                            const dof_id_type dof_id = node_n.dof_number(sys_num, var, i);
+
+                            const auto insert_val =
+                              raw_value<typename ProjectionAction::InsertInput>(fval, i);
+
+                            insert_id(dof_id, insert_val, pid);
+                          }
+                      }
+                    else // LAGRANGE
+                      {
+                        const dof_id_type dof_id = node_n.dof_number(sys_num, var, 0);
+                        insert_id(dof_id, fval, pid);
+                      }
                   }
-                  else // We are LAGRANGE
-                  {
-                    const dof_id_type dof_id =
-                      side_node.dof_number(sys_num, var, 0);
-                    insert_id(dof_id, fval, pid);
-                  }
-                }
               continue;
             }
 
@@ -2721,9 +2750,7 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::ProjectInte
           context.get_element_fe( var, fe, dim );
 
           FEType fe_type = base_fe_type;
-          const auto & dof_map = system.get_dof_map();
-          const auto vg = dof_map.var_group_from_var_number(var);
-          const bool add_p_level = dof_map.should_p_refine(vg);
+          const bool add_p_level = fe_type.p_refinement;
 
           // This may be a p refined element
           fe_type.order = fe_type.order + add_p_level * elem->p_level();
@@ -2747,6 +2774,10 @@ void GenericProjector<FFunctor, GFunctor, FValue, ProjectionAction>::ProjectInte
                   // < vs != is important here for HEX20, QUAD8!
                   for (unsigned int n = first_interior_node; n < n_nodes; ++n)
                     {
+                      // 2D - skip interior nodes
+                      if (elem->dim() == 2 && !elem->is_face(n))
+                        continue;
+
                       const Node & interior_node = elem->node_ref(n);
 
                       FValue fval = f.eval_at_point

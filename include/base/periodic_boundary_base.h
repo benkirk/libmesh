@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -94,6 +94,14 @@ public:
    * interface instead.
    */
   virtual std::unique_ptr<PeriodicBoundaryBase> clone(TransformationType t = FORWARD) const = 0;
+
+  /**
+   * \returns \p true if \p other maps \p myboundary to \p pairedboundary
+   * by the same transformation, so both find the same periodic
+   * neighbors.  The default returns \p false, which is always safe.
+   */
+  virtual bool same_mapping(const PeriodicBoundaryBase & /*other*/) const
+  { return false; }
 
   void set_variable(unsigned int var);
 

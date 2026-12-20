@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -24,6 +24,7 @@
 #include "libmesh/fe_interface.h"
 #include "libmesh/fem_context.h"
 #include "libmesh/mesh.h"
+#include "libmesh/node_range.h"
 #include "libmesh/numeric_vector.h"
 #include "libmesh/parallel_ghost_sync.h"
 #include "libmesh/quadrature.h"
@@ -38,6 +39,69 @@
 namespace libMesh
 {
 
+/*
+ * Gets the dof_id_type value corresponding to the minimum of the Real value.
+ */
+void communicate_pair_min(std::pair<Real, dof_id_type> & pair, const Parallel::Communicator & comm)
+{
+  // Get rank where minimum occurs
+  unsigned int rank;
+  comm.minloc(pair.first, rank);
+  comm.broadcast(pair.second, rank);
+}
+
+/*
+ * Gets the dof_id_type value corresponding to the maximum of the Real value.
+ */
+void communicate_pair_max(std::pair<Real, dof_id_type> & pair, const Parallel::Communicator & comm)
+{
+  // Get rank where minimum occurs
+  unsigned int rank;
+  comm.maxloc(pair.first, rank);
+  comm.broadcast(pair.second, rank);
+}
+
+/**
+ * Function to prevent dividing by zero for degenerate elements
+ */
+Real chi_epsilon(const Real & x, const Real epsilon_squared)
+{
+  return 0.5 * (x + std::sqrt(epsilon_squared + Utility::pow<2>(x)));
+}
+
+/**
+ * Given an fe_map, element dimension, and quadrature point index, returns the
+ * Jacobian of the physical-to-reference mapping.
+ */
+RealTensor get_jacobian_at_qp(const FEMap & fe_map,
+                              const unsigned int & dim,
+                              const unsigned int & qp)
+{
+  libmesh_error_msg_if(dim > 3, "Unsupported dimension.");
+
+  // RealTensors are always 3x3, so we will fill any dimensions above dim
+  // with 1s on the diagonal. This indicates a 1 to 1 relationship between
+  // the physical and reference elements in these extra dimensions.
+
+  const auto & dxyzdxi = dim >= 1 ? fe_map.get_dxyzdxi()[qp] : RealGradient(1, 0, 0);
+  const auto & dxyzdeta = dim >= 2 ? fe_map.get_dxyzdeta()[qp] : RealGradient(0, 1, 0);
+  const auto & dxyzdzeta = dim >= 3 ? fe_map.get_dxyzdzeta()[qp] : RealGradient(0, 0, 1);
+
+  return RealTensor(dxyzdxi, dxyzdeta, dxyzdzeta).transpose();  // Note the transposition!
+}
+
+/**
+ * Compute the trace of a dim-dimensional matrix.
+ */
+Real trace(const RealTensor & A, const unsigned int & dim)
+{
+  Real tr = 0.0;
+  for (const auto i : make_range(dim))
+    tr += A(i, i);
+
+  return tr;
+}
+
 VariationalSmootherSystem::~VariationalSmootherSystem () = default;
 
 void VariationalSmootherSystem::assembly (bool get_residual,
@@ -49,20 +113,91 @@ void VariationalSmootherSystem::assembly (bool get_residual,
   auto & mesh = this->get_mesh();
   this->solution->close();
 
-  for (auto * node : mesh.local_node_ptr_range())
-  {
-    for (const auto d : make_range(mesh.mesh_dimension()))
-    {
-      const auto dof_id = node->dof_number(this->number(), d, 0);
-      // Update mesh
-      (*node)(d) = libmesh_real((*current_local_solution)(dof_id));
-    }
-  }
+  const auto dim = mesh.mesh_dimension();
+
+  Threads::parallel_for_each
+    (mesh.local_node_stored_range(),
+     [this, dim](Node * node)
+     {
+       for (const auto d : make_range(dim))
+       {
+         const auto dof_id = node->dof_number(this->number(), d, 0);
+         // Update mesh
+         (*node)(d) = libmesh_real((*current_local_solution)(dof_id));
+       }
+     });
 
   SyncNodalPositions sync_object(mesh);
   Parallel::sync_dofobject_data_by_id (mesh.comm(), mesh.nodes_begin(), mesh.nodes_end(), sync_object);
 
+  // Compute and update mesh quality information
+  compute_mesh_quality_info();
+  const bool is_tangled = _mesh_info.mesh_is_tangled;
+
+  // Update _epsilon_squared_assembly based on whether we are untangling or
+  // smoothing
+  if (_untangling_solve)
+    {
+      const Real & min_S = _mesh_info.min_qp_det_S;
+      // This component is based on what Larisa did in the original code.
+      const Real variable_component = 100. * Utility::pow<2>(_ref_vol * min_S);
+      _epsilon_squared_assembly = _epsilon_squared + variable_component;
+    }
+
+  else
+    _epsilon_squared_assembly = 0.;
+
   FEMSystem::assembly(get_residual, get_jacobian, apply_heterogeneous_constraints, apply_no_constraints);
+
+  if (_untangling_solve && !is_tangled)
+    {
+      // Mesh is untangled, artificially reduce residual by factor 0.9 to tell
+      // the solver we are on the right track. The mesh may become re-tangled in
+      // subsequent nonlinear and line search iterations, so we will not use
+      // this reduction factor in the case of re-tangulation. This approach
+      // should drive the solver to eventually favor untangled solutions.
+      rhs->close();
+      (*rhs) *= 0.9;
+    }
+}
+
+void VariationalSmootherSystem::solve()
+{
+  const auto & mesh_info = get_mesh_info();
+  if (_verbosity > 10)
+    libMesh::out << "Initial " << mesh_info << std::endl;
+  if (mesh_info.mesh_is_tangled)
+    {
+      // Untangling solve
+      _untangling_solve = true;
+
+      // Untangling seems to work better using only the distortion metric.
+      // For a mixed metric, I've seen it *technically* untangle a mesh to a
+      // still-suboptimal mesh (i.e., a local minima), but not been able to
+      // smooth it well because the smoothest solution is on the other side of
+      // a tangulation barrier.
+      const auto dilation_weight = _dilation_weight;
+      _dilation_weight = 0.;
+
+      if (_verbosity > 10)
+        libMesh::out << "Untangling the mesh" << std::endl;
+      FEMSystem::solve();
+
+      // Reset the dilation weight
+      _dilation_weight = dilation_weight;
+
+    if (_verbosity > 10)
+      libMesh::out << "Untangled " << mesh_info << std::endl;
+    }
+
+  // Smoothing solve
+  _untangling_solve = false;
+  if (_verbosity > 10)
+    libMesh::out << "Smoothing the mesh" << std::endl;
+  FEMSystem::solve();
+  libmesh_error_msg_if(mesh_info.mesh_is_tangled, "The smoothing solve tangled the mesh!");
+  if (_verbosity > 10)
+    libMesh::out << "Smoothed " << mesh_info << std::endl;
 }
 
 void VariationalSmootherSystem::init_data ()
@@ -98,21 +233,23 @@ void VariationalSmootherSystem::init_data ()
 
 void VariationalSmootherSystem::prepare_for_smoothing()
 {
+  // If this method has already been called to set _ref_vol, just return.
+  if (std::abs(_ref_vol) > TOLERANCE * TOLERANCE)
+    return;
+
   std::unique_ptr<DiffContext> con = this->build_context();
   FEMContext & femcontext = cast_ref<FEMContext &>(*con);
   this->init_context(femcontext);
 
   const auto & mesh = this->get_mesh();
 
-  Real elem_averaged_det_J_sum = 0.;
+  Real elem_averaged_det_S_sum = 0.;
 
   // Make pre-requests before reinit() for efficiency in
   // --enable-deprecated builds, and to avoid errors in
   // --disable-deprecated builds.
   const auto & fe_map = femcontext.get_element_fe(0)->get_fe_map();
   const auto & JxW = fe_map.get_JxW();
-
-  std::map<ElemType, std::vector<Real>> target_jacobians_dets;
 
   for (const auto * elem : mesh.active_local_element_ptr_range())
     {
@@ -122,26 +259,28 @@ void VariationalSmootherSystem::prepare_for_smoothing()
       // Add target element info, if applicable
       if (_target_jacobians.find(elem->type()) == _target_jacobians.end())
         {
-          const auto [target_elem, target_nodes] = get_target_elem(elem->type());
+          const auto [target_elem, target_nodes] = ReferenceElem::ideal_target(elem->type());
           get_target_to_reference_jacobian(target_elem.get(),
                                            femcontext,
                                            _target_jacobians[elem->type()],
-                                           target_jacobians_dets[elem->type()]);
+                                           _target_jacobian_dets[elem->type()]);
         }// if find == end()
 
       // Reference volume computation
-      Real elem_integrated_det_J = 0.;
+      Real elem_integrated_det_S = 0.;
       for (const auto qp : index_range(JxW))
-        elem_integrated_det_J += JxW[qp] * target_jacobians_dets[elem->type()][qp];
+        elem_integrated_det_S += JxW[qp] / _target_jacobian_dets[elem->type()][qp];
       const auto ref_elem_vol = elem->reference_elem()->volume();
-      elem_averaged_det_J_sum += elem_integrated_det_J / ref_elem_vol;
+      elem_averaged_det_S_sum += elem_integrated_det_S / ref_elem_vol;
 
     } // for elem
 
   // Get contributions from elements on other processors
-  mesh.comm().sum(elem_averaged_det_J_sum);
+  mesh.comm().sum(elem_averaged_det_S_sum);
 
-  _ref_vol = elem_averaged_det_J_sum / mesh.n_active_elem();
+  _ref_vol = elem_averaged_det_S_sum / mesh.n_active_elem();
+  if (_verbosity > 10)
+    libMesh::out << "Reference volume: " << _ref_vol << std::endl;
 }
 
 void VariationalSmootherSystem::init_context(DiffContext & context)
@@ -168,11 +307,23 @@ void VariationalSmootherSystem::init_context(DiffContext & context)
       fe_map.get_dxyzdzeta();
       fe_map.get_JxW();
 
+      // Mesh may be tangled, allow negative Jacobians
+      fe_map.set_jacobian_tolerance(std::numeric_limits<Real>::lowest());
+
       c.get_side_fe( 0, my_fe, dim );
       my_fe->get_nothing();
     }
 
   FEMSystem::init_context(context);
+
+  // Override the default (interior-only) Gauss rule if a different quadrature
+  // type has been requested. A vertex-sampling rule (e.g. QTRAP, QSIMPSON,
+  // QNODAL, QGAUSS_LOBATTO) lets the metric "see" degeneracies localized at
+  // element corners that interior Gauss points miss. Do this after
+  // FEMSystem::init_context() so it is not overwritten. The System's
+  // extra_quadrature_order is respected for the point count.
+  if (_quadrature_type != QGAUSS)
+    c.use_quadrature_rules(_quadrature_type, this->extra_quadrature_order);
 }
 
 
@@ -182,19 +333,6 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
   FEMContext & c = cast_ref<FEMContext &>(context);
 
   const Elem & elem = c.get_elem();
-
-  // First we get some references to cell-specific data that
-  // will be used to assemble the linear system.
-
-  const auto & fe_map = c.get_element_fe(0)->get_fe_map();
-
-  const auto & dxyzdxi = fe_map.get_dxyzdxi();
-  const auto & dxyzdeta = fe_map.get_dxyzdeta();
-  const auto & dxyzdzeta = fe_map.get_dxyzdzeta();
-
-  const auto & dphidxi_map = fe_map.get_dphidxi_map();
-  const auto & dphideta_map = fe_map.get_dphideta_map();
-  const auto & dphidzeta_map = fe_map.get_dphidzeta_map();
 
   unsigned int dim = c.get_dim();
 
@@ -224,9 +362,21 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
     };
 
   // Quadrature info
-  const auto quad_weights = c.get_element_qrule().get_weights();
+  const auto & quad_weights = c.get_element_qrule().get_weights();
 
   const auto distortion_weight = 1. - _dilation_weight;
+
+  // Get some references to cell-specific data that
+  // will be used to assemble the linear system.
+
+  const auto & fe_map = c.get_element_fe(0)->get_fe_map();
+
+  const auto & dphidxi_map = fe_map.get_dphidxi_map();
+  const auto & dphideta_map = fe_map.get_dphideta_map();
+  const auto & dphidzeta_map = fe_map.get_dphidzeta_map();
+
+  const auto & target_jacobian_dets = _target_jacobian_dets[elem.type()];
+  const auto & target_jacobians = _target_jacobians[elem.type()];
 
   // Integrate the distortion-dilation metric over the reference element
   for (const auto qp : index_range(quad_weights))
@@ -238,53 +388,23 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
       // requires computation of the gradient's Jacobian with respect to R.
       // The Jacobian of the distortion-dilation metric's gradientis the Hessian
       // of the metric.
-      //
+
+      // Transform quad weight from reference element to quad weight for target element
+      const auto quad_weight = quad_weights[qp] / target_jacobian_dets[qp];
+
       // Note that the term "Jacobian" has two meanings in this mesh smoothing
       // application. The first meaning refers to the Jacobian w.r.t R of the
       // gradient w.r.t. R, (i.e., the Hessian of the metric). This is the K
       // variable defined above. This is also the Jacobian the 'request_jacobian'
-      // variable refers to. The second mesning refers to the Jacobian of the
-      // physical-to-reference element mapping. This is the Jacobian used to
+      // variable refers to. The second meaning refers to the Jacobian of the
+      // physical-to-target element mapping. This is the Jacobian used to
       // compute the distorion-dilation metric.
       //
       // Grab the physical-to-reference mapping Jacobian matrix (i.e., "S") at this qp
-      RealTensor S;
-      // RealTensors are always 3x3, so we will fill any dimensions above dim
-      // with 1s on the diagonal. This indicates a 1 to 1 relationship between
-      // the physical and reference elements in these extra dimensions.
-      switch (dim)
-      {
-        case 1:
-          S = RealTensor(
-            dxyzdxi[qp](0), 0, 0,
-                         0, 1, 0,
-                         0, 0, 1
-          );
-          break;
+      RealTensor S = get_jacobian_at_qp(fe_map, dim, qp);
 
-        case 2:
-          S = RealTensor(
-            dxyzdxi[qp](0), dxyzdeta[qp](0), 0,
-            dxyzdxi[qp](1), dxyzdeta[qp](1), 0,
-            0,              0,               1
-          );
-          break;
-
-        case 3:
-          S = RealTensor(
-            dxyzdxi[qp],
-            dxyzdeta[qp],
-            dxyzdzeta[qp]
-          ).transpose();  // Note the transposition!
-          break;
-
-        default:
-          libmesh_error_msg("Unsupported dimension.");
-      }
-
-      // Apply any applicable target element transformations
-      if (_target_jacobians.find(elem.type()) != _target_jacobians.end())
-        S = S * _target_jacobians[elem.type()][qp];
+      // Apply target element transformation to get the physical-to-target jacobian
+      S *= _target_jacobians[elem.type()][qp];
 
       // Compute quantities needed for the smoothing algorithm
 
@@ -298,11 +418,8 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
       // trace of S^T * S
       // DO NOT USE RealTensor.tr for the trace, it will NOT be correct for
       // 1D and 2D meshes because of our hack of putting 1s in the diagonal of
-      // S for the extra dimensions
-      const RealTensor ST_S = S.transpose() * S;
-      Real tr = 0.0;
-      for (const auto i : make_range(dim))
-        tr += ST_S(i, i);
+      // S for the extra dimensions (see get_jacobian_at_qp)
+      const auto tr = trace(S.transpose() * S, dim);
       const Real tr_div_dim = tr / dim;
 
       // Precompute pow(tr_div_dim, 0.5 * dim - x) for x = 0, 1, 2
@@ -324,12 +441,9 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
                          0, 0, 1);
 
       // The chi function allows us to handle degenerate elements
-      // When the element is not degenerate (i.e., det(S) > 0), we can set
-      // _epsilon_squared to zero to get chi(det(S)) = det(S)
-      const Real epsilon_sq = det > 0. ? 0. : _epsilon_squared;
-      const Real chi = 0.5 * (det + std::sqrt(epsilon_sq + det_sq));
+      const auto chi = chi_epsilon(det, _epsilon_squared_assembly);
       const Real chi_sq = chi * chi;
-      const Real sqrt_term = std::sqrt(epsilon_sq + det_sq);
+      const Real sqrt_term = std::sqrt(_epsilon_squared_assembly + det_sq);
       // dchi(x) / dx
       const Real chi_prime = 0.5 * (1. + det / sqrt_term);
       const Real chi_prime_sq = chi_prime * chi_prime;
@@ -359,14 +473,16 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
       {
         for (const auto var_id : make_range(dim))
         {
-          // Build dS/dR, the derivative of the physical-to-reference mapping Jacobin w.r.t. the mesh node locations
+          // Build dS/dR, the derivative of the physical-to-target mapping Jacobin w.r.t. the mesh
+          // node locations
           RealTensor dS_dR = RealTensor(0);
           for (const auto jj : make_range(dim))
             dS_dR(var_id, jj) = dphi_maps[jj][l][qp];
+          dS_dR *= target_jacobians[qp];
 
           // Residual contribution. The contraction of dE/dS and dS/dR gives us
           // the gradient we are looking for, dE/dR
-          F[var_id](l) += quad_weights[qp] * dE_dS.contract(dS_dR);
+          F[var_id](l) += quad_weight * dE_dS.contract(dS_dR);
         }// for var_id
       }// for l
 
@@ -428,12 +544,13 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
           for (const auto var_id1 : make_range(dim)) // Contribution from each
         x/y/z component of node l
           {
-            // Build dS/dR_l, the derivative of the physical-to-reference
+            // Build dS/dR_l, the derivative of the physical-to-target
         mapping Jacobin w.r.t.
             // the l-th node
             RealTensor dS_dR_l = RealTensor(0);
             for (const auto ii : make_range(dim))
               dS_dR_l(var_id1, ii) = dphi_maps[ii][l][qp];
+            dS_dR_l *= target_jacobians[qp];
 
             for (const auto p: elem.node_index_range()) // Contribution to
         Hessian from node p
@@ -441,12 +558,13 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
               for (const auto var_id2 : make_range(dim)) // Contribution from
         each x/y/z component of node p
               {
-                // Build dS/dR_l, the derivative of the physical-to-reference
+                // Build dS/dR_l, the derivative of the physical-to-target
         mapping Jacobin w.r.t.
                 // the p-th node
                 RealTensor dS_dR_p = RealTensor(0);
                 for (const auto jj : make_range(dim))
                   dS_dR_p(var_id2, jj) = dphi_maps[jj][p][qp];
+                dS_dR_p *= target_jacobians[qp];
 
                 Real d2beta_dR2 = 0.;
                 Real d2mu_dR2 = 0.;
@@ -493,7 +611,7 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
                 }// for i, end tensor contraction
 
                 // Jacobian contribution
-                K[var_id1][var_id2](l, p) += quad_weights[qp] * ((1. -
+                K[var_id1][var_id2](l, p) += quad_weight * ((1. -
         _dilation_weight) * d2beta_dR2 + _dilation_weight * d2mu_dR2);
 
               }// for var_id2
@@ -509,22 +627,24 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
         {
           for (const auto var_id1 : make_range(dim)) // Contribution from each x/y/z component of node l
           {
-            // Build dS/dR_l, the derivative of the physical-to-reference mapping Jacobin w.r.t.
+            // Build dS/dR_l, the derivative of the physical-to-target mapping Jacobin w.r.t.
             // the l-th node
             RealTensor dS_dR_l = RealTensor(0);
             for (const auto ii : make_range(dim))
               dS_dR_l(var_id1, ii) = dphi_maps[ii][l][qp];
+            dS_dR_l *= target_jacobians[qp];
 
             // Jacobian is symmetric, only need to loop over lower triangular portion
             for (const auto p: make_range(l + 1)) // Contribution to Hessian from node p
             {
               for (const auto var_id2 : make_range(dim)) // Contribution from each x/y/z component of node p
               {
-                // Build dS/dR_l, the derivative of the physical-to-reference mapping Jacobin w.r.t.
+                // Build dS/dR_l, the derivative of the physical-to-target mapping Jacobin w.r.t.
                 // the p-th node
                 RealTensor dS_dR_p = RealTensor(0);
                 for (const auto jj : make_range(dim))
                   dS_dR_p(var_id2, jj) = dphi_maps[jj][p][qp];
+                dS_dR_p *= target_jacobians[qp];
 
                 Real d2E_dR2 = 0.;
                 // Perform tensor contraction
@@ -610,7 +730,7 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
                 }// for i, end tensor contraction
 
                 // Jacobian contribution
-                const Real jacobian_contribution = quad_weights[qp] * d2E_dR2;
+                const Real jacobian_contribution = quad_weight * d2E_dR2;
                 K[var_id1][var_id2](l, p) += jacobian_contribution;
                 // Jacobian is symmetric, add contribution to p,l entry
                 // Don't get the diagonal twice!
@@ -628,74 +748,158 @@ bool VariationalSmootherSystem::element_time_derivative (bool request_jacobian,
   return request_jacobian;
 }
 
-std::pair<std::unique_ptr<Elem>, std::vector<std::unique_ptr<Node>>>
-VariationalSmootherSystem::get_target_elem(const ElemType & type)
+const MeshQualityInfo & VariationalSmootherSystem::get_mesh_info()
 {
-  // Build target element
-  auto target_elem = Elem::build(type);
+  if (!_mesh_info.initialized)
+    compute_mesh_quality_info();
 
-  // Volume of reference element
-  const auto ref_vol = target_elem->reference_elem()->volume();
+  return _mesh_info;
+}
 
-  // Update the nodes of the target element, depending on type
-  const Real sqrt_3 = std::sqrt(Real(3));
-  std::vector<std::unique_ptr<Node>> owned_nodes;
+void VariationalSmootherSystem::compute_mesh_quality_info()
+{
+  // If the reference volume has not yet been computed, compute it.
+  if (std::abs(_ref_vol) < TOLERANCE * TOLERANCE)
+    prepare_for_smoothing();
 
-  const auto type_str = Utility::enum_to_string(type);
+  std::unique_ptr<DiffContext> con = this->build_context();
+  FEMContext & femcontext = cast_ref<FEMContext &>(*con);
+  this->init_context(femcontext);
 
-  // Elems deriving from Tri
-  if (type_str.compare(0, 3, "TRI") == 0)
+  const auto & mesh = this->get_mesh();
+  const auto dim = mesh.mesh_dimension();
+  const Real half_dim = 0.5 * dim;
+  const auto distortion_weight = 1. - _dilation_weight;
+
+  // Make pre-requests before reinit() for efficiency in
+  // --enable-deprecated builds, and to avoid errors in
+  // --disable-deprecated builds.
+  const auto & fe_map = femcontext.get_element_fe(0)->get_fe_map();
+  const auto & quad_weights = femcontext.get_element_qrule().get_weights();
+  const auto & JxW = fe_map.get_JxW();
+  fe_map.get_dxyzdxi();
+  fe_map.get_dxyzdeta();
+  fe_map.get_dxyzdzeta();
+
+  MeshQualityInfo info;
+
+  for (const auto * elem : mesh.active_local_element_ptr_range())
     {
+      femcontext.pre_fe_reinit(*this, elem);
+      femcontext.elem_fe_reinit();
 
-      // The target element will be an equilateral triangle with area equal to
-      // the area of the reference element.
+      // Element-integrated quantities
+      Real det_S_int = 0.;
+      Real beta_int = 0.;
+      Real mu_int = 0.;
+      Real combined_int = 0.;
 
-      // Equilateral triangle side length preserving area of the reference element
-      const auto side_length = std::sqrt(4. / sqrt_3 * ref_vol);
+      const auto & target_jacobian_dets = _target_jacobian_dets[elem->type()];
 
-      // Define the nodal locations of the vertices
-      const auto & s = side_length;
-      //                                         x        y                  node_id
-      owned_nodes.emplace_back(Node::build(Point(0.,      0.),               0));
-      owned_nodes.emplace_back(Node::build(Point(s,       0.),               1));
-      owned_nodes.emplace_back(Node::build(Point(0.5 * s, 0.5 * sqrt_3 * s), 2));
-
-      switch (type)
+      for (const auto qp : index_range(JxW))
         {
-            case TRI3: {
-              // Nothing to do here, vertices already added above
-              break;
-            }
+          det_S_int += JxW[qp] / _target_jacobian_dets[elem->type()][qp];
+          const auto quad_weight = quad_weights[qp] / target_jacobian_dets[qp];
 
-            case TRI6: {
-              // Define the midpoint nodes of the equilateral triangle
-              //                                         x         y                   node_id
-              owned_nodes.emplace_back(Node::build(Point(0.50 * s, 0.00),              3));
-              owned_nodes.emplace_back(Node::build(Point(0.75 * s, 0.25 * sqrt_3 * s), 4));
-              owned_nodes.emplace_back(Node::build(Point(0.25 * s, 0.25 * sqrt_3 * s), 5));
+          // Grab the physical-to-reference mapping Jacobian matrix (i.e., "S") at this qp
+          RealTensor S = get_jacobian_at_qp(fe_map, dim, qp);
 
-              break;
-            }
+          // Apply target element transformation to get the physical-to-target jacobian
+          S *= _target_jacobians[elem->type()][qp];
 
-          default:
-            libmesh_error_msg("Unsupported triangular element: " << type_str);
-            break;
+          // Determinant of S
+          const auto det = S.det();
+          const auto det_sq = det * det;
+
+          if (det > info.max_qp_det_S)
+            info.max_qp_det_S = det;
+          else if (det < info.min_qp_det_S)
+            info.min_qp_det_S = det;
+
+          if (det < TOLERANCE * TOLERANCE)
+            info.mesh_is_tangled = true;
+
+          // trace of S^T * S
+          const auto tr = trace(S.transpose() * S, dim);
+
+          // The chi function allows us to handle degenerate elements
+          const auto chi = chi_epsilon(det, _epsilon_squared_assembly);
+
+          // distortion
+          const Real beta = std::pow(tr / dim, half_dim) / chi;
+          beta_int += beta * quad_weight;
+
+          // dilation
+          const Real mu = 0.5 * (_ref_vol + det_sq / _ref_vol) / chi;
+          mu_int += mu * quad_weight;
+
+          // combined
+          const Real E = distortion_weight * beta + _dilation_weight * mu;
+          combined_int += E * quad_weight;
         }
-    } // if Tri
 
+      info.total_det_S += det_S_int;
+      if (det_S_int > info.max_elem_det_S.first)
+        info.max_elem_det_S = std::make_pair(det_S_int, elem->id());
+      if (det_S_int < info.min_elem_det_S.first)
+        info.min_elem_det_S = std::make_pair(det_S_int, elem->id());
 
-  // Set the target_elem equal to the reference elem
-  else
-    for (const auto & node : target_elem->reference_elem()->node_ref_range())
-      owned_nodes.emplace_back(Node::build(node, node.id()));
+      info.total_distortion += beta_int;
+      if (beta_int > info.max_elem_distortion.first)
+        info.max_elem_distortion = std::make_pair(beta_int, elem->id());
+      if (beta_int < info.min_elem_distortion.first)
+        info.min_elem_distortion = std::make_pair(beta_int, elem->id());
 
-  // Set nodes of target element
-  for (const auto & node_ptr : owned_nodes)
-    target_elem->set_node(node_ptr->id(), node_ptr.get());
+      info.total_dilation += mu_int;
+      if (mu_int > info.max_elem_dilation.first)
+        info.max_elem_dilation = std::make_pair(mu_int, elem->id());
+      if (mu_int < info.min_elem_dilation.first)
+        info.min_elem_dilation = std::make_pair(mu_int, elem->id());
 
-  libmesh_assert(relative_fuzzy_equals(target_elem->volume(), ref_vol));
+      info.total_combined += combined_int;
+      if (combined_int > info.max_elem_combined.first)
+        info.max_elem_combined = std::make_pair(combined_int, elem->id());
+      if (combined_int < info.min_elem_combined.first)
+        info.min_elem_combined = std::make_pair(combined_int, elem->id());
 
-  return std::make_pair(std::move(target_elem), std::move(owned_nodes));
+      if (_verbosity > 90)
+        {
+          libMesh::out << "Elem " << elem->id() << " quality:" << std::endl
+                       << "  distortion-dilation metric: " << combined_int << std::endl
+                       << "  distortion metric: " << beta_int << std::endl
+                       << "  dilation metric: " << mu_int << std::endl
+                       << "  det(S): " << det_S_int << std::endl;
+        }
+
+    } // for elem
+
+  // Get contributions from elements on other processors
+  communicate_pair_max(info.max_elem_det_S, mesh.comm());
+  communicate_pair_min(info.min_elem_det_S, mesh.comm());
+  mesh.comm().max(info.max_qp_det_S);
+  mesh.comm().min(info.min_qp_det_S);
+  mesh.comm().sum(info.total_det_S);
+
+  communicate_pair_max(info.max_elem_distortion, mesh.comm());
+  communicate_pair_min(info.min_elem_distortion, mesh.comm());
+  mesh.comm().sum(info.total_distortion);
+
+  communicate_pair_max(info.max_elem_dilation, mesh.comm());
+  communicate_pair_min(info.min_elem_dilation, mesh.comm());
+  mesh.comm().sum(info.total_dilation);
+
+  communicate_pair_max(info.max_elem_combined, mesh.comm());
+  communicate_pair_min(info.min_elem_combined, mesh.comm());
+  mesh.comm().sum(info.total_combined);
+
+  mesh.comm().max(info.mesh_is_tangled);
+
+  info.initialized = true;
+
+  _mesh_info = info;
+
+  if (_verbosity > 50)
+    libMesh::out << info;
 }
 
 void VariationalSmootherSystem::get_target_to_reference_jacobian(
@@ -733,9 +937,9 @@ void VariationalSmootherSystem::get_target_to_reference_jacobian(
   FEMap fe_map_target;
 
   // pre-request mapping derivatives
-  const auto & dxyzdxi = fe_map_target.get_dxyzdxi();
-  const auto & dxyzdeta = fe_map_target.get_dxyzdeta();
-  const auto & dxyzdzeta = fe_map_target.get_dxyzdzeta();
+  fe_map_target.get_dxyzdxi();
+  fe_map_target.get_dxyzdeta();
+  fe_map_target.get_dxyzdzeta();
 
   // build map
   fe_map_target.init_reference_to_physical_map(dim, qrule_points, target_elem);
@@ -744,40 +948,54 @@ void VariationalSmootherSystem::get_target_to_reference_jacobian(
   for (const auto qp : make_range(nq_points))
     {
       // We use Larisa's H notation to denote the reference-to-target jacobian
-      RealTensor H;
-      switch (dim)
-        {
-            case 1: {
-              H = RealTensor(
-                  dxyzdxi[qp](0), 0., 0.,
-                  0.,             1., 0.,
-                  0.,             0., 1.);
-
-              break;
-            }
-            case 2: {
-              H = RealTensor(
-                  dxyzdxi[qp](0), dxyzdeta[qp](0), 0.,
-                  dxyzdxi[qp](1), dxyzdeta[qp](1), 0.,
-                  0.,             0.,              1.);
-
-              break;
-            }
-            case 3: {
-              H = RealTensor(dxyzdxi[qp], dxyzdeta[qp], dxyzdzeta[qp]).transpose();
-
-              break;
-            }
-
-          default:
-            libmesh_error_msg("Unsupported mesh dimension " << dim);
-        }
+      RealTensor H = get_jacobian_at_qp(fe_map_target, dim, qp);
 
       // The target-to-reference jacobian is the inverse of the
       // reference-to-target jacobian
       jacobians[qp] = H.inverse();
       jacobian_dets[qp] = jacobians[qp].det();
     }
+}
+
+std::ostream &operator<<(std::ostream &os, const MeshQualityInfo & info)
+{
+  os << "Mesh quality info:" << std::endl
+     << "  Mesh distortion-dilation metric: "
+     << info.total_combined << std::endl
+     << "  Mesh distortion metric: "
+     << info.total_distortion << std::endl
+     << "  Mesh dilation metric: "
+     << info.total_dilation << std::endl
+     << "  Max distortion-dilation is in elem "
+     << info.max_elem_combined.second << ": "
+     << info.max_elem_combined.first << std::endl
+     << "  Max distortion is in elem "
+     << info.max_elem_distortion.second << ": "
+     << info.max_elem_distortion.first << std::endl
+     << "  Max dilation is in elem "
+     << info.max_elem_dilation.second << ": "
+     << info.max_elem_dilation.first << std::endl
+     << "  Max det(S) is in elem "
+     << info.max_elem_det_S.second << ": "
+     << info.max_elem_det_S.first << std::endl
+     << "  Min distortion-dilation is in elem "
+     << info.min_elem_combined.second << ": "
+     << info.min_elem_combined.first << std::endl
+     << "  Min distortion is in elem "
+     << info.min_elem_distortion.second << ": "
+     << info.min_elem_distortion.first << std::endl
+     << "  Min dilation is in elem "
+     << info.min_elem_dilation.second << ": "
+     << info.min_elem_dilation.first << std::endl
+     << "  Min det(S) is in elem "
+     << info.min_elem_det_S.second << ": "
+     << info.min_elem_det_S.first << std::endl
+     << "  Max qp det(S): " << info.max_qp_det_S << std::endl
+     << "  Min qp det(S): " << info.min_qp_det_S << std::endl
+     << "  Mesh-integrated det(S): " << info.total_det_S << std::endl
+     << "  Tangled: " << info.mesh_is_tangled << std::endl;
+
+  return os;
 }
 
 } // namespace libMesh

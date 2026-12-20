@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -99,10 +99,16 @@ public:
     virtual void flag_elements () = 0;
   };
 
+#ifdef LIBMESH_ENABLE_DEPRECATED
   /**
-   * Sets the \p PeriodicBoundaries pointer.
+   * Sets a \p PeriodicBoundaries pointer, used in addition to every
+   * set registered with MeshBase::add_periodic_boundaries().
+   *
+   * This method is deprecated.  Each DofMap registers its own set with
+   * the mesh, so this call is unnecessary.
    */
   void set_periodic_boundaries_ptr(PeriodicBoundaries * pb_ptr);
+#endif
 
   /**
    * Destructor. Deletes all the elements that are currently stored.
@@ -500,30 +506,12 @@ public:
   bool make_flags_parallel_consistent ();
 
   /**
-   * \returns The value of the \p _enforce_mismatch_limit_prior_to_refinement flag,
-   * false by default.
-   *
-   * \deprecated Use enforce_mismatch_limit_prior_to_refinement() instead.
-   */
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  bool get_enforce_mismatch_limit_prior_to_refinement();
-#endif
-
-  /**
-   * Set _enforce_mismatch_limit_prior_to_refinement option.
-   * Defaults to false.
-   *
-   * \deprecated Use enforce_mismatch_limit_prior_to_refinement() instead.
-   */
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  void set_enforce_mismatch_limit_prior_to_refinement(bool enforce);
-#endif
-
-  /**
    * Get/set the _enforce_mismatch_limit_prior_to_refinement flag.
    * The default value for this flag is false.
    */
   bool & enforce_mismatch_limit_prior_to_refinement();
+  bool enforce_mismatch_limit_prior_to_refinement() const;
+  void enforce_mismatch_limit_prior_to_refinement(bool enforce);
 
 private:
 
@@ -744,19 +732,38 @@ private:
   bool make_refinement_compatible ();
 
   /**
-   * Local dispatch function for getting the correct topological
-   * neighbor from the Elem class
+   * \returns The periodic boundary sets to respect: every set
+   * registered with the mesh, plus the set from
+   * set_periodic_boundaries_ptr(), reduced by
+   * PeriodicBoundaries::remove_redundant_sets().
    */
-  Elem * topological_neighbor (Elem * elem,
-                               const PointLocatorBase * point_locator,
-                               const unsigned int side) const;
+  std::vector<const PeriodicBoundaries *> periodic_boundaries_used() const;
+
+  /**
+   * Fills \p neighbors with the topological neighbors of \p elem
+   * across every side.  A side with a regular neighbor contributes the
+   * regular neighbor.  A side without a regular neighbor contributes its
+   * neighbor in each of
+   * \p periodic_bcs, because each system's hanging node constraints
+   * use that system's periodic neighbors.  \p neighbors has no null
+   * entries and no duplicates.
+   *
+   * \returns \p neighbors.
+   */
+  const std::vector<Elem *> &
+  topological_neighbors (Elem * elem,
+                         const PointLocatorBase * point_locator,
+                         const std::vector<const PeriodicBoundaries *> & periodic_bcs,
+                         std::vector<Elem *> & neighbors) const;
 
   /**
    * Local dispatch function for checking the correct has_neighbor
-   * function from the Elem class
+   * function from the Elem class.  \returns \p true if \p neighbor is
+   * a topological neighbor of \p elem in any of \p periodic_bcs.
    */
   bool has_topological_neighbor (const Elem * elem,
                                  const PointLocatorBase * point_locator,
+                                 const std::vector<const PeriodicBoundaries *> & periodic_bcs,
                                  const Elem * neighbor) const;
 
   /**
@@ -969,23 +976,21 @@ inline bool & MeshRefinement::allow_unrefined_patches()
   return _allow_unrefined_patches;
 }
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-inline bool MeshRefinement::get_enforce_mismatch_limit_prior_to_refinement()
-{
-  libmesh_deprecated();
-  return enforce_mismatch_limit_prior_to_refinement();
-}
-
-inline void MeshRefinement::set_enforce_mismatch_limit_prior_to_refinement(bool enforce)
-{
-  libmesh_deprecated();
-  enforce_mismatch_limit_prior_to_refinement() = enforce;
-}
-#endif
-
 inline bool & MeshRefinement::enforce_mismatch_limit_prior_to_refinement()
 {
   return _enforce_mismatch_limit_prior_to_refinement;
+}
+
+inline bool
+MeshRefinement::enforce_mismatch_limit_prior_to_refinement() const
+{
+  return _enforce_mismatch_limit_prior_to_refinement;
+}
+
+inline void
+MeshRefinement::enforce_mismatch_limit_prior_to_refinement(bool enforce)
+{
+  _enforce_mismatch_limit_prior_to_refinement = enforce;
 }
 
 

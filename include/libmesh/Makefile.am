@@ -6,7 +6,7 @@
 EXTRA_DIST = rebuild_makefile.sh
 
 BUILT_SOURCES = \
-        auto_ptr.h \
+        constraint_elimination_dof_map.h \
         dirichlet_boundaries.h \
         dof_map.h \
         dof_map_base.h \
@@ -16,9 +16,11 @@ BUILT_SOURCES = \
         getpot.h \
         id_types.h \
         libmesh.h \
+        libmesh_abort.h \
         libmesh_augment_std_namespace.h \
         libmesh_base.h \
         libmesh_common.h \
+        libmesh_device.h \
         libmesh_documentation.h \
         libmesh_exceptions.h \
         libmesh_logging.h \
@@ -29,6 +31,7 @@ BUILT_SOURCES = \
         periodic_boundary.h \
         periodic_boundary_base.h \
         print_trace.h \
+        reduced_dof_map.h \
         reference_counted_object.h \
         reference_counter.h \
         single_predicates.h \
@@ -67,8 +70,8 @@ BUILT_SOURCES = \
         hp_singular.h \
         jump_error_estimator.h \
         kelly_error_estimator.h \
-        smoothness_estimator.h \
         patch_recovery_error_estimator.h \
+        smoothness_estimator.h \
         uniform_refinement_estimator.h \
         weighted_patch_recovery_error_estimator.h \
         fe.h \
@@ -77,9 +80,12 @@ BUILT_SOURCES = \
         fe_compute_data.h \
         fe_interface.h \
         fe_interface_macros.h \
+        fe_lagrange_gll_shape.h \
+        fe_lagrange_gll_shape_1D.h \
         fe_lagrange_shape_1D.h \
         fe_macro.h \
         fe_map.h \
+        fe_reference_element_traits.h \
         fe_transformation_base.h \
         fe_type.h \
         fe_xyz_map.h \
@@ -143,6 +149,7 @@ BUILT_SOURCES = \
         face_inf_quad6.h \
         face_polygon.h \
         face_quad.h \
+        face_quad16.h \
         face_quad4.h \
         face_quad4_shell.h \
         face_quad8.h \
@@ -172,6 +179,11 @@ BUILT_SOURCES = \
         overlap_coupling.h \
         point_neighbor_coupling.h \
         sibling_coupling.h \
+        kokkos_linalg_base.h \
+        kokkos_storage.h \
+        kokkos_storage_policy.h \
+        kokkos_tensor_ops.h \
+        kokkos_vector_ops.h \
         abaqus_io.h \
         boundary_info.h \
         boundary_mesh.h \
@@ -195,7 +207,6 @@ BUILT_SOURCES = \
         mesh_function.h \
         mesh_generation.h \
         mesh_input.h \
-        mesh_inserter_iterator.h \
         mesh_modification.h \
         mesh_netgen_interface.h \
         mesh_output.h \
@@ -276,6 +287,8 @@ BUILT_SOURCES = \
         petsc_vector.h \
         preconditioner.h \
         raw_accessor.h \
+        reduced_sparse_matrix.h \
+        reduced_vector.h \
         refinement_selector.h \
         shell_matrix.h \
         sparse_matrix.h \
@@ -302,6 +315,7 @@ BUILT_SOURCES = \
         libmesh_call_mpi.h \
         parallel.h \
         parallel_algebra.h \
+        parallel_algorithms.h \
         parallel_bin_sorter.h \
         parallel_conversion_utils.h \
         parallel_eigen.h \
@@ -318,6 +332,7 @@ BUILT_SOURCES = \
         threads_allocators.h \
         threads_none.h \
         threads_pthread.h \
+        threads_spin_mutex_forward.h \
         threads_tbb.h \
         centroid_partitioner.h \
         hilbert_sfc_partitioner.h \
@@ -403,10 +418,14 @@ BUILT_SOURCES = \
         nonlinear_solver.h \
         optimization_solver.h \
         petsc_auto_fieldsplit.h \
+        petsc_constraint_elimination_reduction.h \
         petsc_diff_solver.h \
         petsc_dm_wrapper.h \
+        petsc_identity_reduction.h \
         petsc_linear_solver.h \
         petsc_nonlinear_solver.h \
+        petsc_null_space.h \
+        petsc_solve_reduction.h \
         petscdmlibmesh.h \
         second_order_unsteady_solver.h \
         slepc_eigen_solver.h \
@@ -474,6 +493,7 @@ BUILT_SOURCES = \
         status.h \
         chunked_mapvector.h \
         compare_types.h \
+        enforce_ieee754.h \
         enum_to_string.h \
         error_vector.h \
         fpe_disabler.h \
@@ -498,10 +518,12 @@ BUILT_SOURCES = \
         point_locator_tree.h \
         pointer_to_pointer_iter.h \
         pool_allocator.h \
+        restore_ieee754.h \
         restore_warnings.h \
         simple_range.h \
         statistics.h \
         string_to_enum.h \
+        thread_buffered_syncbuf.h \
         timestamp.h \
         topology_map.h \
         tree.h \
@@ -617,7 +639,7 @@ libmesh_config.h: $(top_builddir)/include/libmesh_config.h
 
 #
 # libMesh header rules
-auto_ptr.h: $(top_srcdir)/include/base/auto_ptr.h
+constraint_elimination_dof_map.h: $(top_srcdir)/include/base/constraint_elimination_dof_map.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 dirichlet_boundaries.h: $(top_srcdir)/include/base/dirichlet_boundaries.h
@@ -647,6 +669,9 @@ id_types.h: $(top_srcdir)/include/base/id_types.h
 libmesh.h: $(top_srcdir)/include/base/libmesh.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
+libmesh_abort.h: $(top_srcdir)/include/base/libmesh_abort.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
 libmesh_augment_std_namespace.h: $(top_srcdir)/include/base/libmesh_augment_std_namespace.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
@@ -654,6 +679,9 @@ libmesh_base.h: $(top_srcdir)/include/base/libmesh_base.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 libmesh_common.h: $(top_srcdir)/include/base/libmesh_common.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+libmesh_device.h: $(top_srcdir)/include/base/libmesh_device.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 libmesh_documentation.h: $(top_srcdir)/include/base/libmesh_documentation.h
@@ -684,6 +712,9 @@ periodic_boundary_base.h: $(top_srcdir)/include/base/periodic_boundary_base.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 print_trace.h: $(top_srcdir)/include/base/print_trace.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+reduced_dof_map.h: $(top_srcdir)/include/base/reduced_dof_map.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 reference_counted_object.h: $(top_srcdir)/include/base/reference_counted_object.h
@@ -800,10 +831,10 @@ jump_error_estimator.h: $(top_srcdir)/include/error_estimation/jump_error_estima
 kelly_error_estimator.h: $(top_srcdir)/include/error_estimation/kelly_error_estimator.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
-smoothness_estimator.h: $(top_srcdir)/include/error_estimation/smoothness_estimator.h
+patch_recovery_error_estimator.h: $(top_srcdir)/include/error_estimation/patch_recovery_error_estimator.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
-patch_recovery_error_estimator.h: $(top_srcdir)/include/error_estimation/patch_recovery_error_estimator.h
+smoothness_estimator.h: $(top_srcdir)/include/error_estimation/smoothness_estimator.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 uniform_refinement_estimator.h: $(top_srcdir)/include/error_estimation/uniform_refinement_estimator.h
@@ -830,6 +861,12 @@ fe_interface.h: $(top_srcdir)/include/fe/fe_interface.h
 fe_interface_macros.h: $(top_srcdir)/include/fe/fe_interface_macros.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
+fe_lagrange_gll_shape.h: $(top_srcdir)/include/fe/fe_lagrange_gll_shape.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+fe_lagrange_gll_shape_1D.h: $(top_srcdir)/include/fe/fe_lagrange_gll_shape_1D.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
 fe_lagrange_shape_1D.h: $(top_srcdir)/include/fe/fe_lagrange_shape_1D.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
@@ -837,6 +874,9 @@ fe_macro.h: $(top_srcdir)/include/fe/fe_macro.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 fe_map.h: $(top_srcdir)/include/fe/fe_map.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+fe_reference_element_traits.h: $(top_srcdir)/include/fe/fe_reference_element_traits.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 fe_transformation_base.h: $(top_srcdir)/include/fe/fe_transformation_base.h
@@ -1028,6 +1068,9 @@ face_polygon.h: $(top_srcdir)/include/geom/face_polygon.h
 face_quad.h: $(top_srcdir)/include/geom/face_quad.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
+face_quad16.h: $(top_srcdir)/include/geom/face_quad16.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
 face_quad4.h: $(top_srcdir)/include/geom/face_quad4.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
@@ -1115,6 +1158,21 @@ point_neighbor_coupling.h: $(top_srcdir)/include/ghosting/point_neighbor_couplin
 sibling_coupling.h: $(top_srcdir)/include/ghosting/sibling_coupling.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
+kokkos_linalg_base.h: $(top_srcdir)/include/gpu/kokkos_linalg_base.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+kokkos_storage.h: $(top_srcdir)/include/gpu/kokkos_storage.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+kokkos_storage_policy.h: $(top_srcdir)/include/gpu/kokkos_storage_policy.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+kokkos_tensor_ops.h: $(top_srcdir)/include/gpu/kokkos_tensor_ops.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+kokkos_vector_ops.h: $(top_srcdir)/include/gpu/kokkos_vector_ops.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
 abaqus_io.h: $(top_srcdir)/include/mesh/abaqus_io.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
@@ -1182,9 +1240,6 @@ mesh_generation.h: $(top_srcdir)/include/mesh/mesh_generation.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 mesh_input.h: $(top_srcdir)/include/mesh/mesh_input.h
-	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
-
-mesh_inserter_iterator.h: $(top_srcdir)/include/mesh/mesh_inserter_iterator.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 mesh_modification.h: $(top_srcdir)/include/mesh/mesh_modification.h
@@ -1427,6 +1482,12 @@ preconditioner.h: $(top_srcdir)/include/numerics/preconditioner.h
 raw_accessor.h: $(top_srcdir)/include/numerics/raw_accessor.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
+reduced_sparse_matrix.h: $(top_srcdir)/include/numerics/reduced_sparse_matrix.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+reduced_vector.h: $(top_srcdir)/include/numerics/reduced_vector.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
 refinement_selector.h: $(top_srcdir)/include/numerics/refinement_selector.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
@@ -1505,6 +1566,9 @@ parallel.h: $(top_srcdir)/include/parallel/parallel.h
 parallel_algebra.h: $(top_srcdir)/include/parallel/parallel_algebra.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
+parallel_algorithms.h: $(top_srcdir)/include/parallel/parallel_algorithms.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
 parallel_bin_sorter.h: $(top_srcdir)/include/parallel/parallel_bin_sorter.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
@@ -1551,6 +1615,9 @@ threads_none.h: $(top_srcdir)/include/parallel/threads_none.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 threads_pthread.h: $(top_srcdir)/include/parallel/threads_pthread.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+threads_spin_mutex_forward.h: $(top_srcdir)/include/parallel/threads_spin_mutex_forward.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 threads_tbb.h: $(top_srcdir)/include/parallel/threads_tbb.h
@@ -1808,16 +1875,28 @@ optimization_solver.h: $(top_srcdir)/include/solvers/optimization_solver.h
 petsc_auto_fieldsplit.h: $(top_srcdir)/include/solvers/petsc_auto_fieldsplit.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
+petsc_constraint_elimination_reduction.h: $(top_srcdir)/include/solvers/petsc_constraint_elimination_reduction.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
 petsc_diff_solver.h: $(top_srcdir)/include/solvers/petsc_diff_solver.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 petsc_dm_wrapper.h: $(top_srcdir)/include/solvers/petsc_dm_wrapper.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
+petsc_identity_reduction.h: $(top_srcdir)/include/solvers/petsc_identity_reduction.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
 petsc_linear_solver.h: $(top_srcdir)/include/solvers/petsc_linear_solver.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 petsc_nonlinear_solver.h: $(top_srcdir)/include/solvers/petsc_nonlinear_solver.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+petsc_null_space.h: $(top_srcdir)/include/solvers/petsc_null_space.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+petsc_solve_reduction.h: $(top_srcdir)/include/solvers/petsc_solve_reduction.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 petscdmlibmesh.h: $(top_srcdir)/include/solvers/petscdmlibmesh.h
@@ -2021,6 +2100,9 @@ chunked_mapvector.h: $(top_srcdir)/include/utils/chunked_mapvector.h
 compare_types.h: $(top_srcdir)/include/utils/compare_types.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
+enforce_ieee754.h: $(top_srcdir)/include/utils/enforce_ieee754.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
 enum_to_string.h: $(top_srcdir)/include/utils/enum_to_string.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
@@ -2093,6 +2175,9 @@ pointer_to_pointer_iter.h: $(top_srcdir)/include/utils/pointer_to_pointer_iter.h
 pool_allocator.h: $(top_srcdir)/include/utils/pool_allocator.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
+restore_ieee754.h: $(top_srcdir)/include/utils/restore_ieee754.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
 restore_warnings.h: $(top_srcdir)/include/utils/restore_warnings.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
@@ -2103,6 +2188,9 @@ statistics.h: $(top_srcdir)/include/utils/statistics.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 string_to_enum.h: $(top_srcdir)/include/utils/string_to_enum.h
+	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
+
+thread_buffered_syncbuf.h: $(top_srcdir)/include/utils/thread_buffered_syncbuf.h
 	$(AM_V_GEN)rm -f $@ && $(LN_S) -f $< $@
 
 timestamp.h: $(top_srcdir)/include/utils/timestamp.h

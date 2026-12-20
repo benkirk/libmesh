@@ -9,6 +9,7 @@
 #include <libmesh/replicated_mesh.h>
 #include <libmesh/enum_norm_type.h>
 #include <libmesh/enum_to_string.h>
+#include <libmesh/cell_c0polyhedron.h>
 
 #include <libmesh/abaqus_io.h>
 #include <libmesh/dyna_io.h>
@@ -16,11 +17,16 @@
 #include <libmesh/gmsh_io.h>
 #include <libmesh/nemesis_io.h>
 #include <libmesh/stl_io.h>
+#include <libmesh/ucd_io.h>
 #include <libmesh/vtk_io.h>
 #include <libmesh/tetgen_io.h>
 
 #include "test_comm.h"
 #include "libmesh_cppunit.h"
+
+#ifdef LIBMESH_HAVE_GZSTREAM
+# include "gzstream.h"
+#endif
 
 #include <regex>
 
@@ -104,6 +110,9 @@ public:
 #ifdef LIBMESH_HAVE_VTK
   CPPUNIT_TEST( testVTKPreserveElemIds );
   CPPUNIT_TEST( testVTKPreserveSubdomainIds );
+  CPPUNIT_TEST( testVTKReadPolyhedra );
+  CPPUNIT_TEST( testVTKReadPolyhedraSerial );
+  CPPUNIT_TEST( testVTKReadNotAnXMLFile );
 #endif
 
 #ifdef LIBMESH_HAVE_EXODUS_API
@@ -111,7 +120,10 @@ public:
   CPPUNIT_TEST( testExodusCopyElementSolutionDistributed );
   CPPUNIT_TEST( testExodusCopyNodalSolutionReplicated );
   CPPUNIT_TEST( testExodusCopyElementSolutionReplicated );
+  CPPUNIT_TEST( testExodusCopyHighOrderElementSolution );
   CPPUNIT_TEST( testExodusReadHeader );
+  CPPUNIT_TEST( testExodusSetNodeUniqueIdsFromMaps );
+  CPPUNIT_TEST( testExodusSetElemUniqueIdsFromMaps );
 #if LIBMESH_DIM > 2
   CPPUNIT_TEST( testExodusIGASidesets );
   CPPUNIT_TEST( testLowOrderEdgeBlocks );
@@ -202,6 +214,11 @@ public:
 #if LIBMESH_DIM > 2
   CPPUNIT_TEST( testGoodSTL );
   CPPUNIT_TEST( testGoodSTLBinary );
+#ifdef LIBMESH_HAVE_GZSTREAM
+  CPPUNIT_TEST( testGoodSTLGzipped );
+#endif
+
+  CPPUNIT_TEST( testUCDWriteNodalData );
 
   CPPUNIT_TEST( testGmshBCIDOverlap );
 
@@ -329,10 +346,253 @@ public:
       }
     }
   }
+
+  // Shared checks for a mesh that should contain exactly the hexagonal
+  // prism polyhedron (12 vertices, 8 faces -- two hexagons and six
+  // quads) written to meshes/hex_prism_polyhedron.{pvtu,_0.vtu}.
+  void checkHexPrismPolyhedron (MeshBase & mesh)
+  {
+    CPPUNIT_ASSERT_EQUAL(dof_id_type(1), mesh.n_elem());
+
+    // The element may live on a single processor when the mesh is
+    // distributed, so guard the checks accordingly.
+    const Elem * elem = mesh.query_elem_ptr(0);
+    bool found_elem = elem;
+    mesh.comm().max(found_elem);
+    CPPUNIT_ASSERT(found_elem);
+
+    if (!elem)
+      return;
+
+    CPPUNIT_ASSERT_EQUAL(C0POLYHEDRON, elem->type());
+    CPPUNIT_ASSERT_EQUAL(12u, elem->n_vertices());
+    CPPUNIT_ASSERT_EQUAL(8u, elem->n_sides());
+
+    // The file has no libmesh_node_id array, so libMesh node ids match
+    // the VTK point ordering, i.e. the coordinates we wrote out.
+    LIBMESH_ASSERT_FP_EQUAL(6.0, elem->volume(), TOLERANCE);
+
+    // Collect the faces (as node-id sets) and compare against the faces
+    // that were written to the file, independent of any reordering the
+    // C0Polyhedron may do to its sides.
+    std::set<std::set<dof_id_type>> faces;
+    for (auto s : elem->side_index_range())
+      {
+        std::set<dof_id_type> face;
+        for (const auto n : elem->nodes_on_side(s))
+          face.insert(elem->node_id(n));
+        faces.insert(std::move(face));
+      }
+
+    const std::set<std::set<dof_id_type>> expected_faces =
+      { {0, 1, 2, 3, 4, 5},
+        {0, 1, 7, 6},
+        {1, 2, 8, 7},
+        {2, 3, 9, 8},
+        {3, 4, 10, 9},
+        {4, 5, 11, 10},
+        {5, 0, 6, 11},
+        {6, 7, 8, 9, 10, 11} };
+
+    CPPUNIT_ASSERT(faces == expected_faces);
+  }
+
+  void testVTKReadPolyhedra ()
+  {
+    LOG_UNIT_TEST;
+
+    // This .pvtu (+ piece) file contains a single VTK_POLYHEDRON cell.
+    // VTKIO::read() sniffs the file's actual root element to tell a
+    // parallel PUnstructuredGrid (.pvtu) descriptor from a plain serial
+    // UnstructuredGrid (.vtu) file and uses the matching reader class --
+    // see testVTKReadPolyhedraSerial below for the latter.
+    Mesh mesh(*TestCommWorld);
+    // Without this, prepare_for_use()'s default renumbering can reassign
+    // node ids (by local element-traversal order rather than preserving
+    // the ids we read), which would invalidate the "ids match VTK point
+    // ordering" assumption checkHexPrismPolyhedron() relies on.
+    mesh.allow_renumbering(false);
+    mesh.read("meshes/hex_prism_polyhedron.pvtu");
+    mesh.prepare_for_use();
+
+    checkHexPrismPolyhedron(mesh);
+  }
+
+  // The same polyhedron, read directly from the underlying serial
+  // UnstructuredGrid piece file rather than its .pvtu descriptor.  This
+  // is a perfectly valid, common thing to hand a mesh reader -- many
+  // external tools write only this form, with no parallel wrapper -- but
+  // VTKIO::read() briefly lost the ability to read it at all: a Jan 2024
+  // change to add .pvtu support replaced the serial reader class instead
+  // of adding the parallel one alongside it, silently regressing plain
+  // .vtu files to fail (which is what caused this CI failure in the
+  // first place).  This is the regression test for that.
+  void testVTKReadPolyhedraSerial ()
+  {
+    LOG_UNIT_TEST;
+
+    Mesh mesh(*TestCommWorld);
+    mesh.allow_renumbering(false);
+    mesh.read("meshes/hex_prism_polyhedron_0.vtu");
+    mesh.prepare_for_use();
+
+    checkHexPrismPolyhedron(mesh);
+  }
+
+  // A file that isn't a VTK XML file at all (wrong format entirely, or a
+  // corrupted/truncated download) should be rejected clearly rather than
+  // being handed to vtkXMLFileReadTester/the VTK XML readers and failing
+  // in some less legible way.  We reuse an existing, unrelated mesh
+  // fixture here rather than adding a new one; any non-VTK-XML file
+  // demonstrates this code path.
+  //
+  // We construct VTKIO directly here rather than going through
+  // mesh.read(), which would dispatch via NameBasedIO's rank-0-reads/
+  // then-broadcast pattern: throwing out of that on rank 0 before the
+  // broadcast would leave every other rank blocked on a broadcast that
+  // never arrives. Every rank hits this same, rank-independent error
+  // when calling VTKIO::read() directly, so there's no such hazard here.
+  void testVTKReadNotAnXMLFile ()
+  {
+    LOG_UNIT_TEST;
+
+#ifdef LIBMESH_ENABLE_EXCEPTIONS
+    Mesh mesh(*TestCommWorld);
+    VTKIO vtk(mesh);
+    CPPUNIT_ASSERT_THROW_MESSAGE
+      ("Non-VTK-XML file not detected",
+       vtk.read("meshes/circle.msh"),
+       libMesh::LogicError);
+#endif
+  }
 #endif // LIBMESH_HAVE_VTK
 
 
 #ifdef LIBMESH_HAVE_EXODUS_API
+
+  void testExodusSetNodeUniqueIdsFromMaps_implementation(
+    bool set_unique_ids,
+    const std::vector<unique_id_type> & expected_unique_ids)
+  {
+    // This test requires that libmesh is compiled with unique_ids enabled
+#ifdef LIBMESH_ENABLE_UNIQUE_ID
+    {
+      ReplicatedMesh mesh(*TestCommWorld);
+      ExodusII_IO exii(mesh);
+
+      // Set Node/Elem unique ids based on the node/elem_num_map
+      exii.set_unique_ids_from_maps(set_unique_ids);
+
+      // Read the mesh
+      exii.read("meshes/nontrivial_node_num_map.exo");
+
+      // Verify the results.
+      for (auto i : index_range(expected_unique_ids))
+        {
+          // Debugging:
+          // libMesh::out << "unique_id for node " << i
+          //              << " = " << mesh.node_ptr(i)->unique_id()
+          //              << std::endl;
+
+          CPPUNIT_ASSERT_EQUAL(mesh.node_ptr(i)->unique_id(), expected_unique_ids[i]);
+        }
+    }
+#else
+    // Prevent compiler warnings about unused variables when
+    // unique_ids are not enabled.
+    libmesh_ignore(set_unique_ids, expected_unique_ids);
+#endif // LIBMESH_ENABLE_UNIQUE_ID
+  } // end testExodusSetNodeUniqueIdsFromMaps_implementation()
+
+
+
+  void testExodusSetNodeUniqueIdsFromMaps()
+  {
+    LOG_UNIT_TEST;
+
+    // node_num_map =    1,   3, 9,    8,   2,   5,    7,    6,    4
+    // The input is a (zero-based) version of the node_num_map as it
+    // exists in the file.
+    this->testExodusSetNodeUniqueIdsFromMaps_implementation(
+      /*set_unique_ids=*/true,
+      /*expected_unique_ids=*/{0, 2, 8, 7, 1, 4, 6, 5, 3});
+
+    // The input is the (zero-based) _position_ of the (one-based) id
+    // "i" in the node_num_map, as it exists in the file. For example,
+    // zero-based Node id 3 corresponds to one-based Node id 4, which
+    // appears in (zero-based) position 8 in the node_num_map, hence:
+    // 3 -> 8, etc.
+    this->testExodusSetNodeUniqueIdsFromMaps_implementation(
+      /*set_unique_ids=*/false,
+      /*expected_unique_ids=*/{0, 4, 1, 8, 5, 7, 6, 3, 2});
+  }
+
+  void testExodusSetElemUniqueIdsFromMaps_implementation(
+    bool set_unique_ids,
+    const std::vector<unique_id_type> & expected_unique_ids)
+  {
+    // This test requires that libmesh is compiled with unique_ids enabled
+#ifdef LIBMESH_ENABLE_UNIQUE_ID
+    {
+      ReplicatedMesh mesh(*TestCommWorld);
+      ExodusII_IO exii(mesh);
+
+      // Set Node/Elem unique ids based on the node/elem_num_map
+      exii.set_unique_ids_from_maps(set_unique_ids);
+
+      // Read the mesh
+      exii.read("meshes/nontrivial_elem_num_map.exo");
+
+      // Verify the results.
+      auto expected_it = expected_unique_ids.begin();
+      for (const auto & elem : mesh.element_ptr_range())
+        {
+          // Debugging:
+          // libMesh::out << "unique_id for Elem " << elem->id()
+          //              << " = " << elem->unique_id()
+          //              << std::endl;
+
+          CPPUNIT_ASSERT_EQUAL(elem->unique_id(), *expected_it++);
+        }
+    }
+#else
+    // Prevent compiler warnings about unused variables when
+    // unique_ids are not enabled.
+    libmesh_ignore(set_unique_ids, expected_unique_ids);
+#endif // LIBMESH_ENABLE_UNIQUE_ID
+  }
+
+  void testExodusSetElemUniqueIdsFromMaps()
+  {
+    LOG_UNIT_TEST;
+
+    // The mesh used in this test has a non-trivial elem_num_map with
+    // a non-contiguous numbering that has a "gap" at the beginning
+    // and is also missing "16":
+    // elem_num_map = 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    //    27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+    //    45, 46 ;
+    {
+      // When we assign (zero-based) elem_num_map entries as unique_ids, the
+      // unique_ids are just a zero-based version of the entries above.
+      std::vector<unique_id_type> expected_unique_ids = {
+        10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45};
+      this->testExodusSetElemUniqueIdsFromMaps_implementation(
+        /*set_unique_ids=*/true, expected_unique_ids);
+    }
+
+    {
+      // When libmesh assigns unique_ids, all the Nodes (50) are
+      // numbered first, so the first Elem is assigned a unique_id of
+      // 50 and the rest are sequential from there.
+      std::vector<unique_id_type> expected_unique_ids(/*size=*/35);
+      std::iota(expected_unique_ids.begin(), expected_unique_ids.end(), /*start=*/50);
+      this->testExodusSetElemUniqueIdsFromMaps_implementation(
+        /*set_unique_ids=*/false, expected_unique_ids);
+    }
+  }
+
   void testExodusReadHeader ()
   {
     LOG_UNIT_TEST;
@@ -527,12 +787,12 @@ public:
 
     {
       MeshType mesh(*TestCommWorld);
+      mesh.allow_renumbering(false);
       IOType meshinput(mesh);
 
       // Avoid getting Nemesis solution values mixed up
       if (meshinput.is_parallel_format())
         {
-          mesh.allow_renumbering(false);
           mesh.skip_noncritical_partitioning(true);
         }
 
@@ -596,6 +856,8 @@ public:
       EquationSystems es(mesh);
       System &sys = es.add_system<System> ("SimpleSystem");
       sys.add_variable("e", CONSTANT, MONOMIAL);
+      sys.add_variable("e_no_p", FEType(CONSTANT, MONOMIAL).set_p_refinement(false));
+      sys.add_variable("e_xyz", FEType(CONSTANT, XYZ));
 
       MeshTools::Generation::build_square (mesh,
                                            3, 3,
@@ -616,18 +878,20 @@ public:
 
     {
       MeshType mesh(*TestCommWorld);
+      mesh.allow_renumbering(false);
       IOType meshinput(mesh);
 
       // Avoid getting Nemesis solution values mixed up
       if (meshinput.is_parallel_format())
         {
-          mesh.allow_renumbering(false);
           mesh.skip_noncritical_partitioning(true);
         }
 
       EquationSystems es(mesh);
       System &sys = es.add_system<System> ("SimpleSystem");
       sys.add_variable("teste", CONSTANT, MONOMIAL);
+      sys.add_variable("teste_no_p", FEType(CONSTANT, MONOMIAL).set_p_refinement(false));
+      sys.add_variable("teste_xyz", FEType(CONSTANT, XYZ));
 
       if (mesh.processor_id() == 0 || meshinput.is_parallel_format())
         meshinput.read(filename);
@@ -641,6 +905,93 @@ public:
       //
       // With complex numbers, we'll only bother reading the real
       // part.
+#ifdef LIBMESH_USE_COMPLEX_NUMBERS
+      meshinput.copy_elemental_solution(sys, "teste", "r_e");
+      meshinput.copy_elemental_solution(sys, "teste_no_p", "r_e_no_p");
+      meshinput.copy_elemental_solution(sys, "teste_xyz", "r_e_xyz");
+#else
+      meshinput.copy_elemental_solution(sys, "teste", "e");
+      meshinput.copy_elemental_solution(sys, "teste_no_p", "e_no_p");
+      meshinput.copy_elemental_solution(sys, "teste_xyz", "e_xyz");
+#endif
+
+      // Exodus only handles double precision
+      Real exotol = std::max(TOLERANCE*TOLERANCE, Real(1e-12));
+
+      for (Real x = Real(1.L/6.L); x < 1; x += Real(1.L/3.L))
+        for (Real y = Real(1.L/6.L); y < 1; y += Real(1.L/3.L))
+          {
+            Point p(x,y);
+            LIBMESH_ASSERT_NUMBERS_EQUAL
+              (sys.point_value(0,p), 6*x+60*y, exotol);
+            LIBMESH_ASSERT_NUMBERS_EQUAL
+              (sys.point_value(1,p), 6*x+60*y, exotol);
+            LIBMESH_ASSERT_NUMBERS_EQUAL
+              (sys.point_value(2,p), 6*x+60*y, exotol);
+          }
+    }
+  }
+
+
+  void testExodusCopyElementSolutionReplicated ()
+  { LOG_UNIT_TEST; testCopyElementSolutionImpl<ReplicatedMesh,ExodusII_IO>("repl_with_elem_soln.e"); }
+
+  void testExodusCopyElementSolutionDistributed ()
+  { LOG_UNIT_TEST; testCopyElementSolutionImpl<DistributedMesh,ExodusII_IO>("dist_with_elem_soln.e"); }
+
+
+  // Tests that a FIRST order discontinuous MONOMIAL variable can be
+  // written as elemental Exodus data (via the opt-in
+  // write_discontinuous_elemental_data()) and read back.  Since
+  // six_x_plus_sixty_y is linear and the mesh elements are uniform
+  // squares, the exact quadrature average over each element equals
+  // the function's value at that element's centroid, so we can reuse
+  // the centroid-evaluation check from testCopyElementSolutionImpl
+  // without needing to hand-compute the expected quadrature average.
+  void testExodusCopyHighOrderElementSolution ()
+  {
+    LOG_UNIT_TEST;
+
+    const std::string filename("repl_with_high_order_elem_soln.e");
+
+    {
+      ReplicatedMesh mesh(*TestCommWorld);
+
+      EquationSystems es(mesh);
+      System &sys = es.add_system<System> ("SimpleSystem");
+      sys.add_variable("e", FIRST, MONOMIAL);
+
+      MeshTools::Generation::build_square (mesh,
+                                           3, 3,
+                                           0., 1., 0., 1.);
+
+      es.init();
+      sys.project_solution(six_x_plus_sixty_y, nullptr, es.parameters);
+
+      ExodusII_IO meshinput(mesh);
+      meshinput.write_discontinuous_elemental_data(true);
+
+      std::set<std::string> sys_list;
+      meshinput.write_equation_systems(filename, es, &sys_list);
+      meshinput.write_element_data(es);
+    }
+
+    {
+      ReplicatedMesh mesh(*TestCommWorld);
+      mesh.allow_renumbering(false);
+      ExodusII_IO meshinput(mesh);
+
+      EquationSystems es(mesh);
+      System &sys = es.add_system<System> ("SimpleSystem");
+      sys.add_variable("teste", CONSTANT, MONOMIAL);
+
+      if (mesh.processor_id() == 0)
+        meshinput.read(filename);
+      MeshCommunication().broadcast(mesh);
+      mesh.prepare_for_use();
+
+      es.init();
+
 #ifdef LIBMESH_USE_COMPLEX_NUMBERS
       meshinput.copy_elemental_solution(sys, "teste", "r_e");
 #else
@@ -660,12 +1011,6 @@ public:
     }
   }
 
-
-  void testExodusCopyElementSolutionReplicated ()
-  { LOG_UNIT_TEST; testCopyElementSolutionImpl<ReplicatedMesh,ExodusII_IO>("repl_with_elem_soln.e"); }
-
-  void testExodusCopyElementSolutionDistributed ()
-  { LOG_UNIT_TEST; testCopyElementSolutionImpl<DistributedMesh,ExodusII_IO>("dist_with_elem_soln.e"); }
 
 #if defined(LIBMESH_HAVE_NEMESIS_API)
   void testNemesisCopyElementSolutionReplicated ()
@@ -705,6 +1050,7 @@ public:
     // file(s) were written properly.
     {
       MeshType mesh(*TestCommWorld);
+      mesh.allow_renumbering(false);
       EquationSystems es(mesh);
       auto & sys = es.add_system<System>("SimpleSystem");
       sys.add_variable("teste", CONSTANT, MONOMIAL);
@@ -749,12 +1095,18 @@ public:
       MeshType mesh(*TestCommWorld);
 
       EquationSystems es(mesh);
-      System & sys = es.add_system<System> ("SimpleSystem");
-      auto e_var = sys.add_variable("e", CONSTANT, MONOMIAL_VEC);
 
+      // We need a mesh.spatial_dimension() *before* adding a
+      // vector-valued variable, so add_variable() can figure out how
+      // many components it needs.
       MeshTools::Generation::build_square (mesh,
                                            3, 3,
                                            0., 1., 0., 1.);
+
+      System & sys = es.add_system<System> ("SimpleSystem");
+      auto e_var = sys.add_variable("e", CONSTANT, MONOMIAL_VEC);
+      auto e_no_p_var = sys.add_variable("e_no_p",
+                                         FEType(CONSTANT, MONOMIAL_VEC).set_p_refinement(false));
 
       es.init();
 
@@ -778,6 +1130,10 @@ public:
           elem->dof_number(sys.number(), e_var, 0), six_x_plus_sixty_y(p, params, "", ""));
         sys.current_local_solution->set(
           elem->dof_number(sys.number(), e_var, 1), sin_x_plus_cos_y(p, params, "", ""));
+        sys.current_local_solution->set(
+          elem->dof_number(sys.number(), e_no_p_var, 0), six_x_plus_sixty_y(p, params, "", ""));
+        sys.current_local_solution->set(
+          elem->dof_number(sys.number(), e_no_p_var, 1), sin_x_plus_cos_y(p, params, "", ""));
       }
 
       // After setting values, we need to assemble
@@ -795,12 +1151,12 @@ public:
 
     {
       MeshType mesh(*TestCommWorld);
+      mesh.allow_renumbering(false);
       IOType meshinput(mesh);
 
       // Avoid getting Nemesis solution values mixed up
       if (meshinput.is_parallel_format())
         {
-          mesh.allow_renumbering(false);
           mesh.skip_noncritical_partitioning(true);
         }
 
@@ -810,8 +1166,10 @@ public:
       // We have to read the CONSTANT MONOMIAL_VEC var "e" into separate CONSTANT MONOMIAL vars
       // "e_x" and "e_y" because 'copy_elemental_solution()' currently doesn't support vectors.
       // Again, this isn't a test for reading/copying an elemental vector solution, only writing.
-      sys.add_variable("teste_x", CONSTANT, MONOMIAL);
-      sys.add_variable("teste_y", CONSTANT, MONOMIAL);
+      sys.add_variable("teste_x", FEType(CONSTANT, MONOMIAL).set_p_refinement(false));
+      sys.add_variable("teste_y", FEType(CONSTANT, MONOMIAL).set_p_refinement(false));
+      sys.add_variable("teste_no_p_x", FEType(CONSTANT, MONOMIAL).set_p_refinement(false));
+      sys.add_variable("teste_no_p_y", FEType(CONSTANT, MONOMIAL).set_p_refinement(false));
 
       if (mesh.processor_id() == 0 || meshinput.is_parallel_format())
         meshinput.read(filename);
@@ -824,6 +1182,8 @@ public:
       // Read the solution e_x and e_y into variable teste_x and teste_y, respectively.
       meshinput.copy_elemental_solution(sys, "teste_x", "e_x");
       meshinput.copy_elemental_solution(sys, "teste_y", "e_y");
+      meshinput.copy_elemental_solution(sys, "teste_no_p_x", "e_no_p_x");
+      meshinput.copy_elemental_solution(sys, "teste_no_p_y", "e_no_p_y");
 
       // Exodus only handles double precision
       Real exotol = std::max(TOLERANCE*TOLERANCE, Real(1e-12));
@@ -836,6 +1196,10 @@ public:
               (sys.point_value(0,p), 6*x+60*y, exotol);
             LIBMESH_ASSERT_NUMBERS_EQUAL
               (sys.point_value(1,p), sin(x)+cos(y), exotol);
+            LIBMESH_ASSERT_NUMBERS_EQUAL
+              (sys.point_value(2,p), 6*x+60*y, exotol);
+            LIBMESH_ASSERT_NUMBERS_EQUAL
+              (sys.point_value(3,p), sin(x)+cos(y), exotol);
           }
     }
   }
@@ -859,6 +1223,10 @@ public:
   {
     LOG_UNIT_TEST;
 
+    const Real scalar_value = 42.;
+    const Real xyz_value = 84.;
+    const std::vector<Real> vector_values = {10., 20., 30.};
+
     // first scope: write file
     {
       Mesh mesh(*TestCommWorld);
@@ -866,6 +1234,12 @@ public:
       EquationSystems es(mesh);
       System & sys = es.add_system<System> ("SimpleSystem");
       sys.add_variable("u", FIRST, L2_LAGRANGE);
+      const auto c_var =
+        sys.add_variable("c", FEType(CONSTANT, MONOMIAL).set_p_refinement(false));
+      const auto xyz_var =
+        sys.add_variable("xyz", FEType(CONSTANT, XYZ));
+      const auto vec_var =
+        sys.add_variable("vec", FEType(CONSTANT, MONOMIAL_VEC).set_p_refinement(false));
 
       MeshTools::Generation::build_cube
         (mesh, 2, 2, 2, 0., 1., 0., 1., 0., 1., HEX8);
@@ -880,6 +1254,14 @@ public:
           dof_map.dof_indices(elem, dof_indices, /*var_id=*/0);
           for (unsigned int i=0; i<dof_indices.size(); ++i)
             sys.solution->set(dof_indices[i], i);
+
+          sys.solution->set(elem->dof_number(sys.number(), c_var, 0), scalar_value);
+          sys.solution->set(elem->dof_number(sys.number(), xyz_var, 0), xyz_value);
+          for (auto comp : index_range(vector_values))
+            sys.solution->set(elem->dof_number(sys.number(),
+                                               vec_var,
+                                               cast_int<unsigned int>(comp)),
+                              vector_values[comp]);
         }
       sys.solution->close();
 
@@ -903,16 +1285,24 @@ public:
         {"u_elem_corner_0",
          "u_elem_corner_1",
          "u_elem_corner_2",
-         "u_elem_corner_3"};
-      std::vector<Real> expected_values = {0., 1., 2., 3.};
+         "u_elem_corner_3",
+         "c",
+         "xyz",
+         "vec_x",
+         "vec_y",
+         "vec_z"};
+      std::vector<Real> expected_values =
+        {0., 1., 2., 3.,
+         scalar_value, xyz_value, vector_values[0], vector_values[1], vector_values[2]};
 
       // copy_elemental_solution currently requires ReplicatedMesh
       ReplicatedMesh mesh(*TestCommWorld);
+      mesh.allow_renumbering(false);
 
       EquationSystems es(mesh);
       System & sys = es.add_system<System> ("SimpleSystem");
       for (auto i : index_range(file_var_names))
-        sys.add_variable(file_var_names[i], CONSTANT, MONOMIAL);
+        sys.add_variable(file_var_names[i], FEType(CONSTANT, MONOMIAL).set_p_refinement(false));
 
       ExodusII_IO exii(mesh);
 
@@ -1057,7 +1447,6 @@ public:
     {
       Mesh mesh(*TestCommWorld);
       mesh.allow_renumbering(false);
-
       ExodusII_IO exii(mesh);
 
       if (mesh.processor_id() == 0)
@@ -1615,6 +2004,77 @@ public:
 
     CPPUNIT_ASSERT_EQUAL(mesh.n_elem(), dof_id_type(426));
     CPPUNIT_ASSERT_EQUAL(mesh.n_nodes(), dof_id_type(215));
+  }
+
+#ifdef LIBMESH_HAVE_GZSTREAM
+  void testSTLGzipped (const std::string & basename,
+                       dof_id_type n_elem,
+                       dof_id_type n_nodes)
+  {
+    Mesh mesh(*TestCommWorld);
+
+    STLIO stl_io(mesh);
+
+    if (mesh.processor_id() == 0)
+      {
+        const std::string gz_name = basename + "_test.stl.gz";
+        {
+          std::ifstream in("meshes/" + basename + ".stl", std::ios::binary);
+          ogzstream out(gz_name.c_str());
+          out << in.rdbuf();
+        }
+        stl_io.read(gz_name);
+      }
+    MeshCommunication().broadcast(mesh);
+
+    CPPUNIT_ASSERT_EQUAL(mesh.n_elem(), n_elem);
+    CPPUNIT_ASSERT_EQUAL(mesh.n_nodes(), n_nodes);
+  }
+
+  void testGoodSTLGzipped ()
+  {
+    LOG_UNIT_TEST;
+
+    // Gzipped copies of the ASCII and the binary test files
+    testSTLGzipped("Cluster_34", 40, 60);
+    testSTLGzipped("engraving", 426, 215);
+  }
+#endif
+
+  void testUCDWriteNodalData ()
+  {
+    LOG_UNIT_TEST;
+
+    ReplicatedMesh mesh(*TestCommWorld);
+    MeshTools::Generation::build_cube(mesh, 1, 1, 1, 0., 1., 0., 1., 0., 1., HEX8);
+
+    std::vector<Number> soln(mesh.n_nodes());
+    for (auto i : index_range(soln))
+      soln[i] = i;
+
+    UCDIO(mesh).write_nodal_data("ucd_nodal_data.inp", soln, {"u"});
+
+    if (mesh.processor_id() != 0)
+      return;
+
+    // After the comments come a header line, one line per node, one
+    // line per element, two lines describing the variable, and then
+    // one line of nodal data per node.
+    std::ifstream in("ucd_nodal_data.inp");
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(in, line);)
+      if (!line.empty() && line[0] != '#')
+        lines.push_back(line);
+
+    const std::size_t n_nodes = mesh.n_nodes();
+    const std::size_t first_data_line = 1 + n_nodes + mesh.n_elem() + 2;
+    CPPUNIT_ASSERT_EQUAL(first_data_line + n_nodes, lines.size());
+
+    // UCD node numbers are 1-based, so the last line is for node n_nodes
+    std::istringstream last_line(lines.back());
+    std::size_t node_num = 0;
+    last_line >> node_num;
+    CPPUNIT_ASSERT_EQUAL(n_nodes, node_num);
   }
 
   void testTetgenIO ()

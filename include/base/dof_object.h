@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -180,15 +180,6 @@ public:
    * \returns The globally \p unique_id for this \p DofObject
    */
   unique_id_type unique_id () const;
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  /**
-   * \returns The globally \p unique_id for this \p DofObject as a
-   * writable reference.  Deprecated; use the API taking an input
-   * instead.
-   */
-  unique_id_type & set_unique_id ();
-#endif // LIBMESH_ENABLE_DEPRECATED
 
   /**
    * Sets the \p unique_id for this \p DofObject
@@ -479,18 +470,18 @@ public:
   /**
    * An invalid \p id to distinguish an uninitialized \p DofObject
    */
-  static const dof_id_type invalid_id = static_cast<dof_id_type>(-1);
+  static constexpr dof_id_type invalid_id = static_cast<dof_id_type>(-1);
 
   /**
    * An invalid \p unique_id to distinguish an uninitialized \p DofObject
    */
-  static const unique_id_type invalid_unique_id = static_cast<unique_id_type>(-1);
+  static constexpr unique_id_type invalid_unique_id = static_cast<unique_id_type>(-1);
 
   /**
    * An invalid \p processor_id to distinguish DoFs that have
    * not been assigned to a processor.
    */
-  static const processor_id_type invalid_processor_id = static_cast<processor_id_type>(-1);
+  static constexpr processor_id_type invalid_processor_id = static_cast<processor_id_type>(-1);
 
   /**
    * If we pack our indices into an buffer for communications, how
@@ -687,9 +678,23 @@ private:
    *
    * It is hoped that by setting this to a power of two, an optimizing compiler
    * will recognize later that  #/ncv_magic is simply a bitshift
+   *
+   * I want ncv_magic to be low enough so we can still do some testing
+   * with multiphysics and 16-bit DoF indices occasionally, but high
+   * enough that we don't fail with only a few hundred components
+   * (e.g. a p=6 L2_HIERARCIC Hex has 7^3 and already exceeds 2^8).
+   *
+   * Let's make it what our indices can store to the 3/8 power.  That
+   * leaves 5/8 for n_vars.  On a 32-bit build this lets us have
+   * n_vars up to 2^20 (good for 1M variables, passing our 100K unit
+   * test) and n_comp up to 2^12 (good for 16^3 components, so we can
+   * go up to p=15 even on an L2_HIERARCHIC hex).
+   *
+   * For a 64-bit build we instead get 2^40 and 2^24, 1T vars and
+   * p=30, which should be enough for anybody.
    */
-  static const index_t ncv_magic = 256; // = 2^8, in case we want to manually bitshift
-  static const index_t ncv_magic_exp = 8; // Let's manually bitshift
+  static constexpr index_t ncv_magic_exp = sizeof(index_t)*3;       // To manually bitshift
+  static constexpr index_t ncv_magic = index_t(1) << ncv_magic_exp; // = 2^exp, for bitshifts
 
   /**
    * The starting index for system \p s.
@@ -853,21 +858,6 @@ unique_id_type DofObject::unique_id () const
 
 
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-inline
-unique_id_type & DofObject::set_unique_id ()
-{
-#ifdef LIBMESH_ENABLE_UNIQUE_ID
-  libmesh_deprecated();
-  return _unique_id;
-#else
-  libmesh_not_implemented();
-#endif
-}
-#endif // LIBMESH_ENABLE_DEPRECATED
-
-
-
 inline
 void DofObject::set_unique_id (unique_id_type new_id)
 {
@@ -975,7 +965,7 @@ unsigned int DofObject::n_vars(const unsigned int s,
   libmesh_assert_less ((start_idx_sys + 2*vg), _idx_buf.size());
 
   return (cast_int<unsigned int>
-          (_idx_buf[start_idx_sys + 2*vg]) >> ncv_magic_exp);
+          (_idx_buf[start_idx_sys + 2*vg] >> ncv_magic_exp));
 }
 
 

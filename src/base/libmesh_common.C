@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -91,12 +91,13 @@ void report_error(const char * file, int line, const char * date, const char * t
     }
   reporting_error = true;
 
+  libMesh::MacroFunctions::here(file, line, date, time, os);
+
   if (libMesh::global_n_processors() == 1 ||
       libMesh::on_command_line("--print-trace"))
     libMesh::print_trace(os);
   else
     libMesh::write_traceout();
-  libMesh::MacroFunctions::here(file, line, date, time, os);
 
   reporting_error = false;
 }

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -56,6 +56,13 @@ DiffSolver::DiffSolver (sys_type & s) :
 std::unique_ptr<DiffSolver> DiffSolver::build (sys_type & s)
 {
   return std::make_unique<NewtonSolver>(s);
+}
+
+
+
+void DiffSolver::attach_preconditioner(Preconditioner<Number> *)
+{
+  libmesh_not_implemented_msg("This DiffSolver does not support a user preconditioner");
 }
 
 

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -20,6 +20,7 @@
 #include "libmesh/exodusII_io.h"
 
 #include "libmesh/boundary_info.h"
+#include "libmesh/cell_c0polyhedron.h"
 #include "libmesh/dof_map.h"
 #include "libmesh/dyna_io.h"  // ElementDefinition for BEX
 #include "libmesh/enum_elem_type.h"
@@ -27,6 +28,7 @@
 #include "libmesh/enum_to_string.h"
 #include "libmesh/equation_systems.h"
 #include "libmesh/exodusII_io_helper.h"
+#include "libmesh/face_c0polygon.h"
 #include "libmesh/fpe_disabler.h"
 #include "libmesh/int_range.h"
 #include "libmesh/libmesh_logging.h"
@@ -72,40 +74,62 @@ namespace
   }
 
 #ifdef LIBMESH_USE_COMPLEX_NUMBERS
+  enum class SolutionOrdering
+  {
+    variable_major,
+    geometry_major
+  };
+
+  std::size_t ordered_solution_index (const std::size_t var,
+                                      const std::size_t geometry_index,
+                                      const std::size_t num_vars,
+                                      const std::size_t num_geometric_entries,
+                                      const SolutionOrdering ordering)
+  {
+    if (ordering == SolutionOrdering::variable_major)
+      return var * num_geometric_entries + geometry_index;
+    else
+      return geometry_index * num_vars + var;
+  }
+
   std::vector<Real>
   complex_soln_components (const std::vector<Number> & soln,
-                           const unsigned int num_vars,
-                           const bool write_complex_abs)
+                           const std::size_t num_vars,
+                           const bool write_complex_abs,
+                           const SolutionOrdering source_ordering,
+                           const SolutionOrdering destination_ordering)
   {
-    unsigned int num_values = soln.size();
-    unsigned int num_elems = num_values / num_vars;
+    const std::size_t num_values = soln.size();
+    libmesh_assert_greater(num_vars, 0);
+    libmesh_assert_equal_to(num_values % num_vars, 0);
+    const std::size_t num_geometric_entries = num_values / num_vars;
 
     // This will contain the real and imaginary parts and the magnitude
     // of the values in soln
-    int nco = write_complex_abs ? 3 : 2;
+    const std::size_t nco = write_complex_abs ? 3 : 2;
+    const std::size_t num_complex_vars = nco * num_vars;
     std::vector<Real> complex_soln(nco * num_values);
 
-    for (unsigned i=0; i<num_vars; ++i)
-      {
-        for (unsigned int j=0; j<num_elems; ++j)
-          {
-            Number value = soln[i*num_vars + j];
-            complex_soln[nco*i*num_elems + j] = value.real();
-          }
-        for (unsigned int j=0; j<num_elems; ++j)
-          {
-            Number value = soln[i*num_vars + j];
-            complex_soln[nco*i*num_elems + num_elems + j] = value.imag();
-          }
-        if (write_complex_abs)
-          {
-            for (unsigned int j=0; j<num_elems; ++j)
-              {
-                Number value = soln[i*num_vars + j];
-                complex_soln[3*i*num_elems + 2*num_elems + j] = std::abs(value);
-              }
-          }
-      }
+    for (const auto var : make_range(num_vars))
+      for (const auto geometry_index : make_range(num_geometric_entries))
+        {
+          const Number value =
+            soln[ordered_solution_index
+                 (var, geometry_index, num_vars, num_geometric_entries, source_ordering)];
+
+          const std::size_t complex_var = nco * var;
+          complex_soln[ordered_solution_index
+                       (complex_var, geometry_index, num_complex_vars,
+                        num_geometric_entries, destination_ordering)] = value.real();
+          complex_soln[ordered_solution_index
+                       (complex_var + 1, geometry_index, num_complex_vars,
+                        num_geometric_entries, destination_ordering)] = value.imag();
+
+          if (write_complex_abs)
+            complex_soln[ordered_solution_index
+                         (complex_var + 2, geometry_index, num_complex_vars,
+                          num_geometric_entries, destination_ordering)] = std::abs(value);
+        }
 
     return complex_soln;
   }
@@ -134,7 +158,9 @@ ExodusII_IO::ExodusII_IO (MeshBase & mesh,
 #endif
   _allow_empty_variables(false),
   _write_complex_abs(true),
-  _disc_bex(false)
+  _set_unique_ids_from_maps(false),
+  _disc_bex(false),
+  _allow_hi_order_elemental(false)
 {
   // if !LIBMESH_HAVE_EXODUS_API, we didn't use this
   libmesh_ignore(single_precision);
@@ -157,7 +183,9 @@ ExodusII_IO::ExodusII_IO (const MeshBase & mesh,
 #endif
   _allow_empty_variables(false),
   _write_complex_abs(true),
-  _disc_bex(false)
+  _set_unique_ids_from_maps(false),
+  _disc_bex(false),
+  _allow_hi_order_elemental(false)
 {
   // if !LIBMESH_HAVE_EXODUS_API, we didn't use this
   libmesh_ignore(single_precision);
@@ -194,6 +222,10 @@ void ExodusII_IO::write_discontinuous_exodusII(const std::string & name,
                                                const EquationSystems & es,
                                                const std::set<std::string> * system_names)
 {
+  // See write_element_data justification for serializing
+  // Additionally, we need to serialize before building the subdomain name map
+  MeshSerializer serialize(MeshInput<MeshBase>::mesh(), !MeshOutput<MeshBase>::_is_parallel_format, true);
+
   std::vector<std::string> solution_names;
   std::vector<Number>      v;
 
@@ -309,6 +341,16 @@ void ExodusII_IO::read (const std::string & fname)
   // else will be directly connected to the spline nodes.
   const bool bex_cv_exist = !exio_helper->bex_dense_constraint_vecs.empty();
 
+  // If the user requests to set Node/Elem unique_ids based on the
+  // node/elem_num_maps, then it is very likely that those unique_ids
+  // will not be "unique" across the entire set of DofObjects (Nodes
+  // and Elems), although they should of course still be unique within
+  // the set of Nodes and the set of Elems on an individual basis.  We
+  // therefore need to relax some of the uniqueness checking that is
+  // done in debug mode by setting the following flag on the Mesh.
+  if (_set_unique_ids_from_maps)
+    mesh.allow_node_and_elem_unique_id_overlap(true);
+
   // Even if weights don't exist, we still use RATIONAL_BERNSTEIN for
   // Bezier-Bernstein BEX elements, we just use 1.0 as the weight on
   // every node.
@@ -325,22 +367,29 @@ void ExodusII_IO::read (const std::string & fname)
   std::unordered_map<const Node *, Elem *> spline_nodeelem_ptrs;
 
   // Loop over the nodes, create Nodes with local processor_id 0.
-  for (int i=0; i<exio_helper->num_nodes; i++)
+  for (auto i : make_range(exio_helper->num_nodes))
     {
-      // Use the node_num_map to get the correct ID for Exodus
-      int exodus_id = exio_helper->node_num_map[i];
+      // Determine the libmesh node id implied by "i". The
+      // get_libmesh_node_id() helper function expects a 1-based
+      // Exodus node id, so we construct the "implied" Exodus node id
+      // from "i" by adding 1.
+      auto libmesh_node_id = exio_helper->get_libmesh_node_id(/*exodus_node_id=*/i+1);
 
       // Catch the node that was added to the mesh
-      Node * added_node = mesh.add_point (Point(exio_helper->x[i], exio_helper->y[i], exio_helper->z[i]), exodus_id-1);
+      Node * added_node = mesh.add_point (Point(exio_helper->x[i], exio_helper->y[i], exio_helper->z[i]), libmesh_node_id);
 
-      // If the Mesh assigned an ID different from what is in the
-      // Exodus file, we should probably error.
-      libmesh_error_msg_if(added_node->id() != static_cast<unsigned>(exodus_id-1),
+      // Sanity check: throw an error if the Mesh assigned an ID to
+      // the Node which does not match the libmesh_id we just determined.
+      libmesh_error_msg_if(added_node->id() != static_cast<unsigned>(libmesh_node_id),
                            "Error!  Mesh assigned node ID "
                            << added_node->id()
                            << " which is different from the (zero-based) Exodus ID "
-                           << exodus_id-1
+                           << libmesh_node_id
                            << "!");
+
+      // If the _set_unique_ids_from_maps flag is true, set the
+      // unique_id for "node", otherwise do nothing.
+      exio_helper->conditionally_set_node_unique_id(mesh, added_node, i);
 
       // If we have a set of spline weights, these nodes are going to
       // be used as control points for Bezier elements, and we need
@@ -361,6 +410,13 @@ void ExodusII_IO::read (const std::string & fname)
 
           // Give the NodeElem ids at the end, so we can match any
           // existing ids in the file for other elements
+          //
+          // We don't set the unique_id for this NodeElem here even if
+          // the user has set the _set_unique_ids_from_maps flag
+          // because these NodeElems don't have entries in the
+          // elem_num_map. Therefore, we just let the Mesh assign
+          // whatever unique_id is "next" as the Elem is added to the
+          // Mesh.
           elem->set_id() = exio_helper->end_elem_id() + i;
 
           elem->set_node(0, added_node);
@@ -400,7 +456,7 @@ void ExodusII_IO::read (const std::string & fname)
 
   // We'll set any spline NodeElem subdomain_id() values to exceed the
   // maximum of subdomain_id() values set via Exodus block ids.
-  int max_subdomain_id = std::numeric_limits<int>::min();
+  subdomain_id_type max_subdomain_id = std::numeric_limits<subdomain_id_type>::min();
 
   // We've already added all the nodes explicitly specified in the
   // file, but if we have spline nodes we may need to add assembly
@@ -414,31 +470,101 @@ void ExodusII_IO::read (const std::string & fname)
     {
       // Read the information for block i
       exio_helper->read_elem_in_block (i);
-      const int subdomain_id = exio_helper->get_block_id(i);
+      const subdomain_id_type subdomain_id =
+        restrict_int<subdomain_id_type>(exio_helper->get_block_id(i));
       max_subdomain_id = std::max(max_subdomain_id, subdomain_id);
 
       // populate the map of names
       std::string subdomain_name = exio_helper->get_block_name(i);
       if (!subdomain_name.empty())
-        mesh.subdomain_name(static_cast<subdomain_id_type>(subdomain_id)) = subdomain_name;
+        mesh.set_subdomain_name(subdomain_id, subdomain_name);
 
       // Set any relevant node/edge maps for this element
       const std::string type_str (exio_helper->get_elem_type());
       const auto & conv = exio_helper->get_conversion(type_str);
+      const bool is_c0polygon = (conv.libmesh_elem_type() == C0POLYGON);
+      const bool is_c0polyhedron = (conv.libmesh_elem_type() == C0POLYHEDRON);
+      std::size_t c0polygon_connect_offset = 0;
+      std::size_t c0polyhedron_connect_offset = 0;
 
       // Loop over all the faces in this block
       int jmax = nelem_last_block+exio_helper->num_elem_this_blk;
       for (int j=nelem_last_block; j<jmax; j++)
         {
-          auto uelem = Elem::build(conv.libmesh_elem_type());
-
           const int elem_num = j - nelem_last_block;
+          std::unique_ptr<Elem> uelem;
+
+          if (is_c0polygon)
+            {
+              const int n_elem_nodes = exio_helper->elem_node_counts[elem_num];
+              libmesh_error_msg_if(n_elem_nodes < 3,
+                                   "Error: Exodus NSIDED block element "
+                                   << elem_num
+                                   << " has only " << n_elem_nodes << " nodes.");
+
+              uelem = std::make_unique<C0Polygon>(cast_int<unsigned int>(n_elem_nodes));
+            }
+          else if (is_c0polyhedron)
+            {
+              const int n_faces = exio_helper->elem_face_counts[elem_num];
+              libmesh_error_msg_if(n_faces < 4,
+                                   "Error: Exodus NFACED block element "
+                                   << elem_num
+                                   << " has only " << n_faces << " faces.");
+
+              std::vector<std::shared_ptr<Polygon>>
+                sides(cast_int<std::size_t>(n_faces));
+
+              for (auto s : index_range(sides))
+                {
+                  libmesh_assert_less(c0polyhedron_connect_offset,
+                                      exio_helper->connect.size());
+                  const int exodus_face_id =
+                    exio_helper->connect[c0polyhedron_connect_offset++];
+
+                  libmesh_error_msg_if
+                    (exodus_face_id <= 0 ||
+                     exodus_face_id >
+                     cast_int<int>(exio_helper->c0polyhedron_face_connect.size()),
+                     "Error: Exodus NFACED block element "
+                     << elem_num
+                     << " references face ID " << exodus_face_id
+                     << ", but the file contains "
+                     << exio_helper->c0polyhedron_face_connect.size()
+                     << " faces.");
+
+                  const auto & face_nodes =
+                    exio_helper->c0polyhedron_face_connect[exodus_face_id - 1];
+                  auto side = std::make_shared<C0Polygon>
+                    (cast_int<unsigned int>(face_nodes.size()));
+
+                  for (auto n : index_range(face_nodes))
+                    {
+                      const auto libmesh_node_id =
+                        exio_helper->get_libmesh_node_id(face_nodes[n]);
+                      side->set_node(n, mesh.node_ptr(libmesh_node_id));
+                    }
+
+                  sides[s] = std::move(side);
+                }
+
+              std::unique_ptr<Node> mid_elem_node;
+              uelem = std::make_unique<C0Polyhedron>(sides, mid_elem_node);
+              if (mid_elem_node)
+                {
+                  Node * added_node = mesh.add_node(std::move(mid_elem_node));
+                  if (added_node->id() >= n_nodes)
+                    n_nodes = added_node->id() + 1;
+                }
+            }
+          else
+            uelem = Elem::build(conv.libmesh_elem_type());
 
           // Make sure that Exodus's number of nodes per Elem matches
           // the number of Nodes for this type of Elem. We only check
           // this for the first Elem in each block, since these values
           // are the same for every Elem in the block.
-          if (!elem_num)
+          if (!is_c0polygon && !is_c0polyhedron && !elem_num)
             libmesh_error_msg_if(exio_helper->num_nodes_per_elem != static_cast<int>(uelem->n_nodes()),
                                  "Error: Exodus file says "
                                  << exio_helper->num_nodes_per_elem
@@ -447,21 +573,15 @@ void ExodusII_IO::read (const std::string & fname)
                                  << " has " << uelem->n_nodes() << " nodes.");
 
           // Assign the current subdomain to this Elem
-          uelem->subdomain_id() = static_cast<subdomain_id_type>(subdomain_id);
+          uelem->subdomain_id() = subdomain_id;
 
-          // Use the elem_num_map to obtain the ID of this element in
-          // the Exodus file.  Make sure we aren't reading garbage if
-          // the file is corrupt.
-          libmesh_error_msg_if(std::size_t(j) >= exio_helper->elem_num_map.size(),
-                               "Error: Trying to read Exodus file with more elements than elem_num_map entries.\n");
-          int exodus_id = exio_helper->elem_num_map[j];
+          // Determine the libmesh elem id implied by "j". The
+          // ExodusII_IO_Helper::get_libmesh_elem_id() helper function
+          // expects a 1-based Exodus elem id, so we construct the
+          // "implied" Exodus elem id from "j" by adding 1.
+          auto libmesh_elem_id = exio_helper->get_libmesh_elem_id(/*exodus_elem_id=*/j+1);
 
-          // Assign this element the same ID it had in the Exodus
-          // file, but make it zero-based by subtracting 1.  Note:
-          // some day we could use 1-based numbering in libmesh and
-          // thus match the Exodus numbering exactly, but at the
-          // moment libmesh is zero-based.
-          uelem->set_id(exodus_id-1);
+          uelem->set_id(libmesh_elem_id);
 
           // Record that we have seen an element of dimension uelem->dim()
           elems_of_dimension[uelem->dim()] = true;
@@ -469,13 +589,17 @@ void ExodusII_IO::read (const std::string & fname)
           // Catch the Elem pointer that the Mesh throws back
           Elem * elem = mesh.add_elem(std::move(uelem));
 
-          // If the Mesh assigned an ID different from what is in the
-          // Exodus file, we should probably error.
-          libmesh_error_msg_if(elem->id() != static_cast<unsigned>(exodus_id-1),
+          // If the _set_unique_ids_from_maps flag is true, set the
+          // unique_id for "elem", otherwise do nothing.
+          exio_helper->conditionally_set_elem_unique_id(mesh, elem, j);
+
+          // If the Mesh assigned an ID different from the one we
+          // tried to give it, we should probably error.
+          libmesh_error_msg_if(elem->id() != static_cast<unsigned>(libmesh_elem_id),
                                "Error!  Mesh assigned ID "
                                << elem->id()
                                << " which is different from the (zero-based) Exodus ID "
-                               << exodus_id-1
+                               << libmesh_elem_id
                                << "!");
 
           // Assign extra integer IDs
@@ -524,21 +648,32 @@ void ExodusII_IO::read (const std::string & fname)
           // If we don't have any Bezier extraction operators, this
           // is easy: we've already built all our nodes and just need
           // to link to them.
-          if (exio_helper->bex_cv_conn.empty())
+          if (is_c0polyhedron)
             {
-              for (int k=0; k<exio_helper->num_nodes_per_elem; k++)
-                {
-                  // global index
-                  int gi = (elem_num)*exio_helper->num_nodes_per_elem + conv.get_node_map(k);
+              // Node pointers were already assigned while constructing
+              // the polygonal sides above.
+            }
+          else if (exio_helper->bex_cv_conn.empty())
+            {
+              const int n_nodes_this_elem =
+                is_c0polygon ?
+                exio_helper->elem_node_counts[elem_num] :
+                exio_helper->num_nodes_per_elem;
 
-                  // The entries in 'connect' are actually (1-based)
-                  // indices into the node_num_map, so to get the right
-                  // node ID we:
-                  // 1.) Subtract 1 from connect[gi]
-                  // 2.) Pass it through node_num_map to get the corresponding Exodus ID
-                  // 3.) Subtract 1 from that, since libmesh node numbering is "zero"-based,
-                  //     even when the Exodus node numbering doesn't start with 1.
-                  int libmesh_node_id = exio_helper->node_num_map[exio_helper->connect[gi] - 1] - 1;
+              for (int k=0; k<n_nodes_this_elem; k++)
+                {
+                  // Get index into this block's connectivity array
+                  std::size_t gi =
+                    is_c0polygon ?
+                    c0polygon_connect_offset++ :
+                    elem_num * exio_helper->num_nodes_per_elem + conv.get_node_map(k);
+                  libmesh_assert_less(gi, exio_helper->connect.size());
+
+                  // Get the 1-based Exodus node id from the "connect" array
+                  auto exodus_node_id = exio_helper->connect[gi];
+
+                  // Convert this index to a libMesh Node id
+                  auto libmesh_node_id = exio_helper->get_libmesh_node_id(exodus_node_id);
 
                   // Set the node pointer in the Elem
                   elem->set_node(k, mesh.node_ptr(libmesh_node_id));
@@ -546,7 +681,7 @@ void ExodusII_IO::read (const std::string & fname)
             }
           else // We have Bezier Extraction data
             {
-              auto & constraint_rows = mesh.get_constraint_rows();
+              auto & constraint_rows = mesh.set_constraint_rows();
 
               const DynaIO::ElementDefinition & dyna_elem_defn =
                 DynaIO::find_elem_definition(elem->type(),
@@ -609,10 +744,13 @@ void ExodusII_IO::read (const std::string & fname)
                         libmesh_vector_at(coef_vec, elem_node_index);
 
                       // Get the libMesh node corresponding to that row
-                      const int gi = (elem_num)*exio_helper->bex_num_elem_cvs +
-                        spline_node_index;
-                      const dof_id_type libmesh_node_id =
-                        exio_helper->node_num_map[exio_helper->connect[gi] - 1] - 1;
+                      const int gi = elem_num * exio_helper->bex_num_elem_cvs + spline_node_index;
+
+                      // Get the 1-based Exodus node id from the "connect" array
+                      auto exodus_node_id = exio_helper->connect[gi];
+
+                      // Convert this index to a libMesh Node id
+                      auto libmesh_node_id = exio_helper->get_libmesh_node_id(exodus_node_id);
 
                       if (coef != 0) // Ignore irrelevant spline nodes
                         key.emplace_back(libmesh_node_id, coef);
@@ -664,6 +802,11 @@ void ExodusII_IO::read (const std::string & fname)
             }
         }
 
+      libmesh_assert(!is_c0polygon ||
+                     c0polygon_connect_offset == exio_helper->connect.size());
+      libmesh_assert(!is_c0polyhedron ||
+                     c0polyhedron_connect_offset == exio_helper->connect.size());
+
       // running sum of # of elements per block,
       // (should equal total number of elements in the end)
       nelem_last_block += exio_helper->num_elem_this_blk;
@@ -703,15 +846,10 @@ void ExodusII_IO::read (const std::string & fname)
 
     for (auto e : index_range(exio_helper->elem_list))
       {
-        // The numbers in the Exodus file sidesets should be thought
-        // of as (1-based) indices into the elem_num_map array.  So,
-        // to get the right element ID we have to:
-        // 1.) Subtract 1 from elem_list[e] (to get a zero-based index)
-        // 2.) Pass it through elem_num_map (to get the corresponding Exodus ID)
-        // 3.) Subtract 1 from that, since libmesh is "zero"-based,
-        //     even when the Exodus numbering doesn't start with 1.
+        // Call helper function to get the libmesh Elem id for the
+        // e'th entry in the current elem_list.
         dof_id_type libmesh_elem_id =
-          cast_int<dof_id_type>(exio_helper->elem_num_map[exio_helper->elem_list[e] - 1] - 1);
+          exio_helper->get_libmesh_elem_id(exio_helper->elem_list[e]);
 
         // Set any relevant node/edge maps for this element
         Elem & elem = mesh.elem_ref(libmesh_elem_id);
@@ -804,14 +942,10 @@ void ExodusII_IO::read (const std::string & fname)
         std::map<Elem *, MeshBase::elemset_type> elem_to_elemsets;
         for (auto e : index_range(exio_helper->elemset_list))
           {
-            // Follow standard (see sideset case above) approach for
-            // converting the ids stored in the elemset_list to
-            // libmesh Elem ids.
-            //
-            // TODO: this should be moved to a helper function so we
-            // don't duplicate the code.
-            dof_id_type libmesh_elem_id =
-              cast_int<dof_id_type>(exio_helper->elem_num_map[exio_helper->elemset_list[e] - 1] - 1);
+           // Call helper function to get the libmesh Elem id for the
+           // e'th entry in the current elemset_list.
+           dof_id_type libmesh_elem_id =
+             exio_helper->get_libmesh_elem_id(exio_helper->elemset_list[e]);
 
             // Get a pointer to this Elem
             Elem * elem = mesh.elem_ptr(libmesh_elem_id);
@@ -887,22 +1021,9 @@ void ExodusII_IO::read (const std::string & fname)
 
         for (int i=0; i<exio_helper->num_nodes_per_set[nodeset]; ++i)
           {
-            int exodus_id = exio_helper->node_sets_node_list[i + offset];
-
-            // It's possible for nodesets to have invalid ids in them
-            // by accident.  Instead of possibly accessing past the
-            // end of node_num_map, let's make sure we have that many
-            // entries.
-            libmesh_error_msg_if(static_cast<std::size_t>(exodus_id - 1) >= exio_helper->node_num_map.size(),
-                                 "Invalid Exodus node id " << exodus_id
-                                 << " found in nodeset " << nodeset_id);
-
-            // As before, the entries in 'node_list' are 1-based
-            // indices into the node_num_map array, so we have to map
-            // them.  See comment above.
-            int libmesh_node_id = exio_helper->node_num_map[exodus_id - 1] - 1;
-            mesh.get_boundary_info().add_node(cast_int<dof_id_type>(libmesh_node_id),
-                                              nodeset_id);
+            int exodus_node_id = exio_helper->node_sets_node_list[i + offset];
+            auto libmesh_node_id = exio_helper->get_libmesh_node_id(exodus_node_id);
+            mesh.get_boundary_info().add_node(libmesh_node_id, nodeset_id);
           }
       }
   }
@@ -971,7 +1092,15 @@ void ExodusII_IO::write_complex_magnitude (bool val)
   _write_complex_abs = val;
 }
 
+void ExodusII_IO::set_unique_ids_from_maps (bool val)
+{
+  _set_unique_ids_from_maps = val;
 
+  // Set this flag on the helper object as well. The helper needs to know about this
+  // flag, since it sometimes needs to construct libmesh Node ids from nodal connectivity
+  // arrays (see e.g. ExodusII_IO_Helper::read_edge_blocks()).
+  exio_helper->set_unique_ids_from_maps = val;
+}
 
 void ExodusII_IO::use_mesh_dimension_instead_of_spatial_dimension(bool val)
 {
@@ -1050,6 +1179,9 @@ void ExodusII_IO::copy_nodal_solution(System & system,
   const unsigned int var_num = system.variable_number(system_var_name);
 
   const MeshBase & mesh = MeshInput<MeshBase>::mesh();
+
+  libmesh_error_msg_if(mesh.allow_renumbering(),
+                       "ERROR, nodal data cannot be loaded if the mesh may be renumbered!");
 
   // With Exodus files we only open them on processor 0, so that's the
   // where we have to do the data read too.
@@ -1152,16 +1284,19 @@ void ExodusII_IO::copy_elemental_solution(System & system,
   LOG_SCOPE("copy_elemental_solution()", "ExodusII_IO");
 
   const unsigned int var_num = system.variable_number(system_var_name);
-  // Assert that variable is an elemental one.
+  // Assert that variable is an elemental data variable.
   //
-  // NOTE: Currently, this reader is capable of reading only individual components of MONOMIAL_VEC
-  //       types, and each must be written out to its own CONSTANT MONOMIAL variable
-  libmesh_error_msg_if((system.variable_type(var_num) != FEType(CONSTANT, MONOMIAL))
-                       && (system.variable_type(var_num) != FEType(CONSTANT, MONOMIAL_VEC)),
-                       "Error! Trying to copy elemental solution into a variable that is not of CONSTANT MONOMIAL nor CONSTANT MONOMIAL_VEC type.");
+  // NOTE: Currently, this reader is capable of reading only individual components of vector types,
+  //       and each must be written out to its own scalar elemental data variable.
+  const auto & var_type = system.variable_type(var_num);
+  libmesh_error_msg_if(!EquationSystems::is_elemental_data_fe_type(var_type),
+                       "Error! Trying to copy elemental solution into a variable that is not elemental data.");
 
   const MeshBase & mesh = MeshInput<MeshBase>::mesh();
   const DofMap & dof_map = system.get_dof_map();
+
+  libmesh_error_msg_if(mesh.allow_renumbering(),
+                       "ERROR, elemental data cannot be loaded if the mesh may be renumbered!");
 
   // Map from element ID to elemental variable value.  We need to use
   // a map here rather than a vector (e.g. elem_var_values) since the
@@ -1378,30 +1513,15 @@ void ExodusII_IO::write_element_data (const EquationSystems & es)
   // To be (possibly) filled with a filtered list of variable names to output.
   std::vector<std::string> names;
 
-  // If _output_variables is populated, only output the monomials which are
-  // also in the _output_variables vector.
+  // If _output_variables is populated, build_elemental_solution_vector() will filter this list to
+  // the variables that can be written as elemental data.
   if (_output_variables.size() > 0)
-    {
-      // Create a list of CONSTANT MONOMIAL variable names
-      std::vector<std::string> monomials;
-      FEType type(CONSTANT, MONOMIAL);
-      es.build_variable_names(monomials, &type);
-
-      // Now concatenate a list of CONSTANT MONOMIAL_VEC variable names
-      type = FEType(CONSTANT, MONOMIAL_VEC);
-      es.build_variable_names(monomials, &type);
-
-      // Filter that list against the _output_variables list.  Note: if names is still empty after
-      // all this filtering, all the monomial variables will be gathered
-      for (const auto & var : monomials)
-        if (std::find(_output_variables.begin(), _output_variables.end(), var) != _output_variables.end())
-          names.push_back(var);
-    }
+    names.assign(_output_variables.begin(), _output_variables.end());
 
   // If we pass in a list of names to "build_elemental_solution_vector()"
   // it'll filter the variables coming back.
   std::vector<Number> soln;
-  es.build_elemental_solution_vector(soln, names);
+  es.build_elemental_solution_vector(soln, names, _allow_hi_order_elemental);
 
   // Also, store the list of subdomains on which each variable is active
   std::vector<std::set<subdomain_id_type>> vars_active_subdomains;
@@ -1429,7 +1549,9 @@ void ExodusII_IO::write_element_data (const EquationSystems & es)
   exio_helper->initialize_element_variables(complex_names, complex_vars_active_subdomains);
 
   const std::vector<Real> complex_soln =
-    complex_soln_components(soln, names.size(), _write_complex_abs);
+    complex_soln_components(soln, names.size(), _write_complex_abs,
+                            SolutionOrdering::variable_major,
+                            SolutionOrdering::variable_major);
 
   exio_helper->write_element_values(mesh, complex_soln, _timestep, complex_vars_active_subdomains);
 
@@ -1470,22 +1592,13 @@ ExodusII_IO::write_element_data_from_discontinuous_nodal_data
   std::vector<std::string> var_names;
   es.build_variable_names (var_names, /*fetype=*/nullptr, system_names);
 
-  // Get a subset of all variable names that are CONSTANT,
-  // MONOMIALs. We treat those slightly differently since they can
+  // Get a subset of all variable names that can be written directly
+  // as elemental data. We treat those slightly differently since they
   // truly only have a single value per Elem.
-  //
-  // Should the same apply here for CONSTANT MONOMIAL_VECs? [CW]
-  // That is, get rid of 'const' on 'fe_type' and rerun:
-  //    fe_type = FEType(CONSTANT, MONOMIAL_VEC);
-  //    es.build_variable_names(monomial_var_names, &fe_type);
-  // Then, es.find_variable_numbers() can be used without a type
-  // (since we know for sure they're monomials) like:
-  //    var_nums = es.find_variable_numbers(monomial_var_names)
-  // for which the DOF indices for 'var_nums' have to be resolved
-  // manually like in build_elemental_solution_vector()
-  std::vector<std::string> monomial_var_names;
-  const FEType fe_type(CONSTANT, MONOMIAL);
-  es.build_variable_names(monomial_var_names, &fe_type);
+  std::vector<std::string> elemental_var_names;
+  if (!_output_variables.empty())
+    elemental_var_names.assign(_output_variables.begin(), _output_variables.end());
+  es.build_elemental_data_variable_names(elemental_var_names, system_names);
 
   // Remove all names from var_names that are not in _output_variables.
   // Note: This approach avoids errors when the user provides invalid
@@ -1502,17 +1615,6 @@ ExodusII_IO::write_element_data_from_discontinuous_nodal_data
                               _output_variables.end(),
                               name);}),
          var_names.end());
-
-      // Also filter the monomial variable names.
-      monomial_var_names.erase
-        (std::remove_if
-         (monomial_var_names.begin(),
-          monomial_var_names.end(),
-          [this](const std::string & name)
-          {return !std::count(_output_variables.begin(),
-                              _output_variables.end(),
-                              name);}),
-         monomial_var_names.end());
     }
 
   // Build a solution vector, limiting the results to the variables in
@@ -1673,12 +1775,11 @@ ExodusII_IO::write_element_data_from_discontinuous_nodal_data
     } // end loop over derived_var_names
 
   // At this point we've built the "true" list of derived names, but
-  // if there are any CONSTANT MONOMIALS in this list, we now want to
-  // remove all but one copy of them from the derived_var_names list,
-  // and rename them in (but not remove them from) the
-  // subdomain_to_var_names list, and then update the
-  // derived_vars_active_subdomains containers before finally calling
-  // the Exodus helper functions.
+  // if there are any elemental data variables in this list, we now want
+  // to remove all but one copy of them from the derived_var_names list,
+  // and rename them in (but not remove them from) the subdomain_to_var_names
+  // list, and then update the derived_vars_active_subdomains containers
+  // before finally calling the Exodus helper functions.
   for (auto & derived_var_name : derived_var_names)
     {
       // Get the original name associated with this derived name.
@@ -1689,9 +1790,9 @@ ExodusII_IO::write_element_data_from_discontinuous_nodal_data
       // Convenience variables for the map entry's contents.
       const std::string & orig_name = name_and_id.first;
 
-      // Was the original name a constant monomial?
-      if (std::count(monomial_var_names.begin(),
-                     monomial_var_names.end(),
+      // Was the original name an elemental data variable?
+      if (std::count(elemental_var_names.begin(),
+                     elemental_var_names.end(),
                      orig_name))
         {
           // Rename this variable in the subdomain_to_var_names vectors.
@@ -1715,7 +1816,7 @@ ExodusII_IO::write_element_data_from_discontinuous_nodal_data
 
           // Finally, rename the variable in the derived_var_names vector itself.
           derived_var_name = orig_name;
-        } // if (monomial)
+        } // if (elemental data)
     } // end loop over derived names
 
   // Now remove duplicate entries from derived_var_names after the first.
@@ -1723,7 +1824,7 @@ ExodusII_IO::write_element_data_from_discontinuous_nodal_data
   {
     std::vector<std::string> derived_var_names_edited;
     std::vector<std::set<subdomain_id_type>> derived_vars_active_subdomains_edited;
-    std::vector<unsigned int> found_first(monomial_var_names.size());
+    std::vector<unsigned int> found_first(elemental_var_names.size());
 
     for (auto i : index_range(derived_var_names))
       {
@@ -1733,8 +1834,8 @@ ExodusII_IO::write_element_data_from_discontinuous_nodal_data
         // Determine whether we will keep this derived variable name in
         // the final container.
         bool keep = true;
-        for (auto j : index_range(monomial_var_names))
-          if (derived_var_name == monomial_var_names[j])
+        for (auto j : index_range(elemental_var_names))
+          if (derived_var_name == elemental_var_names[j])
             {
               if (!found_first[j])
                 found_first[j] = 1;
@@ -2002,7 +2103,9 @@ void ExodusII_IO::write_global_data (const std::vector<Number> & soln,
   exio_helper->initialize_global_variables(complex_names);
 
   const std::vector<Real> complex_soln =
-    complex_soln_components(soln, names.size(), _write_complex_abs);
+    complex_soln_components(soln, names.size(), _write_complex_abs,
+                            SolutionOrdering::variable_major,
+                            SolutionOrdering::variable_major);
 
   exio_helper->write_global_values(complex_soln, _timestep);
 
@@ -2410,9 +2513,21 @@ void ExodusII_IO::set_hdf5_writing(bool write_hdf5)
 }
 
 
+void ExodusII_IO::set_max_name_length(unsigned int max_length)
+{
+  exio_helper->set_max_name_length(max_length);
+}
+
+
 void ExodusII_IO::set_discontinuous_bex(bool disc_bex)
 {
   _disc_bex = disc_bex;
+}
+
+
+void ExodusII_IO::write_discontinuous_elemental_data(bool allow_hi_order_elemental)
+{
+  _allow_hi_order_elemental = allow_hi_order_elemental;
 }
 
 

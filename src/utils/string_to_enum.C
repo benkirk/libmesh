@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -81,7 +81,6 @@ build_reverse_map (const MapType & forward)
 std::map<std::string, ElemType> elem_type_to_enum {
    {"EDGE"           , EDGE2},
    {"EDGE2"          , EDGE2},
-   {"EDGE2"          , EDGE2},
    {"EDGE3"          , EDGE3},
    {"EDGE4"          , EDGE4},
 
@@ -99,6 +98,7 @@ std::map<std::string, ElemType> elem_type_to_enum {
    {"QUADSHELL8"     , QUADSHELL8},
    {"QUAD9"          , QUAD9},
    {"QUADSHELL9"     , QUADSHELL9},
+   {"QUAD16"         , QUAD16},
 
    {"C0POLYGON"      , C0POLYGON},
 
@@ -224,6 +224,8 @@ std::map<std::string, FEFamily> fefamily_to_enum {
    {"LAGRANGE_VEC"      , LAGRANGE_VEC},
    {"L2_LAGRANGE"       , L2_LAGRANGE},
    {"L2_LAGRANGE_VEC"   , L2_LAGRANGE_VEC},
+   {"LAGRANGE_GLL"      , LAGRANGE_GLL},
+   {"L2_LAGRANGE_GLL"   , L2_LAGRANGE_GLL},
    {"HIERARCHIC"        , HIERARCHIC},
    {"HIERARCHIC_VEC"    , HIERARCHIC_VEC},
    {"L2_HIERARCHIC"     , L2_HIERARCHIC},
@@ -344,6 +346,9 @@ std::map<std::string, PreconditionerType> preconditioner_type_to_enum {
    {"AMG"         , AMG_PRECOND},
    {"SVD"         , SVD_PRECOND},
    {"INVALID"     , INVALID_PRECONDITIONER},
+
+      // PETSc compatible
+   {"NONE"    , IDENTITY_PRECOND},
   };
 
 std::map<PreconditionerType, std::string> enum_to_preconditioner_type =
@@ -411,6 +416,7 @@ std::map<SolverType, std::string> enum_to_solvertype =
 std::map<std::string, ElemQuality> elemquality_to_enum {
    {"ASPECT_RATIO"       , ASPECT_RATIO},
    {"SKEW"               , SKEW},
+   {"SKEW_ANGLE"         , SKEW_ANGLE},
    {"SHEAR"              , SHEAR},
    {"SHAPE"              , SHAPE},
    {"MAX_ANGLE"          , MAX_ANGLE},
@@ -427,7 +433,9 @@ std::map<std::string, ElemQuality> elemquality_to_enum {
    {"ASPECT_RATIO_GAMMA" , ASPECT_RATIO_GAMMA},
    {"SIZE"               , SIZE},
    {"JACOBIAN"           , JACOBIAN},
+   {"SCALED_JACOBIAN"    , SCALED_JACOBIAN},
    {"TWIST"              , TWIST},
+   {"EDGE_LENGTH_RATIO"  , EDGE_LENGTH_RATIO},
   };
 
 std::map<ElemQuality, std::string> enum_to_elemquality =

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -111,11 +111,26 @@ void build_square (UnstructuredMesh & mesh,
                    const bool gauss_lobatto_grid=false);
 
 /**
- * Meshes a spherical or mapped-spherical domain.
+ * Fills \p mesh with a mesh discretizing a ball (||x||<= \p radius)
+ * or sphere (||x|| = \p radius) domain.
+ *
+ * A coarse grid of product elements (edge, quad, or hex) is refined,
+ * \p n_refinements times, snapping boundary nodes to the sphere
+ * surface each time; interior nodes are then smoothed \p n_smooth
+ * times.
+ *
+ * If the selected element \p type is 1D, our 1D ball is a line.
+ *
+ * If \p type is 2D, then if \p flat is true (the default), a 2D ball
+ * (a filled circle) is meshed.
+ *
+ * In 2D, if \p flat is false, a 2D sphere (the surface of a 3D ball)
+ * is meshed, using \p TRI3 elements in an icosahedron for the initial
+ * mesh.
  */
 void build_sphere (UnstructuredMesh & mesh,
-                   const Real rad=1,
-                   const unsigned int nr=2,
+                   const Real radius=1,
+                   const unsigned int n_refinements=2,
                    const ElemType type=INVALID_ELEM,
                    const unsigned int n_smooth=2,
                    const bool flat=true);

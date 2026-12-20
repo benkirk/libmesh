@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -1897,7 +1897,7 @@ XdrIO::read_serialized_connectivity (Xdr & io,
             cast_int<processor_id_type>(*it++);
 
           const subdomain_id_type subdomain_id =
-            cast_int<subdomain_id_type>(*it++);
+            restrict_int<subdomain_id_type>(*it++);
 
           tmp = *it++;
 #ifdef LIBMESH_ENABLE_AMR

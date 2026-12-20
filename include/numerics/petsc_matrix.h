@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -235,7 +235,7 @@ public:
 
   virtual Real l1_norm () const override;
 
-  virtual Real frobenius_norm () const;
+  Real frobenius_norm () const;
 
   virtual Real linfty_norm () const override;
 
@@ -249,9 +249,9 @@ public:
 
   virtual void print_matlab(const std::string & name = "") const override;
 
-  virtual void print_petsc_binary(const std::string & filename) override;
+  virtual void print_petsc_binary(const std::string & filename) const override;
 
-  virtual void print_petsc_hdf5(const std::string & filename) override;
+  virtual void print_petsc_hdf5(const std::string & filename) const override;
 
   virtual void read_petsc_binary(const std::string & filename) override;
 
@@ -293,7 +293,6 @@ public:
 
   virtual void restore_original_nonzero_pattern() override;
 
-protected:
   /**
    * Perform matrix initialization steps sans preallocation
    * @param m The global number of rows
@@ -308,6 +307,15 @@ protected:
                                    numeric_index_type n_l,
                                    numeric_index_type blocksize);
 
+  /**
+   * Finish up the initialization process. This method does a few things which include
+   * - Setting the option to make new nonzeroes an error (otherwise users will just have a silent
+       (often huge) performance penalty
+   * - Marking the matrix as initialized
+   */
+  void finish_initialization();
+
+protected:
   /*
    * Performs matrix preallcation
    * \param m_l The local number of rows.
@@ -318,14 +326,6 @@ protected:
                    const std::vector<numeric_index_type> & n_nz,
                    const std::vector<numeric_index_type> & n_oz,
                    numeric_index_type blocksize);
-
-  /**
-   * Finish up the initialization process. This method does a few things which include
-   * - Setting the option to make new nonzeroes an error (otherwise users will just have a silent
-       (often huge) performance penalty
-   * - Marking the matrix as initialized
-   */
-  void finish_initialization();
 
   /**
    * This function either creates or re-initializes a matrix called \p

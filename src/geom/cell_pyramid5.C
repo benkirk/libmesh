@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -36,27 +36,6 @@ namespace libMesh
 const int Pyramid5::num_nodes;
 const int Pyramid5::nodes_per_side;
 const int Pyramid5::nodes_per_edge;
-
-const unsigned int Pyramid5::side_nodes_map[Pyramid5::num_sides][Pyramid5::nodes_per_side] =
-  {
-    {0, 1, 4, 99}, // Side 0
-    {1, 2, 4, 99}, // Side 1
-    {2, 3, 4, 99}, // Side 2
-    {3, 0, 4, 99}, // Side 3
-    {0, 3, 2,  1}  // Side 4
-  };
-
-const unsigned int Pyramid5::edge_nodes_map[Pyramid5::num_edges][Pyramid5::nodes_per_edge] =
-  {
-    {0, 1}, // Edge 0
-    {1, 2}, // Edge 1
-    {2, 3}, // Edge 2
-    {0, 3}, // Edge 3
-    {0, 4}, // Edge 4
-    {1, 4}, // Edge 5
-    {2, 4}, // Edge 6
-    {3, 4}  // Edge 7
-  };
 
 // ------------------------------------------------------------
 // Pyramid5 class member functions
@@ -245,6 +224,10 @@ Point Pyramid5::true_centroid () const
 
 Real Pyramid5::volume () const
 {
+  // This specialization is good for Lagrange mappings only in general
+  if (this->mapping_type() != LAGRANGE_MAP)
+    return this->Elem::volume();
+
   // The pyramid with a bilinear base has volume given by the
   // formula in: "Calculation of the Volume of a General Hexahedron
   // for Flow Predictions", AIAA Journal v.23, no.6, 1984, p.954-
@@ -303,6 +286,50 @@ ElemType Pyramid5::side_type (const unsigned int s) const
   if (s < 4)
     return TRI3;
   return QUAD4;
+}
+
+
+Point
+Pyramid5::side_vertex_average_normal(const unsigned int s) const
+{
+  libmesh_assert_less (s, 5);
+  libmesh_assert_equal_to(this->mapping_type(), LAGRANGE_MAP);
+
+  switch (s)
+    {
+    case 0: // triangular face 1
+    case 1: // triangular face 2
+    case 2: // triangular face 3
+    case 3: // triangular face 4
+      {
+        const Point n1 = this->point(side_nodes_map[s][1]) -
+                         this->point(side_nodes_map[s][0]);
+        const Point n2 = this->point(side_nodes_map[s][2]) -
+                         this->point(side_nodes_map[s][1]);
+        const Point pointing_out = n1.cross(n2);
+        return pointing_out.unit();
+      }
+    case 4: // the quad face at z=0
+      {
+        // At the side vertex average, things simplify a bit
+        // We get the side "plane" normal at all vertices, then average them
+        Point normal;
+        Point current_edge = this->point(side_nodes_map[s][1]) -
+                             this->point(side_nodes_map[s][0]);
+        for (auto i : make_range(4))
+        {
+          const Point next_edge = this->point(side_nodes_map[s][(i + 2) % 4]) -
+                                  this->point(side_nodes_map[s][(i + 1) % 4]);
+          const Point normal_at_vertex = current_edge.cross(next_edge);
+          normal += normal_at_vertex;
+          current_edge = next_edge;
+        }
+        normal /= 4;
+        return normal.unit();
+      }
+    default:
+      libmesh_error_msg("Invalid side s = " << s);
+    }
 }
 
 

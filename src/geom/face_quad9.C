@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -31,14 +31,6 @@ namespace libMesh
 // Quad9 class static member initializations
 const int Quad9::num_nodes;
 const int Quad9::nodes_per_side;
-
-const unsigned int Quad9::side_nodes_map[Quad9::num_sides][Quad9::nodes_per_side] =
-  {
-    {0, 1, 4}, // Side 0
-    {1, 2, 5}, // Side 1
-    {2, 3, 6}, // Side 2
-    {3, 0, 7}  // Side 3
-  };
 
 
 #ifdef LIBMESH_ENABLE_AMR

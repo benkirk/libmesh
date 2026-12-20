@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -225,6 +225,9 @@ int main (int argc, char ** argv)
         }
     }
 
+  // We're done modifying the BoundaryInfo; get its caches up to date.
+  mesh.get_boundary_info().regenerate_id_sets();
+
   // Create an equation systems object.
   EquationSystems equation_systems (mesh);
 
@@ -308,9 +311,9 @@ int main (int argc, char ** argv)
   system.print_element_solutions = infile("print_element_solutions", false);
   system.print_element_residuals = infile("print_element_residuals", false);
   system.print_residuals = infile("print_residuals", false);
-  system.print_jacobians = infile("print_residuals", false);
+  system.print_jacobians = infile("print_jacobians", false);
   system.print_residual_norms = infile("print_residual_norms", false);
-  system.print_jacobian_norms = infile("print_residuals", false);
+  system.print_jacobian_norms = infile("print_jacobian_norms", false);
 
   // Print information about the system to the screen.
   equation_systems.print_info();

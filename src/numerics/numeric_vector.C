@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -617,13 +617,34 @@ Real NumericVector<T>::l2_norm_diff (const NumericVector<T> & v) const
 {
   libmesh_assert(this->compatible(v));
 
-  Real norm = 0;
-  for (const auto i : make_range(this->first_local_index(), this->last_local_index()))
-    norm += TensorTools::norm_sq((*this)(i) - v(i));
+  struct L2Differ {
+    const NumericVector<T> & v1, & v2;
+    Real norm_sq;
 
-  this->comm().sum(norm);
+    L2Differ (const NumericVector<T> & v1in,
+              const NumericVector<T> & v2in) :
+      v1(v1in), v2(v2in), norm_sq(0) {}
 
-  return std::sqrt(norm);
+    L2Differ (L2Differ & other, Threads::split) :
+      v1(other.v1), v2(other.v2), norm_sq(0) {}
+
+    void operator()(const IntRange<numeric_index_type> & index_range) {
+      for (const auto i : index_range)
+        norm_sq += TensorTools::norm_sq(v1(i) - v2(i));
+    }
+
+    void join(const L2Differ & other) {
+      norm_sq += other.norm_sq;
+    }
+  };
+
+  L2Differ differ(*this, v);
+
+  Threads::parallel_reduce(make_range(this->first_local_index(), this->last_local_index()), differ);
+
+  this->comm().sum(differ.norm_sq);
+
+  return std::sqrt(differ.norm_sq);
 }
 
 
@@ -633,13 +654,34 @@ Real NumericVector<T>::l1_norm_diff (const NumericVector<T> & v) const
 {
   libmesh_assert(this->compatible(v));
 
-  Real norm = 0;
-  for (const auto i : make_range(this->first_local_index(), this->last_local_index()))
-    norm += libMesh::l1_norm_diff((*this)(i), v(i));
+  struct L1Differ {
+    const NumericVector<T> & v1, & v2;
+    Real norm;
 
-  this->comm().sum(norm);
+    L1Differ (const NumericVector<T> & v1in,
+              const NumericVector<T> & v2in) :
+      v1(v1in), v2(v2in), norm(0) {}
 
-  return norm;
+    L1Differ (L1Differ & other, Threads::split) :
+      v1(other.v1), v2(other.v2), norm(0) {}
+
+    void operator()(const IntRange<numeric_index_type> & index_range) {
+      for (const auto i : index_range)
+        norm += libMesh::l1_norm_diff(v1(i), v2(i));
+    }
+
+    void join(const L1Differ & other) {
+      norm += other.norm;
+    }
+  };
+
+  L1Differ differ(*this, v);
+
+  Threads::parallel_reduce(make_range(this->first_local_index(), this->last_local_index()), differ);
+
+  this->comm().sum(differ.norm);
+
+  return differ.norm;
 }
 
 

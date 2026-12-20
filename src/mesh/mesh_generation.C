@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -30,6 +30,8 @@
 #include "libmesh/face_quad4.h"
 #include "libmesh/face_quad8.h"
 #include "libmesh/face_quad9.h"
+#include "libmesh/face_c0polygon.h"
+#include "libmesh/cell_c0polyhedron.h"
 #include "libmesh/cell_hex8.h"
 #include "libmesh/cell_hex20.h"
 #include "libmesh/cell_hex27.h"
@@ -54,8 +56,10 @@
 #include "libmesh/parallel.h"
 #include "libmesh/parallel_ghost_sync.h"
 #include "libmesh/enum_to_string.h"
+#include "libmesh/node_range.h"
 
 // C++ includes
+#include <array>
 #include <cstdlib> // *must* precede <cmath> for proper std:abs() on PGI, Sun Studio CC
 #include <cmath> // for std::sqrt
 #include <unordered_set>
@@ -101,6 +105,11 @@ unsigned int idx(const ElemType type,
         return i + j*(2*nx+1);
       }
 
+    case QUAD16:
+      {
+        return i + j*(3*nx+1);
+      }
+
     default:
       libmesh_error_msg("ERROR: Unrecognized 2D element type == " << Utility::enum_to_string(type));
     }
@@ -124,6 +133,7 @@ unsigned int idx(const ElemType type,
     case INVALID_ELEM:
     case HEX8:
     case PRISM6:
+    case C0POLYHEDRON:
       {
         return i + (nx+1)*(j + k*(ny+1));
       }
@@ -555,8 +565,12 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
           }
         else // !gauss_lobatto_grid
           {
-            for (Node * node : mesh.node_ptr_range())
-              (*node)(0) = (*node)(0)*(xmax-xmin) + xmin;
+            Threads::parallel_for_each
+              (mesh.node_stored_range(),
+               [xmin, xmax](Node * node)
+               {
+                 (*node)(0) = (*node)(0)*(xmax-xmin) + xmin;
+               });
           }
 
         // Add sideset names to boundary info
@@ -600,6 +614,7 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
           case QUADSHELL8:
           case QUAD9:
           case QUADSHELL9:
+          case QUAD16:
             {
               mesh.reserve_elem (nx*ny);
               break;
@@ -613,6 +628,12 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
               mesh.reserve_elem (2*nx*ny);
               break;
             }
+
+          case C0POLYGON:
+          {
+            mesh.reserve_elem ((nx + 1) * (ny + 1));
+            break;
+          }
 
           default:
             libmesh_error_msg("ERROR: Unrecognized 2D element type == " << Utility::enum_to_string(type));
@@ -649,7 +670,16 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
               mesh.reserve_nodes( (2*nx+1)*(2*ny+1) + 2*nx*ny );
               break;
             }
-
+          case C0POLYGON:
+            {
+              mesh.reserve_nodes (4 + 3*nx*ny + 2*nx + 2*ny);
+              break;
+            }
+          case QUAD16:
+            {
+              mesh.reserve_nodes( (3*nx+1)*(3*ny+1) );
+              break;
+            }
           default:
             libmesh_error_msg("ERROR: Unrecognized 2D element type == " << Utility::enum_to_string(type));
           }
@@ -735,6 +765,34 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
               break;
             }
 
+            case QUAD16:
+              {
+                for (unsigned int j=0; j<=(3*ny); j++)
+                  for (unsigned int i=0; i<=(3*nx); i++)
+                  {
+                    const Node * const node =
+                        mesh.add_point(Point(static_cast<Real>(i) / static_cast<Real>(3 * nx),
+                                             static_cast<Real>(j) / static_cast<Real>(3 * ny),
+                                             0),
+                                       node_id++);
+                    if (j == 0)
+                      boundary_info.add_node(node, 0);
+                    if (j == 3*ny)
+                      boundary_info.add_node(node, 2);
+                    if (i == 0)
+                      boundary_info.add_node(node, 3);
+                    if (i == 3*nx)
+                      boundary_info.add_node(node, 1);
+                  }
+                break;
+              }
+
+
+            case C0POLYGON:
+            {
+              // we create the nodes at the same time as the elements
+              break;
+            }
 
           default:
             libmesh_error_msg("ERROR: Unrecognized 2D element type == " << Utility::enum_to_string(type));
@@ -897,6 +955,225 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
             };
 
 
+          case QUAD16:
+            {
+              for (unsigned int j=0; j<(3*ny); j += 3)
+                for (unsigned int i=0; i<(3*nx); i +=3)
+                {
+                  Elem * elem = mesh.add_elem(Elem::build_with_id(type, elem_id++));
+                  elem->set_node(0, mesh.node_ptr(idx(type,nx,i,j)    ));
+                  elem->set_node(1, mesh.node_ptr(idx(type,nx,i+3,j)  ));
+                  elem->set_node(2, mesh.node_ptr(idx(type,nx,i+3,j+3)));
+                  elem->set_node(3, mesh.node_ptr(idx(type,nx,i,j+3)  ));
+                  elem->set_node(4, mesh.node_ptr(idx(type,nx,i+1,j)  ));
+                  elem->set_node(5, mesh.node_ptr(idx(type,nx,i+2,j)));
+                  elem->set_node(6, mesh.node_ptr(idx(type,nx,i+3,j+1)));
+                  elem->set_node(7, mesh.node_ptr(idx(type,nx,i+3,j+2)));
+                  elem->set_node(8, mesh.node_ptr(idx(type,nx,i+2,j+3)));
+                  elem->set_node(9, mesh.node_ptr(idx(type,nx,i+1,j+3)));
+                  elem->set_node(10, mesh.node_ptr(idx(type,nx,i,j+2)));
+                  elem->set_node(11, mesh.node_ptr(idx(type,nx,i,j+1)));
+                  elem->set_node(12, mesh.node_ptr(idx(type,nx,i+1,j+1)));
+                  elem->set_node(13, mesh.node_ptr(idx(type,nx,i+2,j+1)));
+                  elem->set_node(14, mesh.node_ptr(idx(type,nx,i+2,j+2)));
+                  elem->set_node(15, mesh.node_ptr(idx(type,nx,i+1,j+2)));
+                }
+              break;
+            };
+
+
+          case C0POLYGON:
+          {
+            // Build a 2D paving using hexagons (center), quads (part of y-boundary)
+            // and triangles (x-boundaries).
+            // Vector to re-use previously created nodes
+            std::vector<Node *> node_list;
+
+            // Start with a layer of triangles on the boundary
+            const auto dx_tri = Real(1) / nx;
+            const auto dy_tri = Real(1) / (ny + 1);
+            std::unique_ptr<Elem> new_elem;
+            for (const auto i : make_range(nx + 1))
+            {
+              // Make new nodes for bottom layer of triangles
+              Node *node0, *node1, *node2;
+              if (i == 0)
+              {
+                node0 = mesh.add_point(Point(0., 0, 0.));
+                node1 = mesh.add_point(Point(0., dy_tri / 2., 0.));
+                node2 = mesh.add_point(Point(dx_tri / 2., 0., 0.));
+                node_list.push_back(node0);
+                node_list.push_back(node1);
+                node_list.push_back(node2);
+              }
+              else if (i < nx)
+              {
+                node0 = node_list.back();
+                node1 = mesh.add_point(Point((i)*dx_tri, dy_tri / 2., 0.));
+                node2 = mesh.add_point(Point((i + 1. / 2.) * dx_tri, 0., 0.));
+                node_list.push_back(node1);
+                node_list.push_back(node2);
+              }
+              else
+              {
+                node0 = node_list.back();
+                node1 = mesh.add_point(Point((i)*dx_tri, dy_tri / 2., 0.));
+                node2 = mesh.add_point(Point((i)*dx_tri, 0., 0.));
+                node_list.push_back(node1);
+                node_list.push_back(node2);
+              }
+
+              new_elem = std::make_unique<C0Polygon>(3);
+              // Switch to Tri3 when exodus default output supports element type mixes
+              new_elem->set_node(0, node0);
+              new_elem->set_node(1, node1);
+              new_elem->set_node(2, node2);
+              auto * elem = mesh.add_elem(std::move(new_elem));
+
+              // Set boundaries
+              if (i == 0)
+                boundary_info.add_side(elem, 0, 3); // left
+              else if (i == nx)
+                boundary_info.add_side(elem, 1, 1); // right
+              boundary_info.add_side(elem, 2, 0); // bottom
+            }
+            // Start with the second node to build hexagons
+            unsigned int running_index = 1;
+
+            // Build layers of hexagons
+            const auto hex_side =
+                (Real(1) - (ny == 1 ?
+                             dy_tri :
+                             (Real(1) + (ny - 1) / 2.) * dy_tri)) / ny;
+            for (const auto j : make_range(ny))
+            {
+              for (const auto i : make_range(nx + (j % 2)))
+              {
+                if ((j % 2 == 0) || ((i > 0) && (i < nx)))
+                {
+                  Node *n0, *n1, *n2, *n3, *n4, *n5;
+                  n0 = node_list[running_index++];
+                  n1 = node_list[running_index++];
+                  n2 = node_list[running_index];
+
+                  if (i == 0)
+                  {
+                    n3 = mesh.add_point(Point(*n0) + RealVectorValue(0, hex_side, 0));
+                    node_list.push_back(n3);
+                  }
+                  else
+                    n3 = node_list.back();
+
+                  n4 = mesh.add_point(Point(*n1) + RealVectorValue(0, hex_side + dy_tri, 0));
+                  n5 = mesh.add_point(Point(*n2) + RealVectorValue(0, hex_side, 0));
+                  node_list.push_back(n4);
+                  node_list.push_back(n5);
+
+                  new_elem = std::make_unique<libMesh::C0Polygon>(6);
+                  new_elem->set_node(0, n0);
+                  new_elem->set_node(1, n1);
+                  new_elem->set_node(2, n2);
+                  new_elem->set_node(3, n5);
+                  new_elem->set_node(4, n4);
+                  new_elem->set_node(5, n3);
+                  auto * elem = mesh.add_elem(std::move(new_elem));
+
+                  // Set boundaries
+                  if (i == 0)
+                    boundary_info.add_side(elem, 5, 3); // left
+                  else if (i == nx)
+                    boundary_info.add_side(elem, 2, 1); // right
+                }
+                // The hexagons are offset, so we build on a quad on each external side to fill
+                else if (i == 0 || i == nx)
+                {
+                  Node *n0, *n1, *n2, *n3;
+                  n0 = node_list[running_index++];
+                  n1 = node_list[running_index];
+
+                  if (i == 0)
+                  {
+                    n2 = mesh.add_point(Point(*n0) + RealVectorValue(0, hex_side + dy_tri, 0));
+                    node_list.push_back(n2);
+                    n3 = mesh.add_point(Point(*n1) + RealVectorValue(0, hex_side, 0));
+                  }
+                  else
+                  {
+                    n2 = node_list.back();
+                    n3 = mesh.add_point(Point(*n1) + RealVectorValue(0, hex_side + dy_tri, 0));
+                  }
+                  node_list.push_back(n3);
+
+                  new_elem = std::make_unique<C0Polygon>(4);
+                  // Switch to Quad4 when exodus default output supports element type mixes
+                  new_elem->set_node(0, n0);
+                  new_elem->set_node(1, n1);
+                  new_elem->set_node(3, n2);
+                  new_elem->set_node(2, n3);
+                  auto * elem = mesh.add_elem(std::move(new_elem));
+
+                  // Set boundaries
+                  if (i == 0)
+                    boundary_info.add_side(elem, 3, 3); // left
+                  else if (i == nx)
+                    boundary_info.add_side(elem, 1, 1); // right
+                }
+                else
+                  libmesh_assert(false);
+              }
+              // Increment once to switch to next 'row' of nodes
+              running_index++;
+
+              // Skip lower right corner node
+              if (j == 0)
+                running_index++;
+            }
+
+            // Build a final layer of triangles
+            const bool ny_odd = (ny % 2 == 1);
+            for (const auto i : make_range(nx + ny_odd))
+            {
+              // Use existing nodes, except at the corners
+              Node *node0, *node1, *node2;
+              if (i == 0 && ny_odd)
+              {
+                node0 = mesh.add_point(Point(0., 1., 0.));
+                node1 = node_list[running_index++];
+                node2 = node_list[running_index];
+              }
+              else if (i < nx)
+              {
+                node0 = node_list[running_index++];
+                node1 = node_list[running_index++];
+                node2 = node_list[running_index];
+              }
+              // This case only reached if ny is odd and we are using a triangle in top right corner
+              else
+              {
+                node0 = node_list[running_index++];
+                node1 = node_list[running_index];
+                node2 = mesh.add_point(Point(1., 1., 0.));
+              }
+
+              new_elem = std::make_unique<C0Polygon>(3);
+              // Switch to Tri3 when exodus default output supports element type mixes
+              new_elem->set_node(0, node0);
+              new_elem->set_node(1, node1);
+              new_elem->set_node(2, node2);
+              auto * elem = mesh.add_elem(std::move(new_elem));
+
+              // Set boundaries
+              if (i == 0)
+                boundary_info.add_side(elem, 0, 3); // left
+              else if (i == nx)
+                boundary_info.add_side(elem, 1, 1); // right
+              boundary_info.add_side(elem, 2, 2); // top
+
+            }
+            break;
+          }
+
+
           default:
             libmesh_error_msg("ERROR: Unrecognized 2D element type == " << Utility::enum_to_string(type));
           }
@@ -913,11 +1190,13 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
           }
         else // !gauss_lobatto_grid
           {
-            for (Node * node : mesh.node_ptr_range())
-              {
-                (*node)(0) = ((*node)(0))*(xmax-xmin) + xmin;
-                (*node)(1) = ((*node)(1))*(ymax-ymin) + ymin;
-              }
+            Threads::parallel_for_each
+              (mesh.node_stored_range(),
+               [xmin, xmax, ymin, ymax](Node * node)
+               {
+                 (*node)(0) = (*node)(0)*(xmax-xmin) + xmin;
+                 (*node)(1) = ((*node)(1))*(ymax-ymin) + ymin;
+               });
           }
 
         // Add sideset names to boundary info
@@ -965,6 +1244,7 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
           case HEX8:
           case HEX20:
           case HEX27:
+          case C0POLYHEDRON:
           case TET4:  // TET4's are created from an initial HEX27 discretization
           case TET10: // TET10's are created from an initial HEX27 discretization
           case TET14: // TET14's are created from an initial HEX27 discretization
@@ -1001,8 +1281,19 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
           case INVALID_ELEM:
           case HEX8:
           case PRISM6:
+          case C0POLYHEDRON:
             {
-              mesh.reserve_nodes( (nx+1)*(ny+1)*(nz+1) );
+              const dof_id_type grid_nodes =
+                cast_int<dof_id_type>((nx+1)*(ny+1)*(nz+1));
+
+              // Reserve one interior node per polyhedron for the robust
+              // fallback tetrahedralization used when the preferred
+              // tetrahedralization cannot be constructed.
+              const dof_id_type mid_polyhedron_nodes =
+                (type == C0POLYHEDRON) ?
+                cast_int<dof_id_type>(nx*ny*nz) : 0;
+
+              mesh.reserve_nodes(grid_nodes + mid_polyhedron_nodes);
               break;
             }
 
@@ -1061,6 +1352,7 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
           case INVALID_ELEM:
           case HEX8:
           case PRISM6:
+          case C0POLYHEDRON:
             {
               for (unsigned int k=0; k<=nz; k++)
                 for (unsigned int j=0; j<=ny; j++)
@@ -1186,6 +1478,69 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
                       elem->set_node(5, mesh.node_ptr(idx(type,nx,ny,i+1,j,k+1)  ));
                       elem->set_node(6, mesh.node_ptr(idx(type,nx,ny,i+1,j+1,k+1)));
                       elem->set_node(7, mesh.node_ptr(idx(type,nx,ny,i,j+1,k+1)  ));
+
+                      if (k == 0)
+                        boundary_info.add_side(elem, 0, 0);
+
+                      if (k == (nz-1))
+                        boundary_info.add_side(elem, 5, 5);
+
+                      if (j == 0)
+                        boundary_info.add_side(elem, 1, 1);
+
+                      if (j == (ny-1))
+                        boundary_info.add_side(elem, 3, 3);
+
+                      if (i == 0)
+                        boundary_info.add_side(elem, 4, 4);
+
+                      if (i == (nx-1))
+                        boundary_info.add_side(elem, 2, 2);
+                    }
+              break;
+            }
+
+
+          case C0POLYHEDRON:
+            {
+              const std::array<std::array<unsigned int, 4>, 6> side_nodes =
+                {{{0, 1, 2, 3},   // min z
+                  {0, 1, 5, 4},   // min y
+                  {2, 6, 5, 1},   // max x
+                  {2, 3, 7, 6},   // max y
+                  {0, 4, 7, 3},   // min x
+                  {5, 6, 7, 4}}}; // max z
+
+              for (unsigned int k=0; k<nz; k++)
+                for (unsigned int j=0; j<ny; j++)
+                  for (unsigned int i=0; i<nx; i++)
+                    {
+                      std::array<Node *, 8> elem_nodes =
+                        {{mesh.node_ptr(idx(type,nx,ny,i,j,k)      ),
+                          mesh.node_ptr(idx(type,nx,ny,i+1,j,k)    ),
+                          mesh.node_ptr(idx(type,nx,ny,i+1,j+1,k)  ),
+                          mesh.node_ptr(idx(type,nx,ny,i,j+1,k)    ),
+                          mesh.node_ptr(idx(type,nx,ny,i,j,k+1)    ),
+                          mesh.node_ptr(idx(type,nx,ny,i+1,j,k+1)  ),
+                          mesh.node_ptr(idx(type,nx,ny,i+1,j+1,k+1)),
+                          mesh.node_ptr(idx(type,nx,ny,i,j+1,k+1)  )}};
+
+                      std::vector<std::shared_ptr<Polygon>> sides(side_nodes.size());
+                      for (auto s : index_range(side_nodes))
+                        {
+                          sides[s] = std::make_shared<C0Polygon>(side_nodes[s].size());
+                          for (auto n : index_range(side_nodes[s]))
+                            sides[s]->set_node(n, elem_nodes[side_nodes[s][n]]);
+                        }
+
+                      std::unique_ptr<Node> mid_elem_node;
+                      std::unique_ptr<Elem> new_elem =
+                        std::make_unique<C0Polyhedron>(sides, mid_elem_node);
+                      if (mid_elem_node)
+                        mesh.add_node(std::move(mid_elem_node));
+
+                      new_elem->set_id() = elem_id++;
+                      Elem * elem = mesh.add_elem(std::move(new_elem));
 
                       if (k == 0)
                         boundary_info.add_side(elem, 0, 0);
@@ -1490,12 +1845,14 @@ void MeshTools::Generation::build_cube(UnstructuredMesh & mesh,
           }
         else // !gauss_lobatto_grid
           {
-            for (unsigned int p=0; p<mesh.n_nodes(); p++)
-              {
-                mesh.node_ref(p)(0) = (mesh.node_ref(p)(0))*(xmax-xmin) + xmin;
-                mesh.node_ref(p)(1) = (mesh.node_ref(p)(1))*(ymax-ymin) + ymin;
-                mesh.node_ref(p)(2) = (mesh.node_ref(p)(2))*(zmax-zmin) + zmin;
-              }
+            Threads::parallel_for_each
+              (mesh.node_stored_range(),
+               [xmin, xmax, ymin, ymax, zmin, zmax](Node * node)
+               {
+                 (*node)(0) = ((*node)(0))*(xmax-xmin) + xmin;
+                 (*node)(1) = ((*node)(1))*(ymax-ymin) + ymin;
+                 (*node)(2) = ((*node)(2))*(zmax-zmin) + zmin;
+               });
           }
 
 
@@ -1781,6 +2138,7 @@ void MeshTools::Generation::build_sphere (UnstructuredMesh & mesh,
       case QUADSHELL8:
       case QUAD9:
       case QUADSHELL9:
+      case QUAD16:
         mesh.set_mesh_dimension(2);
         break;
       case EDGE2:
@@ -2140,62 +2498,14 @@ void MeshTools::Generation::build_sphere (UnstructuredMesh & mesh,
 
       mesh_refinement.uniformly_refine(1);
 
-      for (const auto & elem : mesh.active_element_ptr_range())
-        for (auto s : elem->side_index_range())
-          if (elem->neighbor_ptr(s) == nullptr || (mesh.mesh_dimension() == 2 && !flat))
-            {
-              elem->build_side_ptr(side, s);
-
-              // Pop each point to the sphere boundary.  Keep track of
-              // any points we don't own, so we can push their "moved"
-              // status to their owners.
-              for (auto n : side->node_index_range())
-                {
-                  Node & side_node = side->node_ref(n);
-                  side_node =
-                    sphere.closest_point(side->point(n));
-
-                  if (!is_replicated &&
-                      side_node.processor_id() != mesh.processor_id())
-                    moved_ghost_nodes.insert(side_node.id());
-                }
-            }
-
-      if (!is_replicated)
-        {
-          std::map<processor_id_type, std::vector<dof_id_type>> moved_nodes_map;
-          for (auto id : moved_ghost_nodes)
-            {
-              const Node & node = mesh.node_ref(id);
-              moved_nodes_map[node.processor_id()].push_back(node.id());
-            }
-
-          auto action_functor =
-            [& mesh, & sphere]
-            (processor_id_type /* pid */,
-             const std::vector<dof_id_type> & my_moved_nodes)
-            {
-              for (auto id : my_moved_nodes)
-                {
-                  Node & node = mesh.node_ref(id);
-                  node = sphere.closest_point(node);
-                }
-            };
-
-          // First get new node positions to their owners
-          Parallel::push_parallel_vector_data
-            (mesh.comm(), moved_nodes_map, action_functor);
-
-          // Then get node positions to anyone else with them ghosted
-          SyncNodalPositions sync_object(mesh);
-          Parallel::sync_dofobject_data_by_id
-            (mesh.comm(), mesh.nodes_begin(), mesh.nodes_end(),
-             sync_object);
-        }
+      const bool move_only_boundary_nodes =
+        mesh.mesh_dimension() != 2 || flat;
+      MeshTools::Modification::interpolate_surface
+        (mesh, sphere, /*ids=*/{}, move_only_boundary_nodes);
     }
 
   // A DistributedMesh needs a little prep before flattening
-  if (is_replicated)
+  if (!is_replicated)
     mesh.prepare_for_use();
 
   // The mesh now contains a refinement hierarchy due to the refinements
@@ -2248,8 +2558,8 @@ void MeshTools::Generation::build_sphere (UnstructuredMesh & mesh,
   // The meshes could probably use some smoothing.
   if (mesh.mesh_dimension() > 1)
     {
-      LaplaceMeshSmoother smoother(mesh);
-      smoother.smooth(n_smooth);
+      LaplaceMeshSmoother smoother(mesh, n_smooth);
+      smoother.smooth();
     }
 
   // We'll give the whole sphere surface a boundary id of 0

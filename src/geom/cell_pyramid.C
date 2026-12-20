@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -21,6 +21,7 @@
 // Local includes
 #include "libmesh/cell_pyramid.h"
 #include "libmesh/cell_pyramid5.h"
+#include "libmesh/enum_elem_quality.h"
 #include "libmesh/face_tri3.h"
 #include "libmesh/face_quad4.h"
 
@@ -33,7 +34,7 @@ const int Pyramid::num_sides;
 const int Pyramid::num_edges;
 const int Pyramid::num_children;
 
-const Real Pyramid::_master_points[14][3] =
+const Real Pyramid::_master_points[18][3] =
   {
     {-1, -1, 0},
     {1, -1, 0},
@@ -44,11 +45,15 @@ const Real Pyramid::_master_points[14][3] =
     {1, 0, 0},
     {0, 1, 0},
     {-1, 0, 0},
-    {0, -0.5, 0.5},
-    {0.5, 0, 0.5},
-    {0, 0.5, 0.5},
-    {-0.5, 0, 0.5},
-    {0, 0, 0}
+    {-0.5, -0.5, 0.5},
+    {0.5, -0.5, 0.5},
+    {0.5, 0.5, 0.5},
+    {-0.5, 0.5, 0.5},
+    {0, 0, 0},
+    {0, -Real(2)/3, Real(1)/3},
+    { Real(2)/3, 0, Real(1)/3},
+    {0,  Real(2)/3, Real(1)/3},
+    {-Real(2)/3, 0, Real(1)/3}
   };
 
 const unsigned int Pyramid::edge_sides_map[8][2] =
@@ -317,6 +322,17 @@ bool Pyramid::on_reference_element(const Point & p,
           ( eta - 1. + zeta <= 0.+eps) &&
           ( -xi - 1. + zeta <= 0.+eps) &&
           (            zeta >= 0.-eps));
+}
+
+
+
+std::pair<Real, Real> Pyramid::qual_bounds (const ElemQuality) const
+{
+  // No suggested ranges have yet been established for any of the
+  // metrics Quality::valid() lists for pyramids, so we always return
+  // the (-1, -1) sentinel.
+  libmesh_warning("Invalid quality measure chosen.");
+  return std::make_pair(Real(-1), Real(-1));
 }
 
 

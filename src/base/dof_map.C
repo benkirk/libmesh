@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -33,6 +33,7 @@
 #include "libmesh/int_range.h"
 #include "libmesh/mesh_base.h"
 #include "libmesh/mesh_tools.h"
+#include "libmesh/node_range.h"
 #include "libmesh/numeric_vector.h"
 #include "libmesh/periodic_boundary_base.h"
 #include "libmesh/periodic_boundaries.h"
@@ -40,6 +41,9 @@
 #include "libmesh/sparsity_pattern.h"
 #include "libmesh/threads.h"
 #include "libmesh/static_condensation_dof_map.h"
+#include "libmesh/constraint_elimination_dof_map.h"
+#include "libmesh/system.h"
+#include "libmesh/parallel_fe_type.h"
 
 // TIMPI includes
 #include "timpi/parallel_implementation.h"
@@ -60,7 +64,7 @@ namespace libMesh
 std::unique_ptr<SparsityPattern::Build>
 DofMap::build_sparsity (const MeshBase & mesh,
                         const bool calculate_constrained,
-                        const bool use_condensed_system) const
+                        const ReducedDofMap * const reduced) const
 {
   libmesh_assert (mesh.is_prepared());
 
@@ -79,13 +83,6 @@ DofMap::build_sparsity (const MeshBase & mesh,
   // between neighbor dofs
   bool implicit_neighbor_dofs = this->use_coupled_neighbor_dofs(mesh);
 
-  const StaticCondensationDofMap * sc = nullptr;
-  if (use_condensed_system)
-    {
-      libmesh_assert(this->has_static_condensation());
-      sc = _sc.get();
-    }
-
   // We can compute the sparsity pattern in parallel on multiple
   // threads.  The goal is for each thread to compute the full sparsity
   // pattern for a subset of elements.  These sparsity patterns can
@@ -99,12 +96,18 @@ DofMap::build_sparsity (const MeshBase & mesh,
      this->_dof_coupling,
      this->_coupling_functors,
      implicit_neighbor_dofs,
-     need_full_sparsity_pattern,
+     _need_full_sparsity_pattern,
      calculate_constrained,
-     sc);
+     reduced);
 
-  Threads::parallel_reduce (ConstElemRange (mesh.active_local_elements_begin(),
-                                            mesh.active_local_elements_end()), *sp);
+#ifdef LIBMESH_ENABLE_PERIODIC
+  // Coupling functors may read the mesh's periodic boundary sets, and
+  // a rebuild of that list is not thread-safe so we do it here outside
+  // of the threaded range.
+  mesh.periodic_boundary_sets();
+#endif
+
+  Threads::parallel_reduce (mesh.active_local_element_stored_range(), *sp);
 
   sp->parallel_sync();
 
@@ -146,7 +149,6 @@ DofMap::DofMap(const unsigned int number,
   _mesh(mesh),
   _matrices(),
   _first_scalar_df(),
-  _send_list(),
   _augment_sparsity_pattern(nullptr),
   _extra_sparsity_function(nullptr),
   _extra_sparsity_context(nullptr),
@@ -155,7 +157,8 @@ DofMap::DofMap(const unsigned int number,
   _extra_send_list_context(nullptr),
   _default_coupling(std::make_unique<DefaultCoupling>()),
   _default_evaluating(std::make_unique<DefaultCoupling>()),
-  need_full_sparsity_pattern(false),
+  _need_full_sparsity_pattern(false),
+  _need_ghost_constraints(false),
   _n_SCALAR_dofs(0)
 #ifdef LIBMESH_ENABLE_AMR
   , _first_old_scalar_df()
@@ -190,6 +193,10 @@ DofMap::DofMap(const unsigned int number,
 #ifdef LIBMESH_ENABLE_PERIODIC
   _default_coupling->set_periodic_boundaries(_periodic_boundaries.get());
   _default_evaluating->set_periodic_boundaries(_periodic_boundaries.get());
+
+  // Mesh ghosting functors that use every set, e.g. the default
+  // ghosting functor, can now see this DofMap's periodic boundaries
+  _mesh.add_periodic_boundaries(*_periodic_boundaries);
 #endif
 
   this->add_coupling_functor(*_default_coupling);
@@ -207,10 +214,27 @@ DofMap::~DofMap()
   // need to remove those from the mesh too before we die.
   _mesh.remove_ghosting_functor(*_default_coupling);
   _mesh.remove_ghosting_functor(*_default_evaluating);
+
+#ifdef LIBMESH_ENABLE_PERIODIC
+  _mesh.remove_periodic_boundaries(*_periodic_boundaries);
+#endif
 }
 
 
 #ifdef LIBMESH_ENABLE_PERIODIC
+
+#ifdef LIBMESH_ENABLE_DEPRECATED
+PeriodicBoundaries * DofMap::get_periodic_boundaries()
+{
+  libmesh_deprecated();
+
+  // The caller may change the set through the returned pointer
+  _mesh.invalidate_periodic_boundary_sets();
+  return _periodic_boundaries.get();
+}
+#endif
+
+
 
 bool DofMap::is_periodic_boundary (const boundary_id_type boundaryid) const
 {
@@ -221,15 +245,6 @@ bool DofMap::is_periodic_boundary (const boundary_id_type boundaryid) const
 }
 
 #endif
-
-
-
-// void DofMap::add_variable (const Variable & var)
-// {
-//   libmesh_not_implemented();
-//   _variables.push_back (var);
-// }
-
 
 void DofMap::set_error_on_cyclic_constraint(bool error_on_cyclic_constraint)
 {
@@ -242,33 +257,6 @@ void DofMap::set_error_on_constraint_loop(bool error_on_constraint_loop)
 {
   _error_on_constraint_loop = error_on_constraint_loop;
 }
-
-
-
-void DofMap::add_variable_group (VariableGroup var_group)
-{
-  // Ensure that we are not duplicating an existing entry in _variable_groups
-  if (std::find(_variable_groups.begin(), _variable_groups.end(), var_group) == _variable_groups.end())
-  {
-   const unsigned int vg = cast_int<unsigned int>(_variable_groups.size());
-
-   _variable_groups.push_back(std::move(var_group));
-
-    VariableGroup & new_var_group = _variable_groups.back();
-
-    for (auto var : make_range(new_var_group.n_variables()))
-    {
-      auto var_instance = new_var_group(var);
-      const auto vn = var_instance.number();
-      _variables.push_back (std::move(var_instance));
-      _variable_group_numbers.push_back (vg);
-      _var_to_vg.emplace(vn, vg);
-    }
-  }
-  // End if check for var_group in _variable_groups
-
-}
-
 
 
 void DofMap::attach_matrix (SparseMatrix<Number> & matrix)
@@ -284,7 +272,7 @@ void DofMap::attach_matrix (SparseMatrix<Number> & matrix)
   this->update_sparsity_pattern(matrix);
 
   if (matrix.need_full_sparsity_pattern())
-    need_full_sparsity_pattern = true;
+    _need_full_sparsity_pattern = true;
 }
 
 
@@ -315,7 +303,7 @@ void DofMap::update_sparsity_pattern(SparseMatrix<Number> & matrix) const
         {
           // We'd better have already computed the full sparsity
           // pattern if we need it here
-          libmesh_assert(need_full_sparsity_pattern);
+          libmesh_assert(_need_full_sparsity_pattern);
 
           matrix.update_sparsity_pattern (_sp->get_sparsity_pattern());
         }
@@ -551,18 +539,21 @@ void DofMap::reinit
   //------------------------------------------------------------
   // Clear the old_dof_objects for all the nodes
   // and elements so that we can overwrite them
-  for (auto & node : mesh.node_ptr_range())
-    {
-      node->clear_old_dof_object();
-      libmesh_assert (!node->get_old_dof_object());
-    }
+  Threads::parallel_for_each
+    (mesh.node_stored_range(),
+     [](Node * node)
+     {
+       node->clear_old_dof_object();
+       libmesh_assert (!node->get_old_dof_object());
+     });
 
-  for (auto & elem : mesh.element_ptr_range())
-    {
-      elem->clear_old_dof_object();
-      libmesh_assert (!elem->get_old_dof_object());
-    }
-
+  Threads::parallel_for_each
+    (mesh.element_stored_range(),
+     [](Elem * elem)
+     {
+       elem->clear_old_dof_object();
+       libmesh_assert (!elem->get_old_dof_object());
+     });
 
   //------------------------------------------------------------
   // Set the old_dof_objects for the elements that
@@ -594,12 +585,20 @@ void DofMap::reinit
   // handle new \p DofObjects that may have just been created
 
   // All the nodes
-  for (auto & node : mesh.node_ptr_range())
-    node->set_n_vars_per_group(sys_num, n_vars_per_group);
+  Threads::parallel_for_each
+    (mesh.node_stored_range(),
+     [sys_num, n_vars_per_group](Node * node)
+     {
+       node->set_n_vars_per_group(sys_num, n_vars_per_group);
+     });
 
   // All the elements
-  for (auto & elem : mesh.element_ptr_range())
-    elem->set_n_vars_per_group(sys_num, n_vars_per_group);
+  Threads::parallel_for_each
+    (mesh.element_stored_range(),
+     [sys_num, n_vars_per_group](Elem * elem)
+     {
+       elem->set_n_vars_per_group(sys_num, n_vars_per_group);
+     });
 
   // Zero _n_SCALAR_dofs, it will be updated below.
   this->_n_SCALAR_dofs = 0;
@@ -613,12 +612,7 @@ void DofMap::reinit
       const unsigned int n_var_in_group = vg_description.n_variables();
       const FEType & base_fe_type        = vg_description.type();
 
-      const bool add_p_level =
-#ifdef LIBMESH_ENABLE_AMR
-          !_dont_p_refine.count(vg);
-#else
-          false;
-#endif
+      const bool add_p_level = base_fe_type.p_refinement;
 
       // Don't need to loop over elements for a SCALAR variable
       // Just increment _n_SCALAR_dofs
@@ -888,12 +882,21 @@ void DofMap::invalidate_dofs(MeshBase & mesh) const
   const unsigned int sys_num = this->sys_number();
 
   // All the nodes
-  for (auto & node : mesh.node_ptr_range())
-    node->invalidate_dofs(sys_num);
+  Threads::parallel_for_each
+    (mesh.node_stored_range(),
+     [sys_num](Node * node)
+     {
+       node->invalidate_dofs(sys_num);
+     });
 
   // All the active elements.
-  for (auto & elem : mesh.active_element_ptr_range())
-    elem->invalidate_dofs(sys_num);
+  Threads::parallel_for_each
+    (mesh.element_stored_range(),
+     [sys_num](Elem * elem)
+     {
+       if (elem->active())
+         elem->invalidate_dofs(sys_num);
+     });
 }
 
 
@@ -950,10 +953,12 @@ void DofMap::clear()
   _variable_groups.clear();
   _var_to_vg.clear();
   _variable_group_numbers.clear();
+  _array_variables.clear();
   _first_scalar_df.clear();
   this->clear_send_list();
   this->clear_sparsity();
-  need_full_sparsity_pattern = false;
+  _need_full_sparsity_pattern = false;
+  _need_ghost_constraints = false;
 
 #ifdef LIBMESH_ENABLE_AMR
 
@@ -961,6 +966,9 @@ void DofMap::clear()
   _stashed_dof_constraints.clear();
   _primal_constraint_values.clear();
   _adjoint_constraint_values.clear();
+#ifdef LIBMESH_ENABLE_DIRICHLET
+  _dirichlet_cache = DirichletConstraintCache();
+#endif
   _n_old_dfs = 0;
   _first_old_df.clear();
   _end_old_df.clear();
@@ -971,6 +979,8 @@ void DofMap::clear()
   _matrices.clear();
   if (_sc)
     _sc->clear();
+  if (_constraint_elimination)
+    _constraint_elimination->clear();
 }
 
 
@@ -999,6 +1009,11 @@ std::size_t DofMap::distribute_dofs (MeshBase & mesh)
   const std::map<const Node *, std::set<subdomain_id_type>>
     constraining_subdomains =
     this->calculate_constraining_subdomains();
+
+#ifdef LIBMESH_ENABLE_DIRICHLET
+  // New degree of freedom indices invalidate every cached constraint
+  _dirichlet_cache = DirichletConstraintCache();
+#endif
 
   // re-init in case the mesh has changed
   this->reinit(mesh,
@@ -1972,9 +1987,10 @@ bool DofMap::use_coupled_neighbor_dofs(const MeshBase & /*mesh*/) const
   {
     bool all_discontinuous_dofs = true;
 
-    for (auto var : make_range(this->n_variables()))
-      if (FEInterface::get_continuity(this->variable_type(var)) !=  DISCONTINUOUS)
-        all_discontinuous_dofs = false;
+    // We may call this method even without ever having initialized our data
+      for (auto var : index_range(this->_variables))
+        if (FEInterface::get_continuity(this->variable_type(var)) !=  DISCONTINUOUS)
+          all_discontinuous_dofs = false;
 
     if (all_discontinuous_dofs)
       implicit_neighbor_dofs = true;
@@ -1995,12 +2011,12 @@ void DofMap::compute_sparsity(const MeshBase & mesh)
   for (const auto & mat : _matrices)
     {
       mat->attach_sparsity_pattern (*_sp);
-      if (need_full_sparsity_pattern)
+      if (_need_full_sparsity_pattern)
         mat->update_sparsity_pattern (_sp->get_sparsity_pattern());
     }
   // If we don't need the full sparsity pattern anymore, free the
   // parts of it we don't need.
-  if (!need_full_sparsity_pattern)
+  if (!_need_full_sparsity_pattern)
     _sp->clear_full_sparsity();
 }
 
@@ -2364,6 +2380,29 @@ void DofMap::dof_indices (const Elem * const elem,
       p_level);
 }
 
+void DofMap::array_dof_indices(const Elem * const elem,
+                               std::vector<dof_id_type> & di,
+                               const unsigned int vn,
+                               int p_level) const
+{
+  auto dof_indices_functor = [elem, p_level, this](std::vector<dof_id_type> & functor_di,
+                                                   const unsigned int functor_vn) {
+    this->dof_indices(elem, functor_di, functor_vn, p_level);
+  };
+  this->array_dof_indices(dof_indices_functor, di, vn);
+}
+
+void DofMap::array_dof_indices(const Node * const node,
+                               std::vector<dof_id_type> & di,
+                               const unsigned int vn) const
+{
+  auto dof_indices_functor = [node, this](std::vector<dof_id_type> & functor_di,
+                                          const unsigned int functor_vn) {
+    this->dof_indices(node, functor_di, functor_vn);
+  };
+  this->array_dof_indices(dof_indices_functor, di, vn);
+}
+
 void DofMap::dof_indices (const Node * const node,
                           std::vector<dof_id_type> & di) const
 {
@@ -2504,7 +2543,10 @@ void DofMap::_node_dof_indices (const Elem & elem,
   // function with a million arguments and hoping the compiler inlines
   // it properly into one of our most highly trafficked functions.
 
-  LOG_SCOPE("_node_dof_indices()", "DofMap");
+  // dof_indices() is a relatively light-weight function; the cost of
+  // the logging code itself is roughly on par with the time required
+  // to call dof_indices().
+  // LOG_SCOPE("_node_dof_indices()", "DofMap");
 
   const unsigned int sys_num = this->sys_number();
   const auto [vg, vig] =
@@ -2516,12 +2558,7 @@ void DofMap::_node_dof_indices (const Elem & elem,
   const bool extra_hanging_dofs =
     FEInterface::extra_hanging_dofs(fe_type);
 
-  const bool add_p_level =
-#ifdef LIBMESH_ENABLE_AMR
-      !_dont_p_refine.count(vg);
-#else
-      false;
-#endif
+  const bool add_p_level = fe_type.p_refinement;
 
   // There is a potential problem with h refinement.  Imagine a
   // quad9 that has a linear FE on it.  Then, on the hanging side,
@@ -2618,7 +2655,10 @@ void DofMap::SCALAR_dof_indices (std::vector<dof_id_type> & di,
 #endif
                                  ) const
 {
-  LOG_SCOPE("SCALAR_dof_indices()", "DofMap");
+  // dof_indices() is a relatively light-weight function; the cost of
+  // the logging code itself is roughly on par with the time required
+  // to call dof_indices().
+  // LOG_SCOPE("SCALAR_dof_indices()", "DofMap");
 
   libmesh_assert(this->variable(vn).type().family == SCALAR);
 
@@ -2699,7 +2739,10 @@ void DofMap::old_dof_indices (const Elem * const elem,
                               std::vector<dof_id_type> & di,
                               const unsigned int vn) const
 {
-  LOG_SCOPE("old_dof_indices()", "DofMap");
+  // dof_indices() is a relatively light-weight function; the cost of
+  // the logging code itself is roughly on par with the time required
+  // to call dof_indices().
+  // LOG_SCOPE("old_dof_indices()", "DofMap");
 
   libmesh_assert(elem);
 
@@ -2765,12 +2808,8 @@ void DofMap::old_dof_indices (const Elem * const elem,
                     // or just for the specified variable
 
                     FEType fe_type = var.type();
-                    const bool add_p_level =
-#ifdef LIBMESH_ENABLE_AMR
-                        !_dont_p_refine.count(vg);
-#else
-                        false;
-#endif
+                    const bool add_p_level = fe_type.p_refinement;
+
                     // Increase the polynomial order on p refined elements,
                     // but make sure you get the right polynomial order for
                     // the OLD degrees of freedom
@@ -3145,7 +3184,280 @@ void DofMap::create_static_condensation(MeshBase & mesh, System & sys)
 void DofMap::reinit_static_condensation()
 {
   if (_sc)
-    _sc->reinit();
+    {
+      // Static condensation reduces the space SNES solves on, which excludes constrained dofs when
+      // they are eliminated
+      _sc->set_parent(_constraint_elimination.get());
+      _sc->reinit();
+    }
+}
+
+void DofMap::create_constraint_elimination(MeshBase & mesh, System & sys)
+{
+  _constraint_elimination = std::make_unique<ConstraintEliminationDofMap>(mesh, sys, *this);
+}
+
+void DofMap::reinit_constraint_elimination()
+{
+  if (_constraint_elimination)
+    _constraint_elimination->reinit();
+}
+
+const ReducedDofMap * DofMap::reduced_space() const
+{
+  return _constraint_elimination.get();
+}
+
+unsigned int DofMap::add_variable(System & sys,
+                                  std::string_view var,
+                                  const FEType & type,
+                                  const std::set<subdomain_id_type> * const active_subdomains)
+{
+  parallel_object_only(); // Not strictly needed, but the only safe way to keep in sync
+
+  libmesh_assert(this->comm().verify(std::string(var)));
+  libmesh_assert(this->comm().verify(type));
+  libmesh_assert(this->comm().verify((active_subdomains == nullptr)));
+
+  if (active_subdomains)
+    libmesh_assert(this->comm().verify(active_subdomains->size()));
+
+  // Make sure the variable isn't there already
+  // or if it is, that it's the type we want
+  for (auto v : make_range(this->n_vars()))
+    if (this->variable_name(v) == var)
+      {
+        if (this->variable_type(v) == type)
+          {
+            // Check whether the existing variable's active subdomains also matches
+            // the incoming variable's active subdomains. If they don't match, then
+            // either it is an error by the user or the user is trying to change the
+            // subdomain restriction after the variable has already been added, which
+            // is not supported.
+            const Variable & existing_var = this->variable(v);
+
+            // Check whether active_subdomains is not provided/empty and the existing_var is
+            // implicitly_active()
+            bool check1 = (!active_subdomains || active_subdomains->empty()) &&
+                          existing_var.implicitly_active();
+
+            // Check if the provided active_subdomains is equal to the existing_var's
+            // active_subdomains
+            bool check2 =
+                (active_subdomains && (*active_subdomains == existing_var.active_subdomains()));
+
+            // If either of these checks passed, then we already have this variable
+            if (check1 || check2)
+              return _variables[v].number();
+          }
+
+        libmesh_error_msg("ERROR: incompatible variable "
+                          << var << " has already been added for this system!");
+      }
+
+  libmesh_assert(!sys.is_initialized());
+
+  if (this->n_variable_groups())
+    {
+      // Optimize for VariableGroups here - if the user is adding multiple
+      // variables of the same FEType and subdomain restriction, catch
+      // that here and add them as members of the same VariableGroup.
+      //
+      // start by setting this flag to whatever the user has requested
+      // and then consider the conditions which should negate it.
+      bool should_be_in_vg = this->identify_variable_groups();
+
+      VariableGroup & vg = _variable_groups.back();
+
+      // get a pointer to their subdomain restriction, if any.
+      const std::set<subdomain_id_type> * const their_active_subdomains(
+          vg.implicitly_active() ? nullptr : &vg.active_subdomains());
+
+      // Different types?
+      if (vg.type() != type)
+        should_be_in_vg = false;
+
+      // they are restricted, we aren't?
+      if (their_active_subdomains &&
+          (!active_subdomains || (active_subdomains && active_subdomains->empty())))
+        should_be_in_vg = false;
+
+      // they aren't restricted, we are?
+      if (!their_active_subdomains && (active_subdomains && !active_subdomains->empty()))
+        should_be_in_vg = false;
+
+      if (their_active_subdomains && active_subdomains)
+        // restricted to different sets?
+        if (*their_active_subdomains != *active_subdomains)
+          should_be_in_vg = false;
+
+      // OK, after all that, append the variable to the vg if none of the conditions
+      // were violated
+      if (should_be_in_vg)
+        {
+          const unsigned int vn = this->n_vars();
+
+          std::string varstr(var);
+
+          _variable_numbers[varstr] = vn;
+          vg.append(std::move(varstr));
+          _variables.push_back(vg(vg.n_variables() - 1));
+          const unsigned int vgn = _variable_groups.size() - 1;
+          _variable_group_numbers.push_back(vgn);
+          _var_to_vg.emplace(vn, vgn);
+
+          return vn;
+        }
+    }
+
+  // otherwise, fall back to adding a single variable group
+  return this->add_variables(
+      sys, std::vector<std::string>(1, std::string(var)), type, active_subdomains);
+}
+
+unsigned int DofMap::add_variables(System & sys,
+                                   const std::vector<std::string> & vars,
+                                   const FEType & type,
+                                   const std::set<subdomain_id_type> * const active_subdomains)
+{
+  parallel_object_only(); // Not strictly needed, but the only safe way to keep in sync
+
+  libmesh_assert(!sys.is_initialized());
+
+  libmesh_assert(this->comm().verify(vars.size()));
+  libmesh_assert(this->comm().verify(type));
+  libmesh_assert(this->comm().verify((active_subdomains == nullptr)));
+
+  if (active_subdomains)
+    libmesh_assert(this->comm().verify(active_subdomains->size()));
+
+  // Make sure the variable isn't there already
+  // or if it is, that it's the type we want
+  for (auto ovar : vars)
+    {
+      libmesh_assert(this->comm().verify(ovar));
+
+      for (auto v : make_range(this->n_vars()))
+        if (this->variable_name(v) == ovar)
+          {
+            if (this->variable_type(v) == type)
+              return _variables[v].number();
+
+            libmesh_error_msg("ERROR: incompatible variable "
+                              << ovar << " has already been added for this system!");
+          }
+    }
+
+  if (this->n_variable_groups())
+    {
+      // Optimize for VariableGroups here - if the user is adding multiple
+      // variables of the same FEType and subdomain restriction, catch
+      // that here and add them as members of the same VariableGroup.
+      //
+      // start by setting this flag to whatever the user has requested
+      // and then consider the conditions which should negate it.
+      bool should_be_in_vg = this->identify_variable_groups();
+
+      VariableGroup & vg = _variable_groups.back();
+
+      // get a pointer to their subdomain restriction, if any.
+      const std::set<subdomain_id_type> * const their_active_subdomains(
+          vg.implicitly_active() ? nullptr : &vg.active_subdomains());
+
+      // Different types?
+      if (vg.type() != type)
+        should_be_in_vg = false;
+
+      // they are restricted, we aren't?
+      if (their_active_subdomains &&
+          (!active_subdomains || (active_subdomains && active_subdomains->empty())))
+        should_be_in_vg = false;
+
+      // they aren't restricted, we are?
+      if (!their_active_subdomains && (active_subdomains && !active_subdomains->empty()))
+        should_be_in_vg = false;
+
+      if (their_active_subdomains && active_subdomains)
+        // restricted to different sets?
+        if (*their_active_subdomains != *active_subdomains)
+          should_be_in_vg = false;
+
+      // If after all that none of the conditions were violated,
+      // append the variables to the vg and we're done
+      if (should_be_in_vg)
+        {
+          unsigned int vn = this->n_vars();
+          const unsigned int vgn = _variable_groups.size() - 1;
+
+          for (auto ovar : vars)
+            {
+              vn = this->n_vars();
+
+              vg.append(ovar);
+
+              _variables.push_back(vg(vg.n_variables() - 1));
+              _variable_numbers[ovar] = vn;
+              _variable_group_numbers.push_back(vgn);
+              _var_to_vg.emplace(vn, vgn);
+            }
+          return vn;
+        }
+    }
+
+  const unsigned int curr_n_vars = this->n_vars();
+
+  const unsigned int next_first_component = this->n_components(sys.get_mesh());
+
+  // We weren't able to add to an existing variable group, so
+  // add a new variable group to the list
+  _variable_groups.push_back(
+      (active_subdomains == nullptr)
+          ? VariableGroup(&sys, vars, curr_n_vars, next_first_component, type)
+          : VariableGroup(&sys, vars, curr_n_vars, next_first_component, type, *active_subdomains));
+
+  const VariableGroup & vg(_variable_groups.back());
+  const unsigned int vgn = _variable_groups.size() - 1;
+
+  // Add each component of the group individually
+  for (auto v : make_range(vars.size()))
+    {
+      const unsigned int vn = curr_n_vars + v;
+      _variables.push_back(vg(v));
+      _variable_numbers[vars[v]] = vn;
+      _variable_group_numbers.push_back(vgn);
+      _var_to_vg.emplace(vn, vgn);
+    }
+
+  libmesh_assert_equal_to((curr_n_vars + vars.size()), this->n_vars());
+
+  // BSK - Defer this now to System::init_data() so we can detect
+  // VariableGroups 12/28/2012
+  // // Add the variable group to the _dof_map
+  // _dof_map->add_variable_group (vg);
+
+  // Return the number of the new variable
+  return cast_int<unsigned int>(curr_n_vars + vars.size() - 1);
+}
+
+unsigned int DofMap::add_variable_array (System & sys,
+                                         const std::vector<std::string> & vars,
+                                         const FEType & type,
+                                         const std::set<subdomain_id_type> * const active_subdomains)
+{
+  const unsigned int count = cast_int<unsigned int>(vars.size());
+  const unsigned int last_var = this->add_variables(sys, vars, type, active_subdomains);
+  const unsigned int first_var = last_var + 1 - count;
+  _array_variables.push_back({first_var, first_var + count});
+  return last_var;
+}
+
+void DofMap::get_all_variable_numbers(std::vector<unsigned int> & all_variable_numbers) const
+{
+  all_variable_numbers.resize(n_vars());
+
+  unsigned int count = 0;
+  for (auto vn : _variable_numbers)
+    all_variable_numbers[count++] = vn.second;
 }
 
 template LIBMESH_EXPORT bool DofMap::is_evaluable<Elem>(const Elem &, unsigned int) const;

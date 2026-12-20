@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -1038,7 +1038,7 @@ void AbaqusIO::assign_subdomain_ids()
             // name to the elset name provided by the user in the
             // Abaqus file.
             std::string computed_name = it->first + "_" + Utility::enum_to_string(elem.type());
-            the_mesh.subdomain_name(computed_id) = computed_name;
+            the_mesh.set_subdomain_name(computed_id, computed_name);
           }
       }
   }

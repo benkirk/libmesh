@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -23,6 +23,7 @@
 #include "libmesh/hashword.h"
 
 // C++ includes
+#include <algorithm>
 #include <array>
 #include <unordered_map>
 #include <unordered_set>
@@ -92,6 +93,10 @@ Polyhedron::Polyhedron (const std::vector<std::shared_ptr<Polygon>> & sides,
               }
           }
       }
+
+    // Plan room for an extra node so we don't invalidate this->_nodes when we add to
+    // nodelinks_data in the derived class
+    _nodelinks_data.reserve(_nodelinks_data.size() + 1);
 
     // Do the manual initialization that Elem::Elem and Cell::Cell
     // couldn't, now that we've resized both our vectors.  No need to
@@ -268,6 +273,16 @@ dof_id_type Polyhedron::low_order_key (const unsigned int s) const
   for (unsigned int v : make_range(nv))
     vertex_ids[v] = face.node_id(v);
 
+  // Sort the vertex ids before hashing so the key is independent of the
+  // order in which the face's vertices are stored, just like
+  // Elem::compute_key() does for every other element type.  This is
+  // essential for find_neighbors(): two polyhedra sharing a face
+  // generally wind that face in opposite orders (each orienting it
+  // outward from its own cell), so without sorting the two sides would
+  // hash to different keys, never get compared, and never be linked as
+  // neighbors.
+  std::sort(vertex_ids.begin(), vertex_ids.end());
+
   return Utility::hashword(vertex_ids);
 }
 
@@ -317,6 +332,13 @@ dof_id_type Polyhedron::key () const
 
 
 std::unique_ptr<Elem> Polyhedron::side_ptr (const unsigned int i)
+{
+  return const_cast<const Polyhedron *>(this)->side_ptr(i);
+}
+
+
+
+std::unique_ptr<Elem> Polyhedron::side_ptr (const unsigned int i) const
 {
   libmesh_assert_less (i, this->n_sides());
 
@@ -433,65 +455,29 @@ Polyhedron::edges_adjacent_to_node(const unsigned int n) const
   // overridden this.
   libmesh_assert_less(n, this->n_vertices());
 
-  const unsigned int ne = this->n_edges();
-  libmesh_assert_equal_to(ne, _edge_lookup.size());
+  libmesh_assert_equal_to(this->n_edges(), _edge_lookup.size());
 
   std::vector<unsigned int> adjacent_edges;
 
-  unsigned int next_edge = 0;
-
-  // Look for any adjacent edges on each side.  Make use of the fact
-  // that we number our edges in order as we encounter them from each
-  // side.
-  for (auto t : index_range(_sidelinks_data))
+  for (const auto edge : index_range(_edge_lookup))
     {
-      const Polygon & face = *std::get<0>(_sidelinks_data[t]);
+      const auto [side, side_edge] = _edge_lookup[edge];
+      const Polygon & face = *std::get<0>(_sidelinks_data[side]);
       const std::vector<unsigned int> & node_map =
-        std::get<2>(_sidelinks_data[t]);
-
-      while (_edge_lookup[next_edge].first < t)
-        {
-          ++next_edge;
-          if (next_edge == ne)
-            return adjacent_edges;
-        }
-
-      // If we haven't seen the next edge on this or an earlier side
-      // then we might as well go on to the next.
-      if (_edge_lookup[next_edge].first > t)
-        continue;
+        std::get<2>(_sidelinks_data[side]);
 
       const unsigned int fnv = face.n_vertices();
       libmesh_assert_equal_to(fnv, face.n_edges());
       libmesh_assert_equal_to(fnv, face.n_sides());
       libmesh_assert_less_equal(fnv, node_map.size());
+      libmesh_assert_less(side_edge, fnv);
 
-      // Polygon faces have one edge per vertex
-      for (auto v : make_range(fnv))
-        {
-          libmesh_assert_equal_to (_edge_lookup[next_edge].first, t);
-
-          if (_edge_lookup[next_edge].second > v)
-            continue;
-
-          while (_edge_lookup[next_edge].first == t &&
-                 _edge_lookup[next_edge].second < v)
-            {
-              ++next_edge;
-              if (next_edge == ne)
-                return adjacent_edges;
-            }
-
-          if (_edge_lookup[next_edge].first > t)
-            break;
-
-          const unsigned int vn = node_map[v];
-          const unsigned int vnp = node_map[(v+1)%fnv];
-          libmesh_assert_less(vn, this->n_vertices());
-          libmesh_assert_less(vnp, this->n_vertices());
-          if (vn == n || vnp == n)
-            adjacent_edges.push_back(next_edge);
-        }
+      const unsigned int vn = node_map[side_edge];
+      const unsigned int vnp = node_map[(side_edge + 1) % fnv];
+      libmesh_assert_less(vn, this->n_vertices());
+      libmesh_assert_less(vnp, this->n_vertices());
+      if (vn == n || vnp == n)
+        adjacent_edges.push_back(edge);
     }
 
   return adjacent_edges;
@@ -519,6 +505,19 @@ std::pair<Real, Real> Polyhedron::qual_bounds (const ElemQuality q) const
       bounds.second = 180.;
       break;
 
+    // The generic dihedral metrics measure the unoriented angle
+    // between adjacent face planes, so their values are in [0, 90].
+    // Use the same recommended lower bounds as MIN,MAX_ANGLE.
+    case MIN_DIHEDRAL_ANGLE:
+      bounds.first  = 30.;
+      bounds.second = 90.;
+      break;
+
+    case MAX_DIHEDRAL_ANGLE:
+      bounds.first  = 60.;
+      bounds.second = 90.;
+      break;
+
     case JACOBIAN:
     case SCALED_JACOBIAN:
       bounds.first  = 0.5;
@@ -526,7 +525,7 @@ std::pair<Real, Real> Polyhedron::qual_bounds (const ElemQuality q) const
       break;
 
     default:
-      libMesh::out << "Warning: Invalid quality measure chosen." << std::endl;
+      libmesh_warning("Invalid quality measure chosen.");
       bounds.first  = -1;
       bounds.second = -1;
     }
@@ -675,6 +674,7 @@ std::array<Point, 4> Polyhedron::master_subelement (unsigned int i) const
            this->master_point(tet[2]),
            this->master_point(tet[3]) };
 }
+
 
 
 std::tuple<unsigned int, Real, Real, Real>

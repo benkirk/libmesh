@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -184,7 +184,9 @@ bool InfQuad::is_child_on_side(const unsigned int c,
   libmesh_assert_less (c, this->n_children());
   libmesh_assert_less (s, this->n_sides());
 
-  return (s == 0 || s == c+1);
+  return (s == 0 ||
+          (c == 0 && s == 2) ||
+          (c == 1 && s == 1));
 }
 
 
@@ -297,7 +299,7 @@ std::pair<Real, Real> InfQuad::qual_bounds (const ElemQuality q) const
       break;
 
     default:
-      libMesh::out << "Warning: Invalid quality measure chosen." << std::endl;
+      libmesh_warning("Invalid quality measure chosen.");
       bounds.first  = -1;
       bounds.second = -1;
     }

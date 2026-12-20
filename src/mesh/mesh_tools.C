@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -51,7 +51,7 @@
 
 
 // ------------------------------------------------------------
-// anonymous namespace for helper classes
+// anonymous namespace for helper classes and subroutines
 namespace {
 
 using namespace libMesh;
@@ -190,7 +190,7 @@ void assert_semiverify_dofobj(const Parallel::Communicator & communicator,
       libmesh_assert(communicator.semiverify(&n_comp));
       libmesh_assert(communicator.semiverify(&first_dof));
     }
-  else
+  else // ranks w/o a DofObject d must still perform matching calls to the semiverify() collective
     {
       const unsigned int * p_ui = nullptr;
       const std::vector<unsigned int> * p_vui = nullptr;
@@ -350,6 +350,8 @@ void find_nodal_neighbors_helper(const dof_id_type global_id,
                 }
             }
 
+          const auto elem_order = Elem::type_to_default_order_map[elem->type()];
+
           // Index of the current edge
           unsigned current_edge = 0;
 
@@ -373,18 +375,23 @@ void find_nodal_neighbors_helper(const dof_id_type global_id,
 
                   // Find another node in this element on this edge
                   for (unsigned other_node_this_edge = 0; other_node_this_edge != n_nodes; other_node_this_edge++)
-                    if ( (elem->is_node_on_edge(other_node_this_edge, current_edge)) && // On the current edge
-                         (elem->node_id(other_node_this_edge) != global_id))               // But not the original node
-                      {
-                        // We've found a nodal neighbor!  Save a pointer to it..
-                        node_to_save = elem->node_ptr(other_node_this_edge);
-                        break;
-                      }
+                    {
+                      const bool both_vertices = elem->is_vertex(local_node_number) &&
+                                                 elem->is_vertex(other_node_this_edge);
+                      if ( elem->is_node_on_edge(other_node_this_edge, current_edge) && // On the current edge
+                           elem->node_id(other_node_this_edge) != global_id          && // But not the original node
+                            // vertex nodes on the same edge of higher order elements are not nodal neighbors
+                          (elem_order == 1 || !both_vertices))
+                        {
+                          // We've found a nodal neighbor!  Save a pointer to it..
+                          node_to_save = elem->node_ptr(other_node_this_edge);
 
-                  // Make sure we found something
-                  libmesh_assert(node_to_save != nullptr);
+                          // Make sure we found something
+                          libmesh_assert(node_to_save != nullptr);
 
-                  neighbor_set.insert(node_to_save);
+                          neighbor_set.insert(node_to_save);
+                        }
+                    }
                 }
 
               // Keep looking for edges, node may be on more than one edge
@@ -398,6 +405,70 @@ void find_nodal_neighbors_helper(const dof_id_type global_id,
   // accordingly.
   neighbors.assign(neighbor_set.begin(), neighbor_set.end());
 }
+
+
+
+std::unique_ptr<MeshBase> reprepared_mesh_clone (const MeshBase & mesh)
+{
+  const MeshBase::Preparation prep = mesh.preparation();
+
+  // If the mesh thinks it's prepared in some way, *re*-preparing in
+  // that way shouldn't change a clone of it, as long as we disallow
+  // repartitioning or renumbering or remote element removal.
+  std::unique_ptr<MeshBase> mesh_clone = mesh.clone();
+
+  const bool old_allow_renumbering = mesh_clone->allow_renumbering();
+  const bool old_allow_remote_element_removal =
+    mesh_clone->allow_remote_element_removal();
+  const bool old_skip_partitioning = mesh_clone->skip_partitioning();
+  mesh_clone->allow_renumbering(false);
+  mesh_clone->allow_remote_element_removal(false);
+  mesh_clone->skip_partitioning(true);
+
+  // If the mesh thinks it's already completely prepared, test that
+  if (prep)
+    mesh_clone->prepare_for_use();
+  // If the mesh thinks it's somewhat prepared, test each way it
+  // thinks so.
+  else
+    {
+      if (prep.has_synched_id_counts)
+        mesh_clone->update_parallel_id_counts();
+
+      if (prep.has_neighbor_ptrs)
+        mesh_clone->find_neighbors();
+
+      if (prep.has_cached_elem_data)
+        mesh_clone->cache_elem_data();
+
+      if (mesh.allow_detect_interior_parents() &&
+          prep.has_interior_parent_ptrs)
+        mesh_clone->detect_interior_parents();
+
+      if (old_allow_remote_element_removal &&
+          prep.has_removed_remote_elements)
+        mesh_clone->delete_remote_elements();
+
+      if (prep.has_removed_orphaned_nodes)
+        mesh_clone->remove_orphaned_nodes();
+
+      if (prep.has_boundary_id_sets)
+        mesh_clone->get_boundary_info().regenerate_id_sets();
+
+      // I don't know how we'll tell if this changes anything, but
+      // we'll do it for completeness
+      if (prep.has_reinit_ghosting_functors)
+        mesh_clone->reinit_ghosting_functors();
+    }
+
+  // Restore original flag values
+  mesh_clone->allow_renumbering(old_allow_renumbering);
+  mesh_clone->allow_remote_element_removal(old_allow_remote_element_removal);
+  mesh_clone->skip_partitioning(old_skip_partitioning);
+
+  return mesh_clone;
+}
+
 
 }
 
@@ -625,8 +696,7 @@ create_local_bounding_box (const MeshBase & mesh)
 {
   FindBBox find_bbox;
 
-  Threads::parallel_reduce (ConstElemRange (mesh.local_elements_begin(),
-                                            mesh.local_elements_end()),
+  Threads::parallel_reduce (mesh.active_local_element_stored_range(),
                             find_bbox);
 
   return find_bbox.bbox();
@@ -636,7 +706,7 @@ create_local_bounding_box (const MeshBase & mesh)
 
 libMesh::BoundingBox
 create_processor_bounding_box (const MeshBase & mesh,
-                                          const processor_id_type pid)
+                               const processor_id_type pid)
 {
   // This can only be run in parallel, with consistent arguments.
   libmesh_parallel_only(mesh.comm());
@@ -759,12 +829,29 @@ dof_id_type n_non_subactive_elem_of_type_at_level(const MeshBase & mesh,
 
 unsigned int n_active_local_levels(const MeshBase & mesh)
 {
-  unsigned int nl = 0;
+  struct LevelCounter {
+    unsigned int nl;
 
-  for (auto & elem : mesh.active_local_element_ptr_range())
-    nl = std::max(elem->level() + 1, nl);
+    LevelCounter () : nl(0) {}
 
-  return nl;
+    LevelCounter (LevelCounter &, Threads::split) :
+      nl(0) {}
+
+    void operator()(const ConstElemRange & range) {
+      for (const Elem * elem : range)
+        nl = std::max(elem->level() + 1, nl);
+    }
+
+    void join(const LevelCounter & other) {
+      nl = std::max(nl, other.nl);
+    }
+  };
+
+  LevelCounter counter;
+
+  Threads::parallel_reduce(mesh.active_local_element_stored_range(), counter);
+
+  return counter.nl;
 }
 
 
@@ -858,52 +945,60 @@ dof_id_type n_connected_components(const MeshBase & mesh,
   // All nodes in a set here are connected (at least indirectly) to
   // all other nodes in the same set, but have not yet been discovered
   // to be connected to nodes in other sets.
-  std::vector<std::unordered_set<const Node *>> components;
+  //
+  // Using an unordered_set of ids rather than a set of pointers seems
+  // to be roughly 150% faster?
+  // typedef const Node * node_entry_type
+  typedef dof_id_type node_entry_type;
+  std::vector<std::unordered_set<node_entry_type>> components;
 
   // With a typical mesh with few components and somewhat-contiguous
   // ordering, vector performance should be fine.  With a mesh with
   // many components or completely scrambled ordering, performance
   // can be a disaster.
-  auto find_component = [&components](const Node * n) {
-    std::unordered_set<const Node *> * component = nullptr;
-
+  auto find_component = [&components](node_entry_type n) {
     for (auto & c: components)
       if (c.find(n) != c.end())
-        {
-          libmesh_assert(component == nullptr);
-          component = &c;
-        }
+        return &c;
 
-    return component;
+    return (std::unordered_set<node_entry_type> *)(nullptr);
   };
 
   auto add_to_component =
     [&find_component]
-    (std::unordered_set<const Node *> & component, const Node * n) {
-
-    auto current_component = find_component(n);
-    // We may already know we're in the desired component
-    if (&component == current_component)
+    (std::unordered_set<node_entry_type> & component, node_entry_type n) {
+    // We may already be in the desired component
+    if (component.find(n) != component.end())
       return;
 
+    auto current_component = find_component(n);
+
+    // Didn't we *just* check this?
+    libmesh_assert (&component != current_component);
+
     // If we're unknown, we should be in the desired component
-    else if (!current_component)
+    if (!current_component)
       component.insert(n);
 
     // If we think we're in another component, it should actually be
     // part of the desired component
     else
       {
-        component.merge(*current_component);
+        // Merge the component likely to be smaller into the one
+        // likely to be larger - this is orders of magnitude faster
+        // than the other way around!
+        current_component->merge(component);
+        current_component->swap(component);
         libmesh_assert(current_component->empty());
       }
   };
 
-  auto & constraint_rows = mesh.get_constraint_rows();
+  const auto & constraint_rows = mesh.get_constraint_rows();
 
   for (const auto & elem : mesh.element_ptr_range())
     {
-      const Node * first_node = elem->node_ptr(0);
+      // const node_entry_type first_node = elem->node_ptr(0);
+      const node_entry_type first_node = elem->node_id(0);
 
       auto component = find_component(first_node);
 
@@ -917,11 +1012,13 @@ dof_id_type n_connected_components(const MeshBase & mesh,
       if (!component)
         component = &components.emplace_back();
 
-      for (const Node & n : elem->node_ref_range())
+      for (const Node & node : elem->node_ref_range())
         {
-          add_to_component(*component, &n);
+          // const node_entry_type n = &node;
+          const node_entry_type n = node.id();
+          add_to_component(*component, n);
 
-          auto it = constraint_rows.find(&n);
+          auto it = constraint_rows.find(&node);
           if (it == constraint_rows.end())
             continue;
 
@@ -938,7 +1035,8 @@ dof_id_type n_connected_components(const MeshBase & mesh,
               const Node * spline_node =
                 spline_elem->node_ptr(pr.second);
 
-              add_to_component(*component, spline_node);
+              // add_to_component(*component, spline_node);
+              add_to_component(*component, spline_node->id());
             }
         }
     }
@@ -1054,6 +1152,45 @@ void find_nodal_neighbors(const MeshBase &,
   find_nodal_neighbors_helper(node.id(), node_to_elem_vec, neighbors);
 }
 
+void find_nodal_or_face_neighbors(
+    const MeshBase & mesh,
+    const Node & node,
+    const std::unordered_map<dof_id_type, std::vector<const Elem *>> & nodes_to_elem_map,
+    std::vector<const Node *> & neighbors)
+{
+  // Find all the nodal neighbors... that is the nodes directly connected
+  // to this node through one edge.
+  find_nodal_neighbors(mesh, node, nodes_to_elem_map, neighbors);
+
+  // If no neighbors are found, use all nodes on the containing side as
+  // neighbors.
+  if (!neighbors.size())
+    {
+      // Grab the element containing node
+      const auto * elem = libmesh_map_find(nodes_to_elem_map, node.id()).front();
+      // Find the element side containing node
+      for (const auto &side : elem->side_index_range())
+        {
+          const auto &nodes_on_side = elem->nodes_on_side(side);
+          const auto it =
+              std::find_if(nodes_on_side.begin(), nodes_on_side.end(), [&](auto local_node_id) {
+                return elem->node_id(local_node_id) == node.id();
+              });
+
+          if (it != nodes_on_side.end())
+            {
+              for (const auto &local_node_id : nodes_on_side)
+                // No need to add node itself as a neighbor
+                if (const auto *node_ptr = elem->node_ptr(local_node_id);
+                    *node_ptr != node)
+                  neighbors.push_back(node_ptr);
+              break;
+            }
+        }
+    }
+  libmesh_assert(neighbors.size());
+}
+
 
 
 void find_hanging_nodes_and_parents(const MeshBase & mesh,
@@ -1153,7 +1290,7 @@ void clear_spline_nodes(MeshBase & mesh)
         elem->mapping_type() == RATIONAL_BERNSTEIN_MAP)
       nodeelem_to_delete.push_back(elem);
 
-  auto & constraint_rows = mesh.get_constraint_rows();
+  auto & constraint_rows = mesh.set_constraint_rows();
 
   // All our constraint_rows ought to be for spline constraints we're
   // about to get rid of.
@@ -1181,33 +1318,68 @@ void clear_spline_nodes(MeshBase & mesh)
 
 bool valid_is_prepared (const MeshBase & mesh)
 {
-  LOG_SCOPE("libmesh_assert_valid_is_prepared()", "MeshTools");
+  LOG_SCOPE("valid_is_prepared()", "MeshTools");
 
-  if (!mesh.is_prepared())
+  const MeshBase::Preparation prep = mesh.preparation();
+
+  // If the mesh doesn't think *anything* has been prepared, we have
+  // nothing to check.
+  if (prep == MeshBase::Preparation())
     return true;
 
-  std::unique_ptr<MeshBase> mesh_clone = mesh.clone();
+  // If the mesh thinks it's partitioned, check.  These are counts,
+  // not caches, so it's a real check.
+  if (prep.is_partitioned)
+    if (mesh.n_unpartitioned_elem() ||
+        mesh.n_unpartitioned_nodes())
+      return false;
 
-  // Try preparing (without allowing repartitioning or renumbering, to
-  // avoid false assertion failures)
-  bool old_allow_renumbering = mesh_clone->allow_renumbering();
-  mesh_clone->allow_renumbering(false);
-  bool old_allow_remote_element_removal =
-    mesh_clone->allow_remote_element_removal();
-  bool old_skip_partitioning = mesh_clone->skip_partitioning();
-  mesh_clone->skip_partitioning(true);
-  mesh_clone->allow_remote_element_removal(false);
-  mesh_clone->prepare_for_use();
-  mesh_clone->allow_renumbering(old_allow_renumbering);
-  mesh_clone->allow_remote_element_removal(old_allow_remote_element_removal);
-  mesh_clone->skip_partitioning(old_skip_partitioning);
+  // If the mesh thinks it's prepared in some way, *re*-preparing in
+  // that way shouldn't change a clone of it, as long as we disallow
+  // repartitioning or renumbering or remote element removal.
+  std::unique_ptr<MeshBase> mesh_clone = reprepared_mesh_clone(mesh);
 
+  // Check whether the original and clone compare equal
   return (mesh == *mesh_clone);
 }
 
 
 
 #ifndef NDEBUG
+
+
+void libmesh_assert_valid_is_prepared (const MeshBase & mesh)
+{
+  LOG_SCOPE("libmesh_assert_valid_is_prepared()", "MeshTools");
+
+  const MeshBase::Preparation prep = mesh.preparation();
+
+  // If the mesh doesn't think *anything* has been prepared, we have
+  // nothing to check.
+  if (prep == MeshBase::Preparation())
+    return;
+
+  // If the mesh thinks it's partitioned, check.  These are counts,
+  // not caches, so it's a real check.
+  if (prep.is_partitioned)
+    libmesh_assert_msg
+      (!mesh.n_unpartitioned_elem() && !mesh.n_unpartitioned_nodes(),
+       "Mesh preparation().is_partitioned does not reflect mesh data.");
+
+  // If the mesh thinks it's prepared in some way, *re*-preparing in
+  // that way shouldn't change a clone of it, as long as we disallow
+  // repartitioning or renumbering or remote element removal.
+  std::unique_ptr<MeshBase> mesh_clone = reprepared_mesh_clone(mesh);
+
+  mesh.assert_equal_to
+    (*mesh_clone,
+     "Mesh data does not match mesh preparation().\n"
+     "Efficiently-prepared mesh != exhaustively-prepared clone.");
+}
+
+
+
+
 
 void libmesh_assert_equal_n_systems (const MeshBase & mesh)
 {
@@ -1909,45 +2081,80 @@ void libmesh_assert_valid_unique_ids(const MeshBase & mesh)
 
   libmesh_parallel_only(mesh.comm());
 
-  // First collect all the unique_ids we can see and make sure there's
-  // no duplicates
+  // Storage for semi-local DofObject ids.
   std::unordered_set<unique_id_type> semilocal_unique_ids;
 
-  for (auto const & elem : mesh.active_element_ptr_range())
-    {
-      libmesh_assert (!semilocal_unique_ids.count(elem->unique_id()));
-      semilocal_unique_ids.insert(elem->unique_id());
-    }
+  auto gather_elem_ids = [&]()
+  {
+    for (auto const & elem : mesh.active_element_ptr_range())
+      {
+        auto [it, inserted] = semilocal_unique_ids.insert(elem->unique_id());
+        libmesh_assert(inserted);
+        libmesh_ignore(it);
+      }
+  };
 
-  for (auto const & node : mesh.node_ptr_range())
-    {
-      libmesh_assert (!semilocal_unique_ids.count(node->unique_id()));
-      semilocal_unique_ids.insert(node->unique_id());
-    }
+  auto gather_node_ids = [&]()
+  {
+    for (auto const & node : mesh.node_ptr_range())
+      {
+        auto [it, inserted] = semilocal_unique_ids.insert(node->unique_id());
+        libmesh_assert(inserted);
+        libmesh_ignore(it);
+      }
+  };
 
-  // Then make sure elements are all in sync and remote elements don't
-  // duplicate semilocal
+  auto verify_elems = [&]()
+  {
+    dof_id_type pmax_elem_id = mesh.max_elem_id();
+    mesh.comm().max(pmax_elem_id);
 
-  dof_id_type pmax_elem_id = mesh.max_elem_id();
-  mesh.comm().max(pmax_elem_id);
+    for (auto i : make_range(pmax_elem_id))
+      {
+        const Elem * elem = mesh.query_elem_ptr(i);
+        assert_dofobj_unique_id(mesh.comm(), elem, semilocal_unique_ids);
+      }
+  };
 
-  for (dof_id_type i=0; i != pmax_elem_id; ++i)
-    {
-      const Elem * elem = mesh.query_elem_ptr(i);
-      assert_dofobj_unique_id(mesh.comm(), elem, semilocal_unique_ids);
-    }
+  auto verify_nodes = [&]()
+  {
+    dof_id_type pmax_node_id = mesh.max_node_id();
+    mesh.comm().max(pmax_node_id);
 
-  // Then make sure nodes are all in sync and remote elements don't
-  // duplicate semilocal
+    for (auto i : make_range(pmax_node_id))
+      {
+        const Node * node = mesh.query_node_ptr(i);
+        assert_dofobj_unique_id(mesh.comm(), node, semilocal_unique_ids);
+      }
+  };
 
-  dof_id_type pmax_node_id = mesh.max_node_id();
-  mesh.comm().max(pmax_node_id);
+  if (!mesh.allow_node_and_elem_unique_id_overlap())
+  {
+    // First collect all the unique_ids we can see and make sure there's
+    // no duplicates
+    gather_elem_ids();
+    gather_node_ids();
 
-  for (dof_id_type i=0; i != pmax_node_id; ++i)
-    {
-      const Node * node = mesh.query_node_ptr(i);
-      assert_dofobj_unique_id(mesh.comm(), node, semilocal_unique_ids);
-    }
+    // Then make sure elements/nodes are all in sync and remote
+    // elements don't duplicate semilocal
+    verify_elems();
+    verify_nodes();
+  }
+  else
+  {
+    // If the mesh allows Node and Elem unique_ids to overlap, then we only
+    // check for validity and uniqueness of an Elem (resp. Node) unique id
+    // within the set of Elem (resp. Node) unique_ids.
+    gather_elem_ids();
+    verify_elems();
+
+    // Clear id list before checking Nodes
+    semilocal_unique_ids.clear();
+
+    // Finally, check Nodes
+    gather_node_ids();
+    verify_nodes();
+  }
 }
 #endif
 

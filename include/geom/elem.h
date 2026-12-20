@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -241,14 +241,9 @@ public:
    * \note We don't use the static_cast(-1) trick here since
    * \p subdomain_id_type is sometimes a *signed* integer for
    * compatibility reasons (see libmesh/id_types.h).
-   *
-   * \note Normally you can declare static const integral types
-   * directly in the header file (C++ standard, 9.4.2/4) but
-   * std::numeric_limits<T>::max() is not considered a "constant
-   * expression".  This one is therefore defined in elem.C.
-   * http://stackoverflow.com/questions/2738435/using-numeric-limitsmax-in-constant-expressions
    */
-  static const subdomain_id_type invalid_subdomain_id;
+  static constexpr subdomain_id_type invalid_subdomain_id
+    = std::numeric_limits<subdomain_id_type>::max();
 
   /**
    * \returns true iff this element type can vary in topology (e.g.
@@ -295,12 +290,18 @@ public:
   virtual dof_id_type key () const;
 
   /**
-   * \returns \p true if two elements are equivalent, false otherwise.
-   * This is true if the elements are connected to identical global
-   * nodes, regardless of how those nodes might be numbered local
-   * to the elements.
+   * \returns \p true if two elements are equivalent, \p false
+   * otherwise.  This is true if the elements are connected to
+   * identical global nodes, regardless of how those nodes might be
+   * numbered local to the elements.
    */
   bool operator == (const Elem & rhs) const;
+
+  /**
+   * \returns \p false if two elements are equivalent, \p true
+   * otherwise.
+   */
+  bool operator != (const Elem & rhs) const;
 
   /**
    * \returns \p true if two elements have equal topologies, false
@@ -467,13 +468,26 @@ public:
   virtual unsigned int local_edge_node(unsigned int edge,
                                        unsigned int edge_node) const = 0;
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
   /**
-   * This function is deprecated, call local_side_node(side, side_node) instead.
+   * \returns The local node id for node \p side_node on side \p side of
+   * an element of type \p t, without needing an instantiated Elem.
+   * The Polygon and Polyhedron subclasses have no such map, and the
+   * infinite elements' maps are not read here, so those must be queried
+   * through an actual Elem.
    */
-  unsigned int which_node_am_i(unsigned int side,
-                               unsigned int side_node) const;
-#endif // LIBMESH_ENABLE_DEPRECATED
+  static unsigned int local_side_node(ElemType t,
+                                      unsigned int side,
+                                      unsigned int side_node);
+
+  /**
+   * \returns The local node id for node \p edge_node on edge \p edge of
+   * an element of type \p t, without needing an instantiated Elem.  For
+   * 2D types this is local_side_node(); 1D types have no edges.  The
+   * same types are unsupported here as in local_side_node().
+   */
+  static unsigned int local_edge_node(ElemType t,
+                                      unsigned int edge,
+                                      unsigned int edge_node);
 
   /**
    * \returns \p true if a vertex of \p e is contained
@@ -647,7 +661,69 @@ public:
    * is fixed; for more general types like Polygon subclasses an actual
    * instantiated Elem must be queried.
    */
-  static const unsigned int type_to_n_nodes_map[INVALID_ELEM];
+  static constexpr unsigned int type_to_n_nodes_map[INVALID_ELEM] =
+    {
+      2,  // EDGE2
+      3,  // EDGE3
+      4,  // EDGE4
+
+      3,  // TRI3
+      6,  // TRI6
+
+      4,  // QUAD4
+      8,  // QUAD8
+      9,  // QUAD9
+
+      4,  // TET4
+      10, // TET10
+
+      8,  // HEX8
+      20, // HEX20
+      27, // HEX27
+
+      6,  // PRISM6
+      15, // PRISM15
+      18, // PRISM18
+
+      5,  // PYRAMID5
+      13, // PYRAMID13
+      14, // PYRAMID14
+
+      2,  // INFEDGE2
+
+      4,  // INFQUAD4
+      6,  // INFQUAD6
+
+      8,  // INFHEX8
+      16, // INFHEX16
+      18, // INFHEX18
+
+      6,  // INFPRISM6
+      12, // INFPRISM12
+
+      1,  // NODEELEM
+
+      0,  // REMOTEELEM
+
+      3,  // TRI3SUBDIVISION
+      3,  // TRISHELL3
+      4,  // QUADSHELL4
+      8,  // QUADSHELL8
+
+      7,  // TRI7
+      14, // TET14
+      20, // PRISM20
+      21, // PRISM21
+      18, // PYRAMID18
+
+      9,  // QUADSHELL9
+
+      invalid_uint,  // C0POLYGON
+      invalid_uint,  // C0POLYHEDRON
+
+      16, // QUAD16
+
+    };
 
   /**
    * \returns The number of nodes this element contains.
@@ -695,6 +771,30 @@ public:
    * \returns The type of element for side \p s.
    */
   virtual ElemType side_type (const unsigned int s) const = 0;
+
+  /**
+   * \returns The type of side \p s of an element of type \p t, without
+   * needing an instantiated Elem.  The Polygon and Polyhedron subclasses
+   * have one side type but no fixed number of sides, so \p s goes
+   * unchecked for them; query an actual Elem when you have one.
+   */
+  static ElemType side_type (const ElemType t,
+                             const unsigned int s);
+
+  /**
+   * \returns The type of every edge of an element of type \p t, or
+   * \p INVALID_ELEM for the 1D types, which have no edges.  Unlike its
+   * sides, a finite element's edges all have the same type, so no edge
+   * index is needed; the infinite elements, whose finite and infinite
+   * edges differ, are not answered here.
+   */
+  static ElemType edge_type (const ElemType t);
+
+  /**
+   * \returns the normal (outwards-facing) of the side of the element at the vertex-average of the side
+   * @param s the side of interest
+   */
+  virtual Point side_vertex_average_normal(const unsigned int s) const;
 
   /**
    * \returns An integer range from 0 up to (but not including)
@@ -1011,19 +1111,6 @@ public:
    */
   virtual Order default_side_order () const { return default_order(); }
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  /**
-   * Calls Elem::vertex_average() for backwards compatibility.
-   *
-   * \deprecated This method has now been deprecated, so it will be
-   * removed at some point in the future.  Calls to Elem::centroid()
-   * in user code should be updated to either call
-   * Elem::vertex_average() or Elem::true_centroid() on a case by case
-   * basis.
-   */
-  virtual Point centroid () const;
-#endif // LIBMESH_ENABLE_DEPRECATED
-
   /**
    * \returns The "true" geometric centroid of the element, c=(cx, cy,
    * cz), where:
@@ -1101,11 +1188,14 @@ public:
    * .) EDGE_LENGTH_RATIO - ratio of maximum to minimum edge (in 2D,
    *    side) length, where the min/max is taken over all Elem edges.
    * .) MIN,MAX_ANGLE - The minimum (respectively maximum) angle
-   *    between all pairs of adjacent Elem edges, in degrees. Note
-   *    that, in 3D, these are *not* the dihedral angles (angle
-   *    between adjacent planar faces of the element), which we plan to
-   *    add support for in the future. In 2D, we compute the angle
-   *    between adjacent sides for this metric.
+   *    between all pairs of adjacent Elem edges, in degrees. In 3D,
+   *    these are *not* the dihedral angles between adjacent planar
+   *    faces of the element. In 2D, we compute the angle between
+   *    adjacent sides for this metric.
+   * .) MIN,MAX_DIHEDRAL_ANGLE - In 3D, the minimum (respectively
+   *    maximum) unoriented angle between adjacent side planes, folded
+   *    into the range [0, 90] degrees. In 2D, these are equivalent to
+   *    MIN,MAX_ANGLE.
    */
   virtual Real quality (const ElemQuality q) const;
 
@@ -1170,6 +1260,34 @@ public:
    */
   bool positive_face_orientation(const unsigned int i) const;
 
+  /**
+   * \returns An index over the symmetries of face \p i (six for a
+   * triangle, eight for a quadrilateral): twice the position of the
+   * lexicographically least vertex in the face's node map, plus 1 if
+   * the face is positively oriented.
+   *
+   * Unlike \p positive_face_orientation(), this fixes the full ordering
+   * of the face's vertices, which a basis with face degrees of freedom
+   * (e.g. HIERARCHIC of order three or above) needs in order to be
+   * conforming across the face.
+   */
+  unsigned int face_orientation(const unsigned int i) const;
+
+  /**
+   * \returns The local indices of the vertices of face \p i, starting
+   * at its lexicographically least vertex and continuing toward the
+   * lesser of that vertex's two neighbors on the face, as encoded by
+   * \p face_orientation(). Every element sharing the face returns the
+   * same vertices in the same order.
+   */
+  std::vector<unsigned int> oriented_face_vertices(const unsigned int i) const;
+
+  /**
+   * \returns \p true iff, for an edge \p e on side \p s, the node map for
+   * side \p s is such that the first vertex (i.e. zeroth node) of \p e is
+   * lower positioned than the second vertex (i.e. first node) of \p e.
+   */
+  bool relative_edge_face_order(const unsigned int e, const unsigned int s) const;
 
   /**
    * A helper function for copying generic element data (mapping,
@@ -1178,7 +1296,6 @@ public:
    * is added.
    */
   void inherit_data_from(const Elem & src);
-
 
 private:
   /**
@@ -1377,6 +1494,23 @@ public:
    */
   static ElemType second_order_equivalent_type (const ElemType et,
                                                 const bool full_ordered=true);
+
+  /**
+   * \returns The ElemType of the associated nth-order element
+   * (which will be the same as the input if the input is already a
+   * second-order ElemType) or INVALID_ELEM for elements that cannot be
+   * converted into higher order equivalents.
+   *
+   * For example, when \p this is a \p QUAD4, and \p n is 3, then \p QUAD16  is returned.
+   *
+   * For some elements, there exist multiple higher-order equivalents, e.g.
+   * for \p Quad4, \p n=2, there is \p Quad8 and \p Quad9.  When the optional
+   * \p full_ordered is \p true, then \p QUAD9 is returned.  When
+   * \p full_ordered is \p false, then \p QUAD8 is returned.
+   */
+  static ElemType nth_order_equivalent_type (const ElemType et,
+                                                const bool full_ordered=true,
+                                                const unsigned int n=3);
 
   /**
    * \returns The element type of the associated first-order element,
@@ -1599,6 +1733,21 @@ public:
   void family_tree_by_side (std::vector<Elem *> & family,
                             unsigned int side,
                             bool reset = true);
+
+  /**
+   * Same as the \p total_family_tree() member, but only adds elements
+   * which are next to \p side.
+   */
+  void total_family_tree_by_side (std::vector<const Elem *> & family,
+                                  unsigned int side,
+                                  bool reset = true) const;
+
+  /**
+   * Non-const version of function above; fills a vector of non-const pointers.
+   */
+  void total_family_tree_by_side (std::vector<Elem *> & family,
+                                  unsigned int side,
+                                  bool reset = true);
 
   /**
    * Same as the \p active_family_tree() member, but only adds elements
@@ -2590,6 +2739,14 @@ inline
 subdomain_id_type & Elem::subdomain_id ()
 {
   return _sbd_id;
+}
+
+
+
+inline
+bool Elem::operator != (const Elem & rhs) const
+{
+  return !(*this == rhs);
 }
 
 

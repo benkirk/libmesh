@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -169,7 +169,14 @@ public:
    * This maps the \f$ j^{th} \f$ node of the \f$ i^{th} \f$ side to
    * element node numbers.
    */
-  static const unsigned int side_nodes_map[num_sides][nodes_per_side];
+  static constexpr unsigned int side_nodes_map[num_sides][nodes_per_side] =
+    {
+      {0, 2, 1, 99}, // Side 0
+      {0, 1, 4,  3}, // Side 1
+      {1, 2, 5,  4}, // Side 2
+      {2, 0, 3,  5}, // Side 3
+      {3, 4, 5, 99}  // Side 4
+    };
 
   /**
    * This maps the child elements with the associated side of the parent element
@@ -180,7 +187,18 @@ public:
    * This maps the \f$ j^{th} \f$ node of the \f$ i^{th} \f$ edge to
    * element node numbers.
    */
-  static const unsigned int edge_nodes_map[num_edges][nodes_per_edge];
+  static constexpr unsigned int edge_nodes_map[num_edges][nodes_per_edge] =
+    {
+      {0, 1}, // Edge 0
+      {1, 2}, // Edge 1
+      {0, 2}, // Edge 2
+      {0, 3}, // Edge 3
+      {1, 4}, // Edge 4
+      {2, 5}, // Edge 5
+      {3, 4}, // Edge 6
+      {4, 5}, // Edge 7
+      {3, 5}  // Edge 8
+    };
 
   /**
    * An Optimized numerical quadrature approach for computing the
@@ -203,6 +221,8 @@ public:
   virtual void flip(BoundaryInfo *) override final;
 
   ElemType side_type (const unsigned int s) const override final;
+
+  virtual Point side_vertex_average_normal(const unsigned int s) const override final;
 
 protected:
 

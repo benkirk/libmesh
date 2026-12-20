@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -934,7 +934,7 @@ Real fe_triangle_helper (const Elem & elem,
       for (unsigned int n=2; n <= basisorder; ++n)
         basisfactorial *= n;
 
-      return std::pow(edgenumerator, basisorder) / basisfactorial;
+      return flip * std::pow(edgenumerator, basisorder) / basisfactorial;
     }
   // Experimentally, as c -> 0, n propto c, I'm still seeing good
   // behavior from the default implementation below:

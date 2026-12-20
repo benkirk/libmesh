@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -50,8 +50,10 @@ LinearImplicitSystem::LinearImplicitSystem (EquationSystems & es,
   // moved.
   linear_solver = LinearSolver<Number>::build(es.comm());
 
+  // The ImplicitSystem constructor may have created static condensation before linear_solver
+  // existed
   if (this->has_static_condensation())
-    this->setup_static_condensation_preconditioner(*linear_solver);
+    this->attach_static_condensation_preconditioner();
 }
 
 
@@ -60,9 +62,8 @@ LinearImplicitSystem::~LinearImplicitSystem () = default;
 
 
 
-void LinearImplicitSystem::create_static_condensation()
+void LinearImplicitSystem::attach_static_condensation_preconditioner()
 {
-  Parent::create_static_condensation();
   this->setup_static_condensation_preconditioner(*linear_solver);
 }
 
@@ -88,6 +89,10 @@ void LinearImplicitSystem::init_data ()
 
   // re-initialize the linear solver interface
   linear_solver->clear();
+
+  // But restore any StaticCondensation to defaults
+  if (this->has_static_condensation())
+    this->setup_static_condensation_preconditioner(*linear_solver);
 }
 
 
@@ -96,6 +101,10 @@ void LinearImplicitSystem::reinit ()
 {
   // re-initialize the linear solver interface
   linear_solver->clear();
+
+  // But restore any StaticCondensation to defaults
+  if (this->has_static_condensation())
+    this->setup_static_condensation_preconditioner(*linear_solver);
 
   // initialize parent data
   Parent::reinit();
@@ -127,10 +136,15 @@ void LinearImplicitSystem::solve ()
   else
     linear_solver->init();
 
-  linear_solver->init_names(*this);
+  linear_solver->init_systems(*this);
 
-  // Get the user-specified linear solver tolerance
-  const auto [maxits, tol] = this->get_linear_solve_parameters();
+  if (this->has_constraint_elimination())
+    {
+      if (_shell_matrix)
+        libmesh_not_implemented_msg("Shell matrices are not supported with constraint elimination");
+      if (_subset)
+        libmesh_not_implemented_msg("Subset solves are not supported with constraint elimination");
+    }
 
   if (_subset != nullptr)
     linear_solver->restrict_solve_to(&_subset->dof_ids(),_subset_solve_mode);
@@ -138,11 +152,21 @@ void LinearImplicitSystem::solve ()
   // Solve the linear system.  Several cases:
   std::pair<unsigned int, Real> rval = std::make_pair(0,0.0);
   if (_shell_matrix)
-    // 1.) Shell matrix with or without user-supplied preconditioner.
-    rval = linear_solver->solve(*_shell_matrix, this->request_matrix("Preconditioner"), *solution, *rhs, tol, maxits);
+    {
+      // Get the user-specified linear solver tolerance
+      const auto [maxits, tol] = this->get_linear_solve_parameters();
+      // 1.) Shell matrix with or without user-supplied preconditioner.
+      rval = linear_solver->solve(*_shell_matrix, this->request_matrix("Preconditioner"), *solution, *rhs, tol, maxits);
+    }
   else
     // 2.) No shell matrix, with or without user-supplied preconditioner
-    rval = linear_solver->solve (*matrix, this->request_matrix("Preconditioner"), *solution, *rhs, tol, maxits);
+    rval = this->solve_linear_system(*linear_solver,
+                                     *solution,
+                                     *rhs,
+                                     LinearOperator::PRIMAL,
+                                     SolutionConstraints::INHOMOGENEOUS,
+                                     /*enforce_exactly=*/false,
+                                     this->request_matrix("Preconditioner"));
 
   if (_subset != nullptr)
     linear_solver->restrict_solve_to(nullptr);
@@ -373,7 +397,9 @@ void LinearImplicitSystem::assembly(bool,
   this->matrix->close();
 
   *(this->rhs) *= -1.0;
-  this->rhs->add_vector(*this->solution, *this->matrix);
+  // Under constraint elimination this is C^T (A u - b) for a solution u = C R u + h, because the
+  // constrained assembly gives the reduced rhs C^T (b - A h)
+  this->rhs->add_vector(*this->reduced_space_vector(*this->solution), *this->matrix);
 }
 
 } // namespace libMesh

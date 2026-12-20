@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -44,6 +44,8 @@
 namespace libMesh
 {
 class ResidualContext;
+template <typename T>
+class PetscSolveReduction;
 
 // Allow users access to these functions in case they want to reuse them.  Users shouldn't
 // need access to these most of the time as they are used internally by this object.
@@ -59,15 +61,6 @@ extern "C"
   PetscErrorCode libmesh_petsc_snes_precheck(SNESLineSearch, Vec X, Vec Y, PetscBool * changed, void * context);
   PetscErrorCode libmesh_petsc_snes_postcheck(SNESLineSearch, Vec x, Vec y, Vec w, PetscBool * changed_y, PetscBool * changed_w, void * context);
   PetscErrorCode libmesh_petsc_linesearch_shellfunc(SNESLineSearch linesearch, void * ctx);
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  PetscErrorCode __libmesh_petsc_snes_monitor (SNES, PetscInt its, PetscReal fnorm, void *);
-  PetscErrorCode __libmesh_petsc_snes_residual (SNES, Vec x, Vec r, void * ctx);
-  PetscErrorCode __libmesh_petsc_snes_fd_residual (SNES, Vec x, Vec r, void * ctx);
-  PetscErrorCode __libmesh_petsc_snes_mffd_interface (void * ctx, Vec x, Vec r);
-  PetscErrorCode __libmesh_petsc_snes_jacobian (SNES, Vec x, Mat jac, Mat pc, void * ctx);
-  PetscErrorCode __libmesh_petsc_snes_postcheck(SNESLineSearch, Vec x, Vec y, Vec w, PetscBool * changed_y, PetscBool * changed_w, void * context);
-#endif
 }
 
 /**
@@ -116,11 +109,23 @@ public:
   SNES snes(const char * name = nullptr);
 
   /**
-   * Call the Petsc solver.  It calls the method below, using the
-   * same matrix for the system and preconditioner matrices.
+   * Call the Petsc solver, using the same matrix for the system and preconditioner matrices. Calls
+   * the two-matrix overload below with \p pre_in for both.
    */
   virtual std::pair<unsigned int, Real>
-  solve (SparseMatrix<T> &,                     // System Jacobian Matrix
+  solve (SparseMatrix<T> & pre_in,               // System Preconditioning Matrix
+         NumericVector<T> &,                    // Solution vector
+         NumericVector<T> &,                    // Residual vector
+         const double,                         // Stopping tolerance
+         const unsigned int) override; // N. Iterations
+
+  /**
+   * Call the Petsc solver, using \p jac_in as the actual SNES Jacobian operator (Amat) and
+   * \p pre_in as the preconditioning matrix (Pmat).
+   */
+  virtual std::pair<unsigned int, Real>
+  solve (SparseMatrix<T> & jac_in,               // Jacobian operator matrix (Amat)
+         SparseMatrix<T> & pre_in,               // Preconditioning matrix (Pmat)
          NumericVector<T> &,                    // Solution vector
          NumericVector<T> &,                    // Residual vector
          const double,                         // Stopping tolerance
@@ -181,6 +186,22 @@ public:
   bool snes_mf_reuse_base() const { return _snesmf_reuse_base; }
 
   /**
+   * Set whether evaluating the residual twice at the same solution gives exactly the same result.
+   * This is used to decide whether to run the debug-mode check of matrix-free base vector reuse,
+   * which requires an exact match. The check is already skipped for MPI-parallel and threaded runs;
+   * applications whose assembly is non-deterministic for other reasons (e.g. due to device
+   * parallelism) should set this to false. This only disables the check; the base vector is still
+   * reused.
+   */
+  void set_reproducible_residual(bool state) { _reproducible_residual = state; }
+
+  /**
+   * @return Whether evaluating the residual twice at the same solution gives exactly the same
+   * result
+   */
+  bool reproducible_residual() const { return _reproducible_residual; }
+
+  /**
    * Set whether we are computing the base vector for matrix-free finite-differencing
    */
   void set_computing_base_vector(bool computing_base_vector) { _computing_base_vector = computing_base_vector; }
@@ -225,6 +246,17 @@ public:
    *  Immediately force a new preconditioner, even if reuse is set
    */
   virtual void force_new_preconditioner() override;
+
+  /**
+   * The map between the vectors SNES solves for and full vectors of the system. \p init() builds
+   * it, and \p clear() removes it. \p NonlinearImplicitSystem::reinit() calls \p clear(), so a
+   * change of the degrees of freedom rebuilds the reduction at the next \p init()
+   */
+  PetscSolveReduction<T> & reduction()
+  {
+    libmesh_assert(_reduction);
+    return *_reduction;
+  }
 
 protected:
 
@@ -277,6 +309,11 @@ protected:
    */
   bool _snesmf_reuse_base;
 
+  /**
+   * Whether residual evaluation is reproducible. See set_reproducible_residual()
+   */
+  bool _reproducible_residual;
+
   void build_mat_null_space(NonlinearImplicitSystem::ComputeVectorSubspace * computeSubspaceObject,
                             void (*)(std::vector<NumericVector<Number> *> &, sys_type &),
                             MatNullSpace *);
@@ -291,6 +328,16 @@ protected:
     */
   bool _setup_reuse;
 
+  /**
+   * Builds \p _reduction for the system's current degrees of freedom
+   */
+  void setup_reduction();
+
+  /**
+   * See \p reduction()
+   */
+  std::unique_ptr<PetscSolveReduction<T>> _reduction;
+
 #if defined(LIBMESH_ENABLE_AMR) && defined(LIBMESH_HAVE_METAPHYSICL)
   /**
    * Wrapper object for interacting with the "new" libMesh PETSc DM. The new libMesh PETSc DM
@@ -300,15 +347,19 @@ protected:
   PetscDMWrapper _dm_wrapper;
 #endif
 
-  /// Wrapper for matrix-free finite-difference Jacobians
-  PetscMFFDMatrix<Number> _mffd_jac;
-
 private:
-  friend ResidualContext libmesh_petsc_snes_residual_helper (SNES snes, Vec x, void * ctx);
+  friend ResidualContext libmesh_petsc_snes_residual_helper (SNES snes, void * ctx);
   friend PetscErrorCode libmesh_petsc_snes_residual (SNES snes, Vec x, Vec r, void * ctx);
   friend PetscErrorCode libmesh_petsc_snes_fd_residual (SNES snes, Vec x, Vec r, void * ctx);
   friend PetscErrorCode libmesh_petsc_snes_mffd_residual (SNES snes, Vec x, Vec r, void * ctx);
   friend PetscErrorCode libmesh_petsc_snes_jacobian (SNES snes, Vec x, Mat jac, Mat pc, void * ctx);
+  friend PetscErrorCode libmesh_petsc_snes_postcheck (SNESLineSearch,
+                                                      Vec x,
+                                                      Vec y,
+                                                      Vec w,
+                                                      PetscBool * changed_y,
+                                                      PetscBool * changed_w,
+                                                      void * context);
   friend PetscErrorCode libmesh_petsc_snes_precheck (SNESLineSearch,
                                                      Vec X,
                                                      Vec Y,

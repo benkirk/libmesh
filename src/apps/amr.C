@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -47,7 +47,11 @@ int main (int argc, char ** argv)
 {
   LibMeshInit init(argc, argv);
 
-  libmesh_error_msg_if(argc < 4, "Usage: ./prog -d DIM filename");
+  if (argc < 4)
+    {
+      std::cout << "Usage: ./prog -d DIM filename" << std::endl;
+      libmesh_terminate();
+    }
 
   // Variables to get us started
   const unsigned char dim = cast_int<unsigned char>(atoi(argv[2]));

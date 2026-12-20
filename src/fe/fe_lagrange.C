@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -134,6 +134,39 @@ void lagrange_nodal_soln(const Elem * elem,
               return;
             }
 
+          case QUAD16:
+            {
+              libmesh_assert_equal_to (nodal_soln.size(), 16);
+
+              //Lagrange-1 values at +/- 1/3
+              constexpr Real a = Real(2.)/3., b = Real(1.)/3.;
+              //product of Lagrange-1 values at (+/-1/3, +/-1/3)
+              constexpr Real c = Real(4.)/9., d = Real(2.)/9., e = Real(1.)/9.;
+
+
+              nodal_soln[0] = elem_soln[0];
+              nodal_soln[1] = elem_soln[1];
+              nodal_soln[2] = elem_soln[2];
+              nodal_soln[3] = elem_soln[3];
+              nodal_soln[4] = a*elem_soln[0] + b* elem_soln[1];
+              nodal_soln[5] = b*elem_soln[0] + a* elem_soln[1];
+              nodal_soln[6] = a*elem_soln[1] + b* elem_soln[2];
+              nodal_soln[7] = b*elem_soln[1] + a* elem_soln[2];
+              nodal_soln[8] = a*elem_soln[2] + b* elem_soln[3];
+              nodal_soln[9] = b*elem_soln[2] + a* elem_soln[3];
+              nodal_soln[10] = a*elem_soln[3] + b* elem_soln[0];
+              nodal_soln[11] = b*elem_soln[3] + a* elem_soln[0];
+
+              //interior
+              nodal_soln[12] = c*elem_soln[0] + d*elem_soln[1] + e*elem_soln[2] + d*elem_soln[3];
+              nodal_soln[13] = d*elem_soln[0] + c*elem_soln[1] + d*elem_soln[2] + e*elem_soln[3];
+              nodal_soln[14] = e*elem_soln[0] + d*elem_soln[1] + c*elem_soln[2] + d*elem_soln[3];
+              nodal_soln[15] = d*elem_soln[0] + e*elem_soln[1] + d*elem_soln[2] + c*elem_soln[3];
+
+              return;
+
+            }
+
 
           case TET14:
             libmesh_assert_equal_to (nodal_soln.size(), 14);
@@ -211,7 +244,8 @@ void lagrange_nodal_soln(const Elem * elem,
 
 
           case PRISM21:
-            nodal_soln[20]  = (elem_soln[9] + elem_soln[10] + elem_soln[11])/Real(3);
+            nodal_soln[20]  = (elem_soln[0] + elem_soln[1] + elem_soln[2] +
+                               elem_soln[3] + elem_soln[4] + elem_soln[5])/Real(6);
             libmesh_fallthrough();
           case PRISM20:
             if (type == PRISM20)
@@ -363,35 +397,44 @@ void lagrange_nodal_soln(const Elem * elem,
 
           case PRISM21:
             {
-              nodal_soln[20]  = (elem_soln[9] + elem_soln[10] + elem_soln[11])/Real(3);
+              nodal_soln[20] = -1./9. * (elem_soln[9] + elem_soln[10] + elem_soln[11])
+                               +4./9. * (elem_soln[15] + elem_soln[16] + elem_soln[17]);
               libmesh_fallthrough();
             }
           case PRISM20:
             {
+              libmesh_assert_equal_to (elem_soln.size(), 18);
               if (type == PRISM20)
                 libmesh_assert_equal_to (nodal_soln.size(), 20);
 
               for (int i=0; i != 18; ++i)
                 nodal_soln[i] = elem_soln[i];
 
-              nodal_soln[18]  = (elem_soln[0] + elem_soln[1] + elem_soln[2])/Real(3);
-              nodal_soln[19]  = (elem_soln[3] + elem_soln[4] + elem_soln[5])/Real(3);
+              nodal_soln[18] = -1./9. * (elem_soln[0] + elem_soln[1] + elem_soln[2])
+                               +4./9. * (elem_soln[6] + elem_soln[7] + elem_soln[8]);
+              nodal_soln[19] = -1./9. * (elem_soln[3] + elem_soln[4] + elem_soln[5])
+                               +4./9. * (elem_soln[12] + elem_soln[13] + elem_soln[14]);
               return;
             }
 
           case PYRAMID18:
             {
+              libmesh_assert_equal_to (elem_soln.size(), 14);
               libmesh_assert_equal_to (nodal_soln.size(), 18);
 
               for (int i=0; i != 14; ++i)
                 nodal_soln[i] = elem_soln[i];
 
-              nodal_soln[14] = (elem_soln[0] + elem_soln[1] + elem_soln[4])/Real(3);
-              nodal_soln[15] = (elem_soln[1] + elem_soln[2] + elem_soln[4])/Real(3);
-              nodal_soln[16] = (elem_soln[2] + elem_soln[3] + elem_soln[4])/Real(3);
-              nodal_soln[17] = (elem_soln[0] + elem_soln[3] + elem_soln[4])/Real(3);
+              nodal_soln[14] = -1./9. * (elem_soln[0] + elem_soln[1] + elem_soln[4])
+                               +4./9. * (elem_soln[5] + elem_soln[9] + elem_soln[10]);
+              nodal_soln[15] = -1./9. * (elem_soln[1] + elem_soln[2] + elem_soln[4])
+                               +4./9. * (elem_soln[6] + elem_soln[10] + elem_soln[11]);
+              nodal_soln[16] = -1./9. * (elem_soln[2] + elem_soln[3] + elem_soln[4])
+                               +4./9. * (elem_soln[7] + elem_soln[11] + elem_soln[12]);
+              nodal_soln[17] = -1./9. * (elem_soln[0] + elem_soln[3] + elem_soln[4])
+                               +4./9. * (elem_soln[8] + elem_soln[9] + elem_soln[12]);
 
-              libmesh_fallthrough();
+              return;
             }
 
           default:
@@ -475,6 +518,7 @@ unsigned int lagrange_n_dofs(const ElemType t, const Elem * e, const Order o)
           case QUADSHELL8:
           case QUAD9:
           case QUADSHELL9:
+          case QUAD16:
             return 4;
 
           case TET4:
@@ -538,6 +582,7 @@ unsigned int lagrange_n_dofs(const ElemType t, const Elem * e, const Order o)
 
           case QUAD9:
           case QUADSHELL9:
+          case QUAD16:
             return 9;
 
           case TET10:
@@ -582,6 +627,9 @@ unsigned int lagrange_n_dofs(const ElemType t, const Elem * e, const Order o)
 
           case EDGE4:
             return 4;
+
+          case QUAD16:
+            return 16;
 
           case PRISM20:
             return 20;
@@ -679,6 +727,7 @@ unsigned int lagrange_n_dofs_at_node(const ElemType t,
           case QUADSHELL8:
           case QUAD9:
           case QUADSHELL9:
+          case QUAD16:
             {
               switch (n)
                 {
@@ -838,6 +887,7 @@ unsigned int lagrange_n_dofs_at_node(const ElemType t,
           case PYRAMID18:
           case TRI7:
           case TET14:
+          case QUAD16:
             return 1;
 
           case INVALID_ELEM:
@@ -907,7 +957,7 @@ void lagrange_compute_constraints (DofConstraints & constraints,
 
   const Variable & var = dof_map.variable(variable_number);
   const FEType fe_type = var.type();
-  const bool add_p_level = dof_map.should_p_refine_var(variable_number);
+  const bool add_p_level = fe_type.p_refinement;
 
   // Pull objects out of the loop to reduce heap operations
   std::vector<dof_id_type> my_dof_indices, parent_dof_indices;

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -119,15 +119,15 @@ public:
   /**
    * The system matrix.  Implicit systems are characterized by
    * the need to solve the linear system Ax=b.  This is the
-   * right-hand-side vector b.
+   * right-hand-side vector b. Under constraint elimination it is a \p ReducedVector
    */
   NumericVector<Number> * rhs;
 
-private:
+protected:
 
   /**
-   * Add the system right-hand-side vector to the \p _vectors data structure.
-   * Useful in initialization.
+   * Add the system right-hand-side vector to the \p _vectors data structure, if it is not there,
+   * and point \p rhs at it. Useful in initialization.
    */
   void add_system_rhs ();
 };

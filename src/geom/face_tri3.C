@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -30,13 +30,6 @@ namespace libMesh
 // Tri3 class static member initializations
 const int Tri3::num_nodes;
 const int Tri3::nodes_per_side;
-
-const unsigned int Tri3::side_nodes_map[Tri3::num_sides][Tri3::nodes_per_side] =
-  {
-    {0, 1}, // Side 0
-    {1, 2}, // Side 1
-    {2, 0}  // Side 2
-  };
 
 #ifdef LIBMESH_ENABLE_AMR
 
@@ -190,6 +183,9 @@ Point Tri3::true_centroid () const
 
 Real Tri3::volume () const
 {
+  // This specialization is good for non-Lagrange mappings too!  Even
+  // with differing vertex weights we've still got a p=1 planar face.
+
   // 3-node triangles have the following formula for computing the area
   return 0.5 * cross_norm(point(1) - point(0),
                           point(2) - point(0));
@@ -288,5 +284,21 @@ Tri3::side_type (const unsigned int libmesh_dbg_var(s)) const
   libmesh_assert_less (s, 3);
   return EDGE2;
 }
+
+
+Point
+Tri3::side_vertex_average_normal(const unsigned int s) const
+{
+  libmesh_assert_less (s, 3);
+  const Point side_t = this->point(side_nodes_map[s][1]) -
+                       this->point(side_nodes_map[s][0]);
+  const unsigned int another_side = s > 1 ? 0 : s + 1;
+  const Point other_side_t = this->point(side_nodes_map[another_side][1]) -
+                             this->point(side_nodes_map[another_side][0]);
+  const Point pointing_up = side_t.cross(other_side_t);
+  const Point v = side_t.cross(pointing_up);
+  return v.unit();
+}
+
 
 } // namespace libMesh

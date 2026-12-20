@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -35,14 +35,15 @@ const int Tri::num_children;
 
 // Note: we can omit initialization of the third entry of each row because
 // static variables are automatically zero-initialized.
-const Real Tri::_master_points[6][3] =
+const Real Tri::_master_points[7][3] =
   {
     {0, 0},
     {1, 0},
     {0, 1},
     {0.5, 0},
     {0.5, 0.5},
-    {0, 0.5}
+    {0, 0.5},
+    {Real(1)/3, Real(1)/3}
   };
 
 const unsigned int Tri::adjacent_sides_map[/*num_vertices*/3][/*n_adjacent_sides*/2] =
@@ -345,7 +346,6 @@ std::pair<Real, Real> Tri::qual_bounds (const ElemQuality q) const
       bounds.second = 1.3;
       break;
 
-    case JACOBIAN:
     case SCALED_JACOBIAN:
       bounds.first  = 0.5;
       bounds.second = 1.155;
@@ -363,7 +363,7 @@ std::pair<Real, Real> Tri::qual_bounds (const ElemQuality q) const
       break;
 
     default:
-      libMesh::out << "Warning: Invalid quality measure chosen." << std::endl;
+      libmesh_warning("Invalid quality measure chosen.");
       bounds.first  = -1;
       bounds.second = -1;
     }

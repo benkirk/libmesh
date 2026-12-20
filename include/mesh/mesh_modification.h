@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -25,12 +25,16 @@
 #include "libmesh/id_types.h" // for boundary_id_type, subdomain_id_type
 #include "libmesh/tensor_value.h"
 
+// C++ Includes
+#include <set>
+
 namespace libMesh
 {
 
 // forward declarations
 template <typename Output> class FunctionBase;
 class MeshBase;
+class Surface;
 
 
 // ------------------------------------------------------------
@@ -142,6 +146,14 @@ void scale (MeshBase & mesh,
 void all_tri (MeshBase & mesh);
 
 /**
+ * Converts all element geometric mappings from the default Lagrange
+ * to the more flexible Rational-Bezier-Bernstein.  When elements have
+ * curved edges and/or faces, node weights are chosen so that the new
+ * edges interpolate the old edge node locations with a circular arc.
+ */
+void all_rbb (MeshBase & mesh);
+
+/**
  * Smooth the mesh with a simple Laplace smoothing algorithm.  The mesh is
  * smoothed \p n_iterations times.  If the parameter \p power is 0, each
  * node is moved to the average position of the neighboring connected
@@ -154,6 +166,31 @@ void all_tri (MeshBase & mesh);
  * \date 2005
  */
 void smooth(MeshBase &, unsigned int, Real);
+
+/**
+ * Move nodes in \p mesh to their closest points on the specified \p
+ * surface.
+ *
+ * If \p use_boundary_nodes is true (the default), then \p ids is
+ * interpreted as a set of boundary side ids, and nodes are moved iff
+ * they are on element sides which have those boundary ids.  We
+ * do not consider nodal boundary ids, which are for discrete points,
+ * which cannot be continuously moved without moving a neighborhood
+ * around them.
+ *
+ * If \p use_boundary_nodes is false, then \p ids is interpreted as a
+ * set of subdomain ids, and nodes are moved iff they are on elements
+ * which are on those subdomains.
+ *
+ * If \p ids is empty, then rather than "do nothing" we interpret that
+ * as "do everything".  If \p use_boundary_nodes is true then we move
+ * all nodes on domain boundary sides (where elements have null
+ * neighbors), and if false then we move all nodes.
+ */
+void interpolate_surface (MeshBase & mesh,
+                          const Surface & surface,
+                          std::set<std::size_t> ids={},
+                          bool use_boundary_nodes=true);
 
 #ifdef LIBMESH_ENABLE_AMR
 /**

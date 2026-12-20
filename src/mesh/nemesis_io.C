@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -29,6 +29,7 @@
 #include "libmesh/utility.h" // deallocate
 #include "libmesh/boundary_info.h"
 #include "libmesh/mesh_communication.h"
+#include "libmesh/fe_interface.h"
 #include "libmesh/fe_type.h"
 #include "libmesh/equation_systems.h"
 #include "libmesh/numeric_vector.h"
@@ -857,7 +858,7 @@ void Nemesis_IO::read (const std::string & base_filename)
 
       // Set subdomain ID based on the block ID.
       subdomain_id_type subdomain_id =
-        cast_int<subdomain_id_type>(nemhelper->block_ids[i]);
+        restrict_int<subdomain_id_type>(nemhelper->block_ids[i]);
 
       // Create a type string (this uses the null-terminated string ctor).
       const std::string type_str ( nemhelper->elem_type.data() );
@@ -923,7 +924,7 @@ void Nemesis_IO::read (const std::string & base_filename)
 
   for (const auto & [id, name] : nemhelper->id_to_block_names)
     if (name != "")
-      mesh.subdomain_name(id) = name;
+      mesh.set_subdomain_name(id, name);
 
   if (_verbose)
     {
@@ -1471,37 +1472,22 @@ void Nemesis_IO::write_element_data (const EquationSystems & es)
   // To be (possibly) filled with a filtered list of variable names to output.
   std::vector<std::string> names;
 
-  // All of which should be low order monomials for now
-  const std::vector<FEType> type = {FEType(CONSTANT, MONOMIAL), FEType(CONSTANT, MONOMIAL_VEC)};
-
-  // If _output_variables is populated, only output the monomials which are
-  // also in the _output_variables vector.
+  // If _output_variables is populated, find_elemental_data_variable_numbers()
+  // will filter this list to the variables that can be written as elemental data.
   if (_output_variables.size())
-    {
-      std::vector<std::string> monomials;
-
-      // Create a list of monomial variable names
-      es.build_variable_names(monomials, &type[0]); /*scalars*/
-      es.build_variable_names(monomials, &type[1]); /*vectors*/
-
-      // Filter that list against the _output_variables list.  Note: if names is still empty after
-      // all this filtering, all the monomial variables will be gathered
-      for (const auto & var : monomials)
-        if (std::find(_output_variables.begin(), _output_variables.end(), var) != _output_variables.end())
-          names.push_back(var);
-    }
+    names.assign(_output_variables.begin(), _output_variables.end());
 
   // The 'names' vector will here be updated with the variable's names
   // that are actually eligible to write
   std::vector<std::pair<unsigned int, unsigned int>> var_nums =
-    es.find_variable_numbers (names, /*type=*/nullptr, &type);
+    es.find_elemental_data_variable_numbers(names);
 
-  // find_variable_numbers() can return a nullptr, in which case there are no constant monomial
+  // find_variable_numbers() can return an empty vector, in which case there are no elemental data
   // variables to write, and we can just return.
   if (var_nums.empty())
     {
       if (_verbose)
-        libMesh::out << "No CONSTANT, MONOMIAL or CONSTANT, MONOMIAL_VEC data to be written." << std::endl;
+        libMesh::out << "No elemental data variables to be written." << std::endl;
       return;
     }
 
@@ -1681,6 +1667,38 @@ const std::vector<std::string> & Nemesis_IO::get_nodal_var_names()
   return nemhelper->nodal_var_names;
 }
 
+const std::vector<std::string> & Nemesis_IO::get_elem_var_names()
+{
+  nemhelper->read_var_names(ExodusII_IO_Helper::ELEMENTAL);
+  return nemhelper->elem_var_names;
+}
+
+const std::vector<std::string> & Nemesis_IO::get_global_var_names()
+{
+  nemhelper->read_var_names(ExodusII_IO_Helper::GLOBAL);
+  return nemhelper->global_var_names;
+}
+
+
+const std::vector<Real> & Nemesis_IO::get_time_steps()
+{
+  libmesh_error_msg_if
+    (!nemhelper->opened_for_reading,
+     "ERROR, ExodusII file must be opened for reading before calling Nemesis_IO::get_time_steps()!");
+
+  nemhelper->read_time_steps();
+  return nemhelper->time_steps;
+}
+
+
+int Nemesis_IO::get_num_time_steps()
+{
+  libmesh_error_msg_if(!nemhelper->opened_for_reading && !nemhelper->opened_for_writing,
+                       "ERROR, ExodusII file must be opened for reading or writing before calling Nemesis_IO::get_num_time_steps()!");
+
+  nemhelper->read_num_time_steps();
+  return nemhelper->num_time_steps;
+}
 
 
 void Nemesis_IO::copy_nodal_solution(System & system,
@@ -1724,8 +1742,10 @@ void Nemesis_IO::copy_elemental_solution(System & system,
   parallel_object_only();
 
   const unsigned int var_num = system.variable_number(system_var_name);
-  libmesh_error_msg_if(system.variable_type(var_num) != FEType(CONSTANT, MONOMIAL),
-                       "Error! Trying to copy elemental solution into a variable that is not of CONSTANT MONOMIAL type.");
+  const auto & var_type = system.variable_type(var_num);
+  libmesh_error_msg_if(!EquationSystems::is_elemental_data_fe_type(var_type) ||
+                       FEInterface::field_type(var_type) == TYPE_VECTOR,
+                       "Error! Trying to copy elemental solution into a variable that is not scalar elemental data.");
 
   const MeshBase & mesh = MeshInput<MeshBase>::mesh();
 
@@ -1829,6 +1849,16 @@ void Nemesis_IO::read_global_variable(std::vector<std::string> global_var_names,
     }
 }
 
+Nemesis_IO_Helper & Nemesis_IO::get_nemio_helper()
+{
+  // Provide a warning when accessing the helper object
+  // since it is a non-public API and is likely to see
+  // future API changes
+  libmesh_experimental();
+
+  return *nemhelper;
+}
+
 void Nemesis_IO::set_hdf5_writing(bool write_hdf5)
 {
     nemhelper->set_hdf5_writing(write_hdf5);
@@ -1841,6 +1871,14 @@ void Nemesis_IO::write_information_records ( const std::vector<std::string> & )
   libmesh_error_msg("ERROR, Nemesis API is not defined.");
 }
 
+const std::vector<std::string> & Nemesis_IO::get_elem_var_names()
+{
+  libmesh_error_msg("ERROR, Nemesis API is not defined.");
+
+  // Prevent potential compiler warnings about missing return statement
+  return _output_variables;
+}
+
 const std::vector<std::string> & Nemesis_IO::get_nodal_var_names()
 {
   libmesh_error_msg("ERROR, Nemesis API is not defined.");
@@ -1848,6 +1886,26 @@ const std::vector<std::string> & Nemesis_IO::get_nodal_var_names()
   // Prevent potential compiler warnings about missing return statement
   return _output_variables;
 }
+
+const std::vector<std::string> & Nemesis_IO::get_global_var_names()
+{
+  libmesh_error_msg("ERROR, Nemesis API is not defined.");
+
+  // Prevent potential compiler warnings about missing return statement
+  return _output_variables;
+}
+
+const std::vector<Real> & Nemesis_IO::get_time_steps()
+{
+  libmesh_error_msg("ERROR, Nemesis API is not defined.");
+}
+
+int Nemesis_IO::get_num_time_steps()
+{
+  libmesh_error_msg("ERROR, Nemesis API is not defined.");
+}
+
+
 
 void Nemesis_IO::copy_nodal_solution(System &, std::string, std::string, unsigned int)
 {

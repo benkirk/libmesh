@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -104,7 +104,7 @@ Point InfFEMap::inverse_map (const unsigned int dim,
   libmesh_assert(dim > 0);
 
   // Start logging the map inversion.
-  LOG_SCOPE("inverse_map()", "InfFEMap");
+  LOG_ONE_ENTITY_SCOPE("inverse_map()", "InfFEMap");
 
   // The strategy is:
   // compute the intersection of the line

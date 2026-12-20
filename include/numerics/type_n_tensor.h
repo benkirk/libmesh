@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -95,7 +95,7 @@ public:
   }
 
   template <typename Scalar>
-  typename boostcopy::enable_if_c<
+  typename std::enable_if<
     ScalarTraits<Scalar>::value,
     TypeNTensor &>::type
   operator = (const Scalar & libmesh_dbg_var(p))
@@ -156,7 +156,7 @@ public:
    * Multiply every entry of a tensor by a number.
    */
   template <typename Scalar>
-  typename boostcopy::enable_if_c<
+  typename std::enable_if<
     ScalarTraits<Scalar>::value,
     TypeNTensor<N,typename CompareTypes<T, Scalar>::supertype>>::type
   operator * (const Scalar) const
@@ -179,7 +179,7 @@ public:
    * Divide every entry of a tensor by a number.
    */
   template <typename Scalar>
-  typename boostcopy::enable_if_c<
+  typename std::enable_if<
     ScalarTraits<Scalar>::value,
     TypeNTensor<N,typename CompareTypes<T, Scalar>::supertype>>::type
   operator / (const Scalar) const
@@ -218,7 +218,7 @@ public:
    * \returns The Frobenius norm of the tensor, i.e. the square-root of
    * the sum of the elements squared.
    */
-  auto norm() const -> decltype(std::norm(T()))
+  auto norm() const
   {
     libmesh_not_implemented();
     return 0.;
@@ -228,7 +228,7 @@ public:
    * \returns The Frobenius norm of the tensor squared, i.e. the sum of the
    * entry magnitudes squared.
    */
-  auto norm_sq() const -> decltype(std::norm(T()))
+  auto norm_sq() const
   {
     libmesh_not_implemented();
     return 0.;
@@ -317,7 +317,7 @@ void TypeNTensor<N, T>::add_scaled (const TypeNTensor<N, T2> & p, const T & fact
 }
 
 template <unsigned int N, typename T, typename Scalar>
-typename boostcopy::enable_if_c<
+typename std::enable_if<
   ScalarTraits<Scalar>::value,
   TypeNTensor<N,typename CompareTypes<Scalar, T>::supertype>>::type
 operator * (const Scalar &, const TypeNTensor<N, T> &)
@@ -327,7 +327,7 @@ operator * (const Scalar &, const TypeNTensor<N, T> &)
 }
 
 template <unsigned int N, typename T, typename Scalar>
-typename boostcopy::enable_if_c<
+typename std::enable_if<
   ScalarTraits<Scalar>::value,
   TypeNTensor<N,typename CompareTypes<Scalar, T>::supertype>>::type
 operator / (const Scalar &, const TypeNTensor<N, T> &)

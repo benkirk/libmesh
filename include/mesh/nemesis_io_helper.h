@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -35,24 +35,6 @@ namespace libMesh
 // Forward declarations
 class EquationSystems;
 template <typename T> class NumericVector;
-
-// The Nemesis API header file.  Should already be
-// correctly extern C'd but it doesn't hurt :)
-namespace Nemesis {
-extern "C" {
-  // this include guard gets set by exodus, but we included it
-  // in a namespace, so nemesis will not properly resolve e.g.
-  // ex_entity_id in the global namespace.  undefine the guard
-  // to get ne_nemesisI.h to properly include the typedefs
-#  ifdef EXODUS_II_HDR
-#    undef EXODUS_II_HDR
-#  endif
-#  ifdef EXODUSII_H
-#    undef EXODUSII_H
-#  endif
-#  include "ne_nemesisI.h"
-}
-}
 
 
 /**

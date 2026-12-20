@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -281,36 +281,18 @@ std::pair<Real, Real> Tet::qual_bounds (const ElemQuality q) const
   switch (q)
     {
 
-    case ASPECT_RATIO_BETA:
-    case ASPECT_RATIO_GAMMA:
-      bounds.first  = 1.;
-      bounds.second = 3.;
-      break;
-
-    case SIZE:
-    case SHAPE:
-      bounds.first  = 0.2;
-      bounds.second = 1.;
-      break;
-
     case CONDITION:
       bounds.first  = 1.;
       bounds.second = 3.;
       break;
 
-    case DISTORTION:
-      bounds.first  = 0.6;
-      bounds.second = 1.;
-      break;
-
-    case JACOBIAN:
     case SCALED_JACOBIAN:
       bounds.first  = 0.5;
       bounds.second = 1.414;
       break;
 
     default:
-      libMesh::out << "Warning: Invalid quality measure chosen." << std::endl;
+      libmesh_warning("Invalid quality measure chosen.");
       bounds.first  = -1;
       bounds.second = -1;
     }

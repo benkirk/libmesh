@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -890,28 +890,8 @@ private:
    * the calls to \p FE and \p InfFE.
    */
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  /**
-   * \deprecated Call the version of ifem_n_shape_functions() which
-   * takes a pointer-to-Elem instead.
-   */
-  static unsigned int ifem_n_shape_functions(const unsigned int dim,
-                                             const FEType & fe_t,
-                                             const ElemType t);
-#endif // LIBMESH_ENABLE_DEPRECATED
-
   static unsigned int ifem_n_shape_functions(const FEType & fe_t,
                                              const Elem * elem);
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  /**
-   * \deprecated Call the version of ifem_n_dofs() which takes a
-   * pointer-to-Elem instead.
-   */
-  static unsigned int ifem_n_dofs(const unsigned int dim,
-                                  const FEType & fe_t,
-                                  const ElemType t);
-#endif // LIBMESH_ENABLE_DEPRECATED
 
   static unsigned int ifem_n_dofs(const FEType & fe_t,
                                   const Elem * elem);

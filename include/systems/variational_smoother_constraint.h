@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -128,7 +128,7 @@ public:
   /**
    * Constructor
    * @param point A point on the constraining line.
-   * @param direction the direction of the constraining line.
+   * @param direction the unit direction of the constraining line.
    * @param tol The tolerance to use for numerical comparisons.
    */
   LineConstraint(const Point &point, const Point &direction,
@@ -228,7 +228,7 @@ public:
   /**
    * Constructor
    * @param point A point on the constraining plane.
-   * @param normal the direction normal to the constraining plane.
+   * @param normal the unit normal of the constraining plane.
    * @param tol The tolerance to use for numerical comparisons.
    */
   PlaneConstraint(const Point &point, const Point &normal,
@@ -390,6 +390,18 @@ class VariationalSmootherConstraint : public System::Constraint
 {
 private:
 
+  /**
+   * Verbosity setting.
+   * The verbosity levels and the corresponding information output are as
+   * follows:
+   *
+   *   verbosity = 0: No information.
+   *
+   *   20 < verbosity: Prints:
+   *     - Constraint information on all boundary and subdomain nodes
+   */
+  const unsigned int _verbosity;
+
   System & _sys;
 
   /**
@@ -420,19 +432,6 @@ private:
    * constraining line.
    */
   void constrain_node_to_line(const Node & node, const Point & line_vec);
-
-  /**
-   * Given a mesh and a node in the mesh, the vector will be filled with
-   * every node directly attached to the given one. IF NO neighbors are found,
-   * all nodes on the containing side are treated as neighbors. This is useful
-   * when the node does not lie on an edge, such as the central face node in
-   * HEX27 elements.
-   */
-  static void find_nodal_or_face_neighbors(
-      const MeshBase & mesh,
-      const Node & node,
-      const std::unordered_map<dof_id_type, std::vector<const Elem *>> & nodes_to_elem_map,
-      std::vector<const Node *> & neighbors);
 
   /**
    * Determines whether two neighboring nodes share a common boundary id.
@@ -512,7 +511,9 @@ public:
    * @param preserve_subdomain_boundaries Whether to constrain nodes on
    * subdomain boundaries to not move.
    */
-  VariationalSmootherConstraint(System & sys, const bool & preserve_subdomain_boundaries);
+  VariationalSmootherConstraint(System & sys,
+                                const bool & preserve_subdomain_boundaries,
+                                const unsigned int verbosity);
 
   virtual ~VariationalSmootherConstraint() override;
 

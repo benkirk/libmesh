@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -175,6 +175,10 @@ void PointLocatorTree::init (Trees::BuildType build_type)
 
   // ready for take-off
   this->_initialized = true;
+
+  // This may be too expensive to use even in debug mode, but it's
+  // helpful to uncomment for debugging.
+  // this->libmesh_assert_valid_point_locator();
 }
 
 const Elem * PointLocatorTree::operator() (const Point & p,

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -59,12 +59,12 @@ void TimeSolver::reinit ()
 
   libmesh_assert(this->linear_solver().get());
   this->linear_solver()->clear();
-  if (libMesh::on_command_line("--solver-system-names"))
+  if (_system.prefix_with_name())
     this->linear_solver()->init((_system.name()+"_").c_str());
   else
     this->linear_solver()->init();
 
-  this->_linear_solver->init_names(_system);
+  this->_linear_solver->init_systems(_system);
 }
 
 
@@ -98,12 +98,12 @@ void TimeSolver::init_data ()
 {
   this->diff_solver()->init();
 
-  if (libMesh::on_command_line("--solver-system-names"))
+  if (_system.prefix_with_name())
     this->linear_solver()->init((_system.name()+"_").c_str());
   else
     this->linear_solver()->init();
 
-  this->linear_solver()->init_names(_system);
+  this->linear_solver()->init_systems(_system);
 }
 
 

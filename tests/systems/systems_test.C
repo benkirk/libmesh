@@ -34,6 +34,8 @@
 #include <libmesh/cell_tet10.h>
 #include <libmesh/cell_tet14.h>
 #include <libmesh/boundary_info.h>
+#include <libmesh/petsc_vector.h>
+#include <libmesh/petsc_matrix.h>
 
 #include "test_comm.h"
 #include "libmesh_cppunit.h"
@@ -61,6 +63,11 @@ public:
   :
   _mesh(mesh)
   {}
+
+  virtual std::unique_ptr<GhostingFunctor> clone () const override
+  {
+    return std::make_unique<AugmentSparsityOnNodes>(_mesh);
+  }
 
   /**
    * User-defined function to augment the sparsity pattern.
@@ -440,10 +447,15 @@ public:
 
   CPPUNIT_TEST( test100KVariables );
 
+  CPPUNIT_TEST( testUninitializedInfo );
+
   CPPUNIT_TEST( testPostInitAddVector );
   CPPUNIT_TEST( testAddVectorProjChange );
   CPPUNIT_TEST( testAddVectorTypeChange );
   CPPUNIT_TEST( testPostInitAddVectorTypeChange );
+#ifdef LIBMESH_HAVE_PETSC
+  CPPUNIT_TEST( testPetscOptionsPrefix );
+#endif
 
   CPPUNIT_TEST( testProjectHierarchicEdge3 );
 #if LIBMESH_DIM > 1
@@ -461,6 +473,7 @@ public:
 #endif
 #endif // LIBMESH_DIM > 1
 #if LIBMESH_DIM > 2
+  CPPUNIT_TEST( testFirstScalarNumber );
   CPPUNIT_TEST( testProjectHierarchicHex27 );
   CPPUNIT_TEST( testProjectMeshFunctionHex27 );
   CPPUNIT_TEST( testBoundaryProjectCube );
@@ -480,6 +493,8 @@ public:
 #endif
 
 #ifdef LIBMESH_ENABLE_AMR
+  CPPUNIT_TEST( testProjectScalarCoarsening );
+
 #ifdef LIBMESH_HAVE_METAPHYSICL
 #ifdef LIBMESH_HAVE_PETSC
   CPPUNIT_TEST( testProjectMatrixEdge2 );
@@ -579,6 +594,45 @@ public:
   }
 
 
+  void testFirstScalarNumber()
+  {
+    Mesh mesh(*TestCommWorld);
+
+    MeshTools::Generation::build_cube (mesh,
+                                       1, 1, 1,
+                                       0., 1., 0., 1., 0., 1.,
+                                       HEX8);
+
+    EquationSystems es(mesh);
+    System &sys = es.add_system<System> ("SimpleSystem");
+
+    const FEFamily types[3] = {MONOMIAL_VEC, LAGRANGE_VEC, NEDELEC_ONE};
+    const Order orders[3] = {CONSTANT, SECOND, FIRST};
+    const std::string names[3] = {"u", "v", "w"};
+    const unsigned int var_nums[3] =
+      {
+        sys.add_variable("u", CONSTANT, MONOMIAL_VEC),
+        sys.add_variable("v", SECOND, LAGRANGE_VEC),
+        sys.add_variable("w", FIRST, NEDELEC_ONE)
+      };
+
+    for (unsigned int i : {0, 1, 2})
+      {
+        // We did just add these in order
+        CPPUNIT_ASSERT_EQUAL(i, var_nums[i]);
+
+        auto & var = sys.variable(i);
+        CPPUNIT_ASSERT_EQUAL(var.system(), &sys);
+        CPPUNIT_ASSERT_EQUAL(var.name(), names[i]);
+        CPPUNIT_ASSERT_EQUAL(var.number(), i);
+        CPPUNIT_ASSERT_EQUAL(var.first_scalar_number(), i*3);
+        CPPUNIT_ASSERT_EQUAL(var.type().family, types[i]);
+        CPPUNIT_ASSERT_EQUAL(Order(var.type().order), orders[i]);
+        CPPUNIT_ASSERT_EQUAL(var.n_components(mesh), 3u);
+      }
+  }
+
+
   void test100KVariables()
   {
     Mesh mesh(*TestCommWorld);
@@ -614,6 +668,17 @@ public:
     std::vector<dof_id_type> each = sys.get_dof_map().n_dofs_per_processor(888);
     CPPUNIT_ASSERT_EQUAL(std::accumulate(each.begin(), each.end(), dof_id_type(0)), dof_id_type(5));
     CPPUNIT_ASSERT_EQUAL(sys.get_dof_map().n_dofs(888), dof_id_type(5));
+  }
+
+  void testUninitializedInfo()
+  {
+    Mesh mesh(*TestCommWorld);
+    EquationSystems es(mesh);
+    ExplicitSystem & sys = simpleSetup(mesh, es);
+
+    auto info = sys.get_info();
+
+    CPPUNIT_ASSERT (info.find("uninitialized") != std::string::npos);
   }
 
 
@@ -716,6 +781,62 @@ public:
 
 
 
+#ifdef LIBMESH_HAVE_PETSC
+  void testPetscOptionsPrefix()
+  {
+    if (default_solver_package() != PETSC_SOLVERS)
+      return;
+
+    Mesh mesh(*TestCommWorld);
+    EquationSystems es(mesh);
+    LinearImplicitSystem & sys = es.add_system<LinearImplicitSystem>("Simple");
+    sys.add_variable("u", FIRST);
+    MeshTools::Generation::build_line(mesh, 10, 0., 1., EDGE3);
+
+    // Objects added before and after the prefix is set both get it
+    sys.add_vector("early", true, GHOSTED);
+    sys.set_options_prefix("simple_");
+    sys.add_vector("late", true, PARALLEL);
+    sys.add_matrix("late_matrix");
+
+    auto check = [&sys]()
+    {
+      const auto prefix_of = [](PetscObject obj)
+      {
+        const char * prefix;
+        LibmeshPetscCallA(PETSC_COMM_WORLD, PetscObjectGetOptionsPrefix(obj, &prefix));
+        return std::string(prefix ? prefix : "");
+      };
+      const auto vec_prefix = [&prefix_of](const NumericVector<Number> & vec)
+      { return prefix_of((PetscObject)cast_ref<const PetscVector<Number> &>(vec).vec()); };
+      const std::string ghosted =
+          sys.n_processors() > 1 ? "simple_ghost_" : "simple_";
+
+      CPPUNIT_ASSERT_EQUAL(std::string("simple_"), vec_prefix(*sys.solution));
+      CPPUNIT_ASSERT_EQUAL(ghosted, vec_prefix(*sys.current_local_solution));
+      CPPUNIT_ASSERT_EQUAL(ghosted, vec_prefix(sys.get_vector("early")));
+      CPPUNIT_ASSERT_EQUAL(std::string("simple_"), vec_prefix(sys.get_vector("late")));
+      CPPUNIT_ASSERT_EQUAL(std::string("simple_"), vec_prefix(*sys.rhs));
+      CPPUNIT_ASSERT_EQUAL(
+          std::string("simple_"),
+          prefix_of((PetscObject)cast_ref<PetscMatrix<Number> &>(sys.get_matrix("late_matrix")).mat()));
+      CPPUNIT_ASSERT_EQUAL(std::string("simple_"),
+                           vec_prefix(*sys.get_vector("late").zero_clone()));
+    };
+
+    es.init();
+    check();
+
+#ifdef LIBMESH_ENABLE_AMR
+    // Refinement rebuilds every vector and matrix
+    MeshRefinement(mesh).uniformly_refine(1);
+    es.reinit();
+    check();
+#endif
+  }
+#endif
+
+
   void testProjectLine(const ElemType elem_type)
   {
     Mesh mesh(*TestCommWorld);
@@ -769,6 +890,66 @@ public:
                       es.parameters);
 #endif
   }
+
+#ifdef LIBMESH_ENABLE_AMR
+  void testProjectScalarCoarsening()
+  {
+    Mesh mesh(*TestCommWorld);
+
+    MeshTools::Generation::build_square(mesh,
+                                        2, 2,
+                                        0., 1.,
+                                        0., 1.,
+                                        QUAD4);
+
+    // Initialize the EquationSystems on a refined mesh so that the
+    // subsequent reinit performs a fine-to-coarse projection.
+    MeshRefinement mesh_refinement(mesh);
+    for (auto & elem : mesh.active_element_ptr_range())
+      elem->set_refinement_flag(Elem::REFINE);
+    mesh_refinement.refine_elements();
+    mesh.prepare_for_use();
+
+    EquationSystems es(mesh);
+    ExplicitSystem & sys =
+      es.add_system<ExplicitSystem>("SimpleSystem");
+
+    sys.add_variable("u", CONSTANT, MONOMIAL);
+    const unsigned int scalar_var =
+      sys.add_variable("scalar", FIRST, SCALAR);
+
+    es.init();
+
+    std::vector<dof_id_type> scalar_dofs;
+    sys.get_dof_map().SCALAR_dof_indices(scalar_dofs, scalar_var);
+    CPPUNIT_ASSERT_EQUAL(std::size_t(1), scalar_dofs.size());
+
+    NumericVector<Number> & solution = *sys.solution;
+    const dof_id_type scalar_dof = scalar_dofs[0];
+    if (scalar_dof >= solution.first_local_index() &&
+        scalar_dof < solution.last_local_index())
+      solution.set(scalar_dof, 7.25);
+    solution.close();
+
+    for (auto & elem : mesh.active_element_ptr_range())
+      elem->set_refinement_flag(Elem::COARSEN);
+
+    es.reinit();
+
+    scalar_dofs.clear();
+    sys.get_dof_map().SCALAR_dof_indices(scalar_dofs, scalar_var);
+    CPPUNIT_ASSERT_EQUAL(std::size_t(1), scalar_dofs.size());
+
+    std::unique_ptr<NumericVector<Number>> localized_solution =
+      NumericVector<Number>::build(es.comm());
+    localized_solution->init(sys.n_dofs(), false, SERIAL);
+    sys.solution->localize(*localized_solution);
+
+    LIBMESH_ASSERT_NUMBERS_EQUAL((*localized_solution)(scalar_dofs[0]),
+                                 Number(7.25),
+                                 TOLERANCE);
+  }
+#endif
 
   void test2DProjectVectorFE(const ElemType elem_type)
   {

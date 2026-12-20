@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -55,13 +55,8 @@ EigenSparseLinearSolver(const Parallel::Communicator & comm_in) :
 template <typename T>
 void EigenSparseLinearSolver<T>::clear ()
 {
-  if (this->initialized())
-    {
-      this->_is_initialized = false;
-
-      this->_solver_type         = BICGSTAB;
-      this->_preconditioner_type = ILU_PRECOND;
-    }
+  this->LinearSolver<T>::clear ();
+  this->_solver_type = BICGSTAB;
 }
 
 

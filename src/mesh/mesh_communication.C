@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -349,24 +349,6 @@ void connect_children(const MeshBase & mesh,
 }
 
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-void connect_families(connected_elem_set_type & connected_elements,
-                      const MeshBase * mesh)
-{
-  // This old API won't be sufficient in cases (IGA meshes with
-  // non-NodeElem nodes acting as the unconstrained DoFs) that require
-  // recursion.
-  libmesh_deprecated();
-
-  // Just do everything in one fell swoop; this is adequate for most
-  // meshes.
-  connect_element_families(connected_elements, connected_elements,
-                           connected_elements, mesh);
-}
-#endif // LIBMESH_ENABLE_DEPRECATED
-
-
-
 void reconnect_nodes (connected_elem_set_type & connected_elements,
                       connected_node_set_type & connected_nodes)
 {
@@ -488,6 +470,11 @@ void MeshCommunication::redistribute (DistributedMesh & mesh,
 
   LOG_SCOPE("redistribute()", "MeshCommunication");
 
+  // Keep track of whether we're redistributing so that we can
+  // relax requirements such as we must have the periodic neighbor
+  // of an owned element
+  mesh._is_redistributing = true;
+
   // Be compatible with both deprecated and corrected MeshBase iterator types
   typedef std::remove_const<MeshBase::const_element_iterator::value_type>::type nc_v_t;
 
@@ -518,7 +505,11 @@ void MeshCommunication::redistribute (DistributedMesh & mesh,
   std::map<processor_id_type, std::vector<const Elem *>> all_elems_to_send;
 
   // We may need to send constraint rows too.
-  auto & constraint_rows = mesh.get_constraint_rows();
+  //
+  // We know we're not changing n_constraint_rows(), so we're using
+  // friend class status here rather than using the setter that
+  // invalidates caches.
+  auto & constraint_rows = mesh._constraint_rows;
   bool have_constraint_rows = !constraint_rows.empty();
   mesh.comm().broadcast(have_constraint_rows);
 
@@ -616,6 +607,9 @@ void MeshCommunication::redistribute (DistributedMesh & mesh,
 
   TIMPI::push_parallel_packed_range(mesh.comm(), all_elems_to_send, &mesh,
                                     null_elem_action);
+
+  // Every element and ghost we need has now arrived
+  mesh._is_redistributing = false;
 
   // At this point we have all the nodes and elems we need, so we can
   // communicate any constraint rows that our targets will need.
@@ -1244,7 +1238,12 @@ void MeshCommunication::broadcast (MeshBase & mesh) const
   // don't want to send these along with constrained nodes (like we
   // send boundary info for those nodes) because the associated rows'
   // elements may not exist at that point.
-  auto & constraint_rows = mesh.get_constraint_rows();
+  //
+  // We know we're not changing n_constraint_rows(), so we're using
+  // friend class status here rather than using the setter that
+  // invalidates caches.
+  auto & constraint_rows = mesh._constraint_rows;
+
   bool have_constraint_rows = !constraint_rows.empty();
   mesh.comm().broadcast(have_constraint_rows);
   if (have_constraint_rows)
@@ -1302,7 +1301,9 @@ void MeshCommunication::broadcast (MeshBase & mesh) const
   mesh.clear_point_locator();
 
   libmesh_assert (mesh.comm().verify(mesh.n_elem()));
+  libmesh_assert (mesh.comm().verify(mesh.max_elem_id()));
   libmesh_assert (mesh.comm().verify(mesh.n_nodes()));
+  libmesh_assert (mesh.comm().verify(mesh.max_node_id()));
 
 #ifdef DEBUG
   MeshTools::libmesh_assert_valid_procids<Elem>(mesh);
@@ -1381,7 +1382,11 @@ void MeshCommunication::gather (const processor_id_type root_id, MeshBase & mesh
   // don't want to send these along with constrained nodes (like we
   // send boundary info for those nodes) because the associated rows'
   // elements may not exist at that point.
-  auto & constraint_rows = mesh.get_constraint_rows();
+  //
+  // We know we're not changing n_constraint_rows(), so we're using
+  // friend class status here rather than using the setter that
+  // invalidates caches.
+  auto & constraint_rows = mesh._constraint_rows;
   bool have_constraint_rows = !constraint_rows.empty();
   mesh.comm().max(have_constraint_rows);
   if (have_constraint_rows)
@@ -2161,7 +2166,10 @@ MeshCommunication::delete_remote_elements (DistributedMesh & mesh,
   const dof_id_type par_max_elem_id = mesh.parallel_max_elem_id();
   libmesh_assert_equal_to (par_max_node_id, mesh.max_node_id());
   libmesh_assert_equal_to (par_max_elem_id, mesh.max_elem_id());
-  const dof_id_type n_constraint_rows = mesh.n_constraint_rows();
+
+  // n_constraint_rows might not be cached, but we're in dbg mode,
+  // let's just (re)count them
+  const dof_id_type n_constraint_rows = mesh.count_constraint_rows();
 #endif
 
   connected_elem_set_type elements_to_keep;
@@ -2253,7 +2261,7 @@ MeshCommunication::delete_remote_elements (DistributedMesh & mesh,
     gf->delete_remote_elements();
 
 #ifdef DEBUG
-  const dof_id_type n_new_constraint_rows = mesh.n_constraint_rows();
+  const dof_id_type n_new_constraint_rows = mesh.count_constraint_rows();
   libmesh_assert_equal_to(n_constraint_rows, n_new_constraint_rows);
 
   MeshTools::libmesh_assert_valid_refinement_tree(mesh);

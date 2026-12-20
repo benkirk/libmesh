@@ -1,3 +1,6 @@
+#ifndef ELEM_TEST_H
+#define ELEM_TEST_H
+
 #include "test_comm.h"
 
 #include <libmesh/elem.h>
@@ -12,6 +15,7 @@
 #include "libmesh_cppunit.h"
 
 #include <memory>
+#include <sstream>
 
 using namespace libMesh;
 
@@ -210,33 +214,36 @@ public:
 #endif
 
 #if 1
-        // Or try a plain cube, for simpler debugging
+        // Or try an affine-skewed box.  Unlike a unit cube, its
+        // non-unit quality values cannot be confused with the generic
+        // fallback value of 1.
         _mesh->add_point(Point(0, 0, 0), 0);
-        _mesh->add_point(Point(1, 0, 0), 1);
-        _mesh->add_point(Point(1, 1, 0), 2);
-        _mesh->add_point(Point(0, 1, 0), 3);
+        _mesh->add_point(Point(2, 0, 0), 1);
+        _mesh->add_point(Point(2.25, 1, 0), 2);
+        _mesh->add_point(Point(0.25, 1, 0), 3);
         _mesh->add_point(Point(0, 0, 1), 4);
-        _mesh->add_point(Point(1, 0, 1), 5);
-        _mesh->add_point(Point(1, 1, 1), 6);
-        _mesh->add_point(Point(0, 1, 1), 7);
+        _mesh->add_point(Point(2, 0, 1), 5);
+        _mesh->add_point(Point(2.25, 1, 1), 6);
+        _mesh->add_point(Point(0.25, 1, 1), 7);
 
         // With some combinations of face triangulations, even a
-        // simple cube has no tetrahedralization that doesn't have
+        // simple box has no tetrahedralization that doesn't have
         // either interior discontinuities or a 0-volume pancake tet!
         //
         // The initial "natural" way to orient our sides is commented
         // out here; permutations that fix diagonals for us are used
         // instead.
+        // Listing both z sides first also tests nonconsecutive local
+        // side edges in the polyhedron edge lookup.
         const std::vector<std::vector<unsigned int>> nodes_on_side =
           { {0, 1, 2, 3},   // min z
+            {5, 6, 7, 4},   // max z
             {0, 1, 5, 4},   // min y
         //     {1, 2, 6, 5},   // max x - bad
             {2, 6, 5, 1},   // max x
             {2, 3, 7, 6},   // max y
         //     {3, 0, 4, 7},   // min x - bad
-            {0, 4, 7, 3},   // min x
-        //     {4, 5, 6, 7} }; // max z - bad
-            {5, 6, 7, 4} }; // max z
+            {0, 4, 7, 3} }; // min x
 #endif
 
         // Build all the sides.
@@ -250,8 +257,11 @@ public:
               sides[s]->set_node(i, _mesh->node_ptr(nodes_on_s[i]));
           }
 
-        std::unique_ptr<Elem> polyhedron = std::make_unique<C0Polyhedron>(sides);
+        std::unique_ptr<libMesh::Node> mid_elem_node;
+        std::unique_ptr<Elem> polyhedron = std::make_unique<C0Polyhedron>(sides, mid_elem_node);
         _mesh->add_elem(std::move(polyhedron));
+        if (mid_elem_node)
+          _mesh->add_node(std::move(mid_elem_node));
         _mesh->prepare_for_use();
       }
     else
@@ -270,13 +280,30 @@ public:
       }
 
     // Use non-default subdomain ids so we can properly test their
-    // preservation
+    // preservation.
+    //
+    // Use long subdomain names so we can test that we're not
+    // truncating as badly as we used to in ExodusII.
     for (const auto & elem :
          this->_mesh->element_ptr_range())
-      elem->subdomain_id() = 10 + (elem->id() % 10);
+    {
+      const subdomain_id_type sbdid = 10 + (elem->id() % 10);
+      elem->subdomain_id() = sbdid;
+      std::ostringstream sbdname;
+      sbdname <<
+        "a_very_long_subdomain_name_for_the_subdomain_with_number_" << sbdid;
+      this->_mesh->set_subdomain_name(sbdid, sbdname.str());
+    }
 
-    // And make sure our mesh's cache knows about them all for later
-    // tests comparisons
+    // Make sure our mesh's cache knows about them all for later
+    // test comparisons
     this->_mesh->cache_elem_data();
+
+    // We may have updated only a portion of subdomain names if we're
+    // on a distributed mesh, but every processor should know about
+    // every name.
+    this->_mesh->sync_subdomain_name_map();
   }
 };
+
+#endif // ELEM_TEST_H

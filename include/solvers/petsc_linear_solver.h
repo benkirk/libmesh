@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -64,20 +64,6 @@ extern "C"
    * ctx will hold the Preconditioner.
    */
   PetscErrorCode libmesh_petsc_preconditioner_apply(PC, Vec x, Vec y);
-
-#if LIBMESH_ENABLE_DEPRECATED
-  /**
-   * This function is called by PETSc to initialize the preconditioner.
-   * ctx will hold the Preconditioner.
-   */
-  PetscErrorCode __libmesh_petsc_preconditioner_setup (PC);
-
-  /**
-   * This function is called by PETSc to actually apply the preconditioner.
-   * ctx will hold the Preconditioner.
-   */
-  PetscErrorCode __libmesh_petsc_preconditioner_apply(PC, Vec x, Vec y);
-#endif
 } // end extern "C"
 
 
@@ -128,14 +114,15 @@ public:
              const char * name = nullptr);
 
   /**
-   * Apply names to the system to be solved.  This sets an option
-   * prefix from the system name and sets field names from the
-   * system's variable names.
+   * Apply names to the system to be solved and set auxiliary preconditioner
+   * data. This a) sets an option prefix from the system name and sets field
+   * names from the system's variable names and b) sets auxiliary data needed
+   * by preconditioners such as hypre ams/ads.
    *
    * Since field names are applied to DoF numberings, this method must
    * be called again after any System reinit.
    */
-  virtual void init_names (const System &) override;
+  virtual void init_systems (const System &) override;
 
   /**
    * After calling this method, all successive solves will be

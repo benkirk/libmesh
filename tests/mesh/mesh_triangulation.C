@@ -31,6 +31,7 @@ public:
 
   CPPUNIT_TEST( testTriangleHoleArea );
   CPPUNIT_TEST( testTriangleHoleContains );
+  CPPUNIT_TEST( testHoleContainsRayDegeneracies );
 
 #ifdef LIBMESH_HAVE_POLY2TRI
   CPPUNIT_TEST( testPoly2Tri );
@@ -40,6 +41,9 @@ public:
   CPPUNIT_TEST( testPoly2TriInterp2 );
   CPPUNIT_TEST( testPoly2TriHoles );
   CPPUNIT_TEST( testPoly2TriMeshedHoles );
+  CPPUNIT_TEST( testPoly2TriEdge3ToTri6 );
+  CPPUNIT_TEST( testPoly2TriEdge3ToTri7CenterFixup );
+  CPPUNIT_TEST( testPoly2TriEdge3ToTri6FlipThrows );
 #  ifdef LIBMESH_ENABLE_AMR
     CPPUNIT_TEST( testPoly2TriRoundHole );
 #  endif
@@ -60,6 +64,12 @@ public:
   // This covers an old poly2tri collinearity-tolerance bug
   CPPUNIT_TEST( testPoly2TriHolesExtraRefined );
 
+  // These cover more recent tolerance issues when verifying holes
+  CPPUNIT_TEST( testPoly2TriHolePerturbed );
+  CPPUNIT_TEST( testPoly2TriHoleTangentPerturbed );
+  CPPUNIT_TEST( testPoly2TriLargeCocircular );
+  CPPUNIT_TEST( testPoly2TriOffsetCocircular );
+
   CPPUNIT_TEST( testPoly2TriNonUniformRefined );
   CPPUNIT_TEST( testPoly2TriHolesNonUniformRefined );
 #endif
@@ -76,6 +86,7 @@ public:
 #  endif
   CPPUNIT_TEST( testTriangleEdges );
   CPPUNIT_TEST( testTriangleSegments );
+  CPPUNIT_TEST( testTriangleEdge3ToTri6 );
 #endif
 
   CPPUNIT_TEST_SUITE_END();
@@ -277,6 +288,34 @@ public:
   }
 
 
+  // The case from libMesh issue #3496, with no triangulator in the way.
+  // contains() casts its ray in the +x direction, so a hole vertex that
+  // very nearly shares the query point's y is the degenerate case.
+  //
+  // Rays that hit a vertex exactly - passing through one, grazing one,
+  // or running along a whole edge - are already covered by the holes in
+  // testTriangleHoleContains.  What is special here is the scale: the
+  // ray misses the boundary's vertices by a few ulps, which is where
+  // comparing a parametric edge coordinate against a tolerance used to
+  // classify the same vertex differently from each of its two edges.
+  void testHoleContainsRayDegeneracies()
+  {
+    LOG_UNIT_TEST;
+
+    // Every vertex of a hole has to test as inside a boundary that
+    // encloses it, however nearly collinear the ray from it is with the
+    // boundary's own vertices.
+    const TriangulatorInterface::PolygonHole
+      perturbed(Point(0,4.e-16), std::sqrt(2_R)/2, 4);
+    const TriangulatorInterface::ArbitraryHole outer_bdy
+      {{0,0}, {{100,0},{100,100},{0,100},{-100,100},
+               {-100,0},{-100,-100},{0,-100},{100,-100}}};
+
+    for (auto i : make_range(perturbed.n_points()))
+      CPPUNIT_ASSERT(outer_bdy.contains(perturbed.point(i)));
+  }
+
+
   void testTriangulatorBase(MeshBase & mesh,
                             TriangulatorInterface & triangulator)
   {
@@ -331,6 +370,38 @@ public:
       }
   }
 
+  void testEdge3ToTri6Base(MeshBase & mesh,
+                           TriangulatorInterface & triangulator)
+  {
+    commonSettings(triangulator);
+
+    triangulator.elem_type() = TRI6;
+    triangulator.triangulate();
+    const Real hsq2 = std::sqrt(2) / 2.0;
+
+    // Check element number
+    CPPUNIT_ASSERT_EQUAL(mesh.n_elem(), (dof_id_type)2);
+    for (const auto & elem : mesh.element_ptr_range())
+    {
+      // Check element type
+      CPPUNIT_ASSERT_EQUAL(elem->type(), TRI6);
+
+      for (const auto & i_side : make_range(elem->n_sides()))
+      {
+        // We only want to check the sides on the external boundary
+        if (elem->neighbor_ptr(i_side) == nullptr)
+        {
+          const Point & side_pt_0 = *(elem->node_ptr(i_side));
+          const Point & side_pt_1 = *(elem->node_ptr((i_side + 1) % 3));
+          const Point & side_pt_2 = *(elem->node_ptr(i_side + 3));
+          const bool x_sign = (side_pt_0(0) == 1 || side_pt_1(0) == 1);
+          const bool y_sign = (side_pt_0(1) == 1 || side_pt_1(1) == 1);
+          const Point ref_side_pt_2 = Point (x_sign ? hsq2 : -hsq2, y_sign ? hsq2 : -hsq2);
+          CPPUNIT_ASSERT_EQUAL(ref_side_pt_2, side_pt_2);
+        }
+      }
+    }
+  }
 
   void testTriangulator(MeshBase & mesh,
                         TriangulatorInterface & triangulator)
@@ -469,6 +540,122 @@ public:
       {-r2p2o6,r2p2o6}, {-r2p2o6,-r2p2o6},
       {0,r2p4o6}, {r2p4o6, 0},
       {0,-r2p4o6}, {-r2p4o6, 0}
+    };
+
+    testFoundCenters(mesh, expected_centers);
+  }
+
+
+  void testTriangulatorHolePerturbed(MeshBase & mesh,
+                                     TriangulatorInterface & triangulator)
+  {
+    // Points based on a simplification of a hole verification failure
+    // case
+    mesh.add_point(Point(100,0), 0);
+    mesh.add_point(Point(100,100), 1);
+    mesh.add_point(Point(0,100), 2);
+    mesh.add_point(Point(-100,100), 3);
+    mesh.add_point(Point(-100,0), 4);
+    mesh.add_point(Point(-100,-100), 5);
+    mesh.add_point(Point(0,-100), 6);
+    mesh.add_point(Point(100,-100), 7);
+
+    commonSettings(triangulator);
+
+    // Don't insert points here; we want the triangulation determined
+    // purely by the boundary and hole points
+    triangulator.desired_area() = 1e16;
+
+    // Add a diamond hole in *almost* the center; the tiny perturbation
+    // puts a hole vertex ray-collinear with a boundary vertex, which
+    // used to trip up the hole verification
+    TriangulatorInterface::PolygonHole
+      diamond(Point(0,4.e-16),
+              std::sqrt(2_R)/2, 4);
+    const std::vector<TriangulatorInterface::Hole*> holes { &diamond };
+    triangulator.attach_hole_list(&holes);
+
+    triangulator.triangulate();
+
+    CPPUNIT_ASSERT_EQUAL(mesh.n_elem(), dof_id_type(12));
+
+    // Center coordinates for all the elements we expect
+    const Real r2p200o6 = (std::sqrt(2_R)+200)/6,
+               r2p400o6 = (std::sqrt(2_R)+400)/6;
+
+    std::vector <Point> expected_centers
+    { {r2p400o6,100./3}, {-r2p400o6,100./3},
+      {r2p400o6,-100./3}, {-r2p400o6,-100./3},
+      {100./3,r2p400o6}, {-100./3,r2p400o6},
+      {100./3,-r2p400o6}, {-100./3,-r2p400o6},
+      {r2p200o6,r2p200o6}, {-r2p200o6,r2p200o6},
+      {r2p200o6,-r2p200o6}, {-r2p200o6,-r2p200o6},
+    };
+
+    testFoundCenters(mesh, expected_centers);
+  }
+
+
+  void testTriangulatorHoleTangentPerturbed(MeshBase & mesh,
+                                            TriangulatorInterface & triangulator)
+  {
+    // Points based on a simplification of a hole verification failure
+    // case
+    mesh.add_point(Point(200,0), 0);
+    mesh.add_point(Point(200,100), 1);
+    mesh.add_point(Point(100,100), 2);
+    mesh.add_point(Point(0,100), 3);
+    mesh.add_point(Point(-100,100), 4);
+    mesh.add_point(Point(-200,100), 5);
+    mesh.add_point(Point(-200,0), 6);
+    mesh.add_point(Point(-200,-100), 7);
+    mesh.add_point(Point(-100,-100), 8);
+    mesh.add_point(Point(0,-100), 9);
+    mesh.add_point(Point(100,-100), 10);
+    mesh.add_point(Point(200,-100), 11);
+
+    commonSettings(triangulator);
+
+    // Don't insert points here; we want the triangulation determined
+    // purely by the boundary and hole points
+    triangulator.desired_area() = 1e16;
+
+    // Two diamond holes, in *almost* the center of each half of that
+    // rectangle.  The tiny perturbations make a ray from one hole
+    // vertex "tangent" to a vertex of the other hole, which used to
+    // trip up the hole verification double-intersection check.
+    TriangulatorInterface::PolygonHole
+      left_diamond(Point(-100,4.e-16),
+                   std::sqrt(2_R)/2, 4),
+      right_diamond(Point(100,-4.e-16),
+                    std::sqrt(2_R)/2, 4);
+    const std::vector<TriangulatorInterface::Hole*> holes
+      { &left_diamond, &right_diamond };
+    triangulator.attach_hole_list(&holes);
+
+    triangulator.triangulate();
+
+    CPPUNIT_ASSERT_EQUAL(mesh.n_elem(), dof_id_type(22));
+
+    // Center coordinates for all the elements we expect
+    const Real r2p200o6 = (std::sqrt(2_R)+200)/6,
+               r2p400o6 = (std::sqrt(2_R)+400)/6;
+
+    std::vector <Point> expected_centers
+    { // Right half, around the diamond hole near x = 100
+      {100+r2p400o6,100./3}, {100+r2p400o6,-100./3},
+      {100+100./3,r2p400o6}, {100-100./3,r2p400o6},
+      {100+100./3,-r2p400o6}, {100-100./3,-r2p400o6},
+      {100+r2p200o6,r2p200o6}, {100-r2p200o6,r2p200o6},
+      {100+r2p200o6,-r2p200o6}, {100-r2p200o6,-r2p200o6},
+      // Left half, mirror of the right around the hole near x = -100
+      {-100-r2p400o6,100./3}, {-100-r2p400o6,-100./3},
+      {-100-100./3,r2p400o6}, {-100+100./3,r2p400o6},
+      {-100-100./3,-r2p400o6}, {-100+100./3,-r2p400o6},
+      {-100-r2p200o6,r2p200o6}, {-100+r2p200o6,r2p200o6},
+      {-100-r2p200o6,-r2p200o6}, {-100+r2p200o6,-r2p200o6},
+      // The two elements meeting the shared wall at x = 0
+      {0,100./3}, {0,-100./3}
     };
 
     testFoundCenters(mesh, expected_centers);
@@ -661,6 +848,38 @@ public:
     mesh.prepare_for_use();
   }
 
+  void testEdge3Mesh(MeshBase & mesh)
+  {
+    const Real hsq2 = std::sqrt(2) / 2.0;
+    auto node0 = mesh.add_point(Point(1,0), 0);
+    auto node1 = mesh.add_point(Point(hsq2,hsq2), 1);
+    auto node2 = mesh.add_point(Point(0,1), 2);
+    auto node3 = mesh.add_point(Point(-hsq2,hsq2), 3);
+    auto node4 = mesh.add_point(Point(-1,0), 4);
+    auto node5 = mesh.add_point(Point(-hsq2,-hsq2), 5);
+    auto node6 = mesh.add_point(Point(0,-1), 6);
+    auto node7 = mesh.add_point(Point(hsq2,-hsq2), 7);
+
+    auto edge021 = mesh.add_elem(Elem::build(EDGE3));
+    edge021->set_node(0, node0);
+    edge021->set_node(1, node2);
+    edge021->set_node(2, node1);
+    auto edge243 = mesh.add_elem(Elem::build(EDGE3));
+    edge243->set_node(0, node2);
+    edge243->set_node(1, node4);
+    edge243->set_node(2, node3);
+    auto edge465 = mesh.add_elem(Elem::build(EDGE3));
+    edge465->set_node(0, node4);
+    edge465->set_node(1, node6);
+    edge465->set_node(2, node5);
+    auto edge607 = mesh.add_elem(Elem::build(EDGE3));
+    edge607->set_node(0, node6);
+    edge607->set_node(1, node0);
+    edge607->set_node(2, node7);
+
+    mesh.prepare_for_use();
+  }
+
 
   void testHalfDomain(MeshBase & mesh,
                       TriangulatorInterface & triangulator,
@@ -807,7 +1026,6 @@ public:
     this->testTriangulatorBase(mesh, triangulator);
   }
 
-
   void testTriangleSegments()
   {
     LOG_UNIT_TEST;
@@ -816,6 +1034,19 @@ public:
     TriangleInterface triangle(mesh);
     testTriangulatorSegments(mesh, triangle);
   }
+
+  void testTriangleEdge3ToTri6()
+  {
+    LOG_UNIT_TEST;
+
+    Mesh mesh(*TestCommWorld);
+    TriangleInterface triangulator(mesh);
+
+    testEdge3Mesh(mesh);
+
+    this->testEdge3ToTri6Base(mesh, triangulator);
+  }
+
 #endif // LIBMESH_HAVE_TRIANGLE
 
 
@@ -880,6 +1111,105 @@ public:
   }
 
 
+  void testPoly2TriHolePerturbed()
+  {
+    LOG_UNIT_TEST;
+
+    Mesh mesh(*TestCommWorld);
+    Poly2TriTriangulator p2t_tri(mesh);
+    testTriangulatorHolePerturbed(mesh, p2t_tri);
+  }
+
+
+  void testPoly2TriHoleTangentPerturbed()
+  {
+    LOG_UNIT_TEST;
+
+    Mesh mesh(*TestCommWorld);
+    Poly2TriTriangulator p2t_tri(mesh);
+    testTriangulatorHoleTangentPerturbed(mesh, p2t_tri);
+  }
+
+
+  void testPoly2TriLargeCocircular()
+  {
+    LOG_UNIT_TEST;
+
+    // The four vertices of a rectangle lie on one circle, so either
+    // diagonal is Delaunay.  With a circumradius of order 1e5 the
+    // rounding error in the distance from a circumcircle exceeds
+    // TOLERANCE*TOLERANCE, which lets both diagonals call for a swap
+    // if the swap tolerance is fixed.  The vertex coordinates are
+    // exact in binary, so the rounding does not depend on how they are
+    // computed.
+    const Real scale = 1e5;
+    Mesh mesh(*TestCommWorld);
+    mesh.add_point(scale * Point(-0.5, -0.7), 0);
+    mesh.add_point(scale * Point(1, -0.7), 1);
+    mesh.add_point(scale * Point(1, 1), 2);
+    mesh.add_point(scale * Point(-0.5, 1), 3);
+
+    Poly2TriTriangulator triangulator(mesh);
+    commonSettings(triangulator);
+    triangulator.desired_area() = 0;
+    triangulator.triangulate();
+
+    CPPUNIT_ASSERT_EQUAL(mesh.n_elem(), static_cast<dof_id_type>(2));
+
+    Real area = 0;
+    for (const auto & elem : mesh.active_local_element_ptr_range())
+      area += elem->volume();
+    mesh.comm().sum(area);
+    LIBMESH_ASSERT_FP_EQUAL(area, 1.5 * 1.7 * scale * scale, TOLERANCE * scale * scale);
+  }
+
+
+  void testPoly2TriOffsetCocircular()
+  {
+    LOG_UNIT_TEST;
+
+    // A thin strip far from the origin, refined into triangles with
+    // circumradii of order 1e-5.  The rounding error of an absolute
+    // circumcenter, of order 1e-16 there, exceeds the swap tolerance
+    // of TOLERANCE*TOLERANCE times the circumradius.  The boundary
+    // point coordinates are exact in binary.
+    const unsigned int nx = 8, ny = 20;
+    const Real dx = Real(1) / (1 << 15), dy = Real(1) / (1 << 14);
+    const Real x0 = Real(1) / (1 << 8), y0 = 1;
+
+    Mesh mesh(*TestCommWorld);
+    dof_id_type id = 0;
+    for (const auto j : make_range(ny))
+      mesh.add_point(Point(x0, y0 + j * dy), id++);
+    for (const auto i : make_range(nx))
+      mesh.add_point(Point(x0 + i * dx, y0 + ny * dy), id++);
+    for (const auto j : make_range(ny))
+      mesh.add_point(Point(x0 + nx * dx, y0 + (ny - j) * dy), id++);
+    for (const auto i : make_range(nx))
+      mesh.add_point(Point(x0 + (nx - i) * dx, y0), id++);
+
+    // Whether restore_delaunay() meets a cocircular pair depends on the
+    // layout of the refinement points.  These sizes lie inside a range
+    // (nx = 8, ny = 20 to 40, desired area 0.1 to 0.3 dx*dy) in which
+    // an absolute circumcenter makes the swap check fail.
+    Poly2TriTriangulator triangulator(mesh);
+    commonSettings(triangulator);
+    triangulator.set_refine_boundary_allowed(false);
+    triangulator.desired_area() = 0.2 * dx * dy;
+    triangulator.triangulate();
+
+    // Without refinement the 2*(nx+ny) boundary points would give
+    // 2*(nx+ny)-2 triangles.
+    CPPUNIT_ASSERT_GREATER(static_cast<dof_id_type>(2 * (nx + ny) - 2), mesh.n_elem());
+
+    Real area = 0;
+    for (const auto & elem : mesh.active_local_element_ptr_range())
+      area += elem->volume();
+    mesh.comm().sum(area);
+    LIBMESH_ASSERT_FP_EQUAL(area, nx * dx * ny * dy, TOLERANCE * nx * dx * ny * dy);
+  }
+
+
   void testPoly2TriMeshedHoles()
   {
     LOG_UNIT_TEST;
@@ -887,6 +1217,141 @@ public:
     Mesh mesh(*TestCommWorld);
     Poly2TriTriangulator p2t_tri(mesh);
     testTriangulatorMeshedHoles(mesh, p2t_tri);
+  }
+
+  void testPoly2TriEdge3ToTri6()
+  {
+    LOG_UNIT_TEST;
+
+    Mesh mesh(*TestCommWorld);
+    Poly2TriTriangulator triangulator(mesh);
+
+    testEdge3Mesh(mesh);
+
+    this->testEdge3ToTri6Base(mesh, triangulator);
+  }
+
+
+  void testPoly2TriEdge3ToTri7CenterFixup()
+  {
+    LOG_UNIT_TEST;
+
+    Mesh mesh(*TestCommWorld);
+    Poly2TriTriangulator triangulator(mesh);
+
+    // Re-use the curved (unit-circle) Edge3 boundary from testEdge3Mesh:
+    // four arcs whose midpoints lie on the unit circle.  After
+    // triangulation with TRI7 + boundary-midpoint snap, every TRI7
+    // element's interior node should land at the curved Tri6 image of
+    // the reference centroid (1/3, 1/3) -- the formula applied by
+    // TriangulatorInterface::fixup_tri7_center_nodes() -- *not* at the
+    // straight-edge vertex centroid (P0+P1+P2)/3 that
+    // MeshBase::all_complete_order() initially placed there.
+    testEdge3Mesh(mesh);
+
+    commonSettings(triangulator);
+    triangulator.elem_type() = TRI7;
+    // The interior-node relocation is opt-in (off by default), so
+    // enable it here -- this is the behavior under test.
+    triangulator.set_fixup_tri7_center_nodes(true);
+    triangulator.triangulate();
+
+    CPPUNIT_ASSERT_EQUAL(mesh.n_elem(), (dof_id_type)2);
+
+    bool saw_curved_element = false;
+    for (const auto & elem : mesh.element_ptr_range())
+      {
+        CPPUNIT_ASSERT_EQUAL(elem->type(), TRI7);
+
+        const Point & x0 = elem->point(0);
+        const Point & x1 = elem->point(1);
+        const Point & x2 = elem->point(2);
+        const Point & x3 = elem->point(3);
+        const Point & x4 = elem->point(4);
+        const Point & x5 = elem->point(5);
+        const Point & x6 = elem->point(6);
+
+        const Point expected =
+          (Real(-1)/9) * (x0 + x1 + x2) +
+          (Real( 4)/9) * (x3 + x4 + x5);
+        const Point straight = (x0 + x1 + x2) / Real(3);
+
+        // Centroid must match the curved-mapping formula exactly.
+        CPPUNIT_ASSERT(x6.relative_fuzzy_equals(expected, TOLERANCE));
+
+        // On the inscribed-square triangulation of the unit circle
+        // each triangle has at least one curved external side, so the
+        // curved-mapping centroid is strictly different from the
+        // straight-edge vertex average -- otherwise the fixup would
+        // be a no-op and we wouldn't actually be testing it.
+        if (!x6.relative_fuzzy_equals(straight, TOLERANCE))
+          saw_curved_element = true;
+      }
+
+    mesh.comm().max(saw_curved_element);
+    CPPUNIT_ASSERT(saw_curved_element);
+  }
+
+
+  void testPoly2TriEdge3ToTri6FlipThrows()
+  {
+#ifdef LIBMESH_ENABLE_EXCEPTIONS
+    LOG_UNIT_TEST;
+
+    Mesh mesh(*TestCommWorld);
+
+    // Build a triangular domain (0,0)-(4,0)-(2,2) using three Edge3
+    // segments.  The bottom segment's mid-edge node is placed at
+    // (2, 1.95) -- almost on top of the apex (2, 2) -- so that
+    // snapping the resulting TRI6 mid-edge node to that location
+    // tangles the element (the curved bottom edge folds across the
+    // apex).  TriangulatorInterface::verify_quadratic_elements()
+    // should detect the non-positive Jacobian and throw.
+    auto vA = mesh.add_point(Point(0, 0),    0);
+    auto vB = mesh.add_point(Point(4, 0),    1);
+    auto vC = mesh.add_point(Point(2, 2),    2);
+    auto mAB = mesh.add_point(Point(2, 1.95), 3);  // pathological
+    auto mBC = mesh.add_point(Point(3, 1),   4);
+    auto mCA = mesh.add_point(Point(1, 1),   5);
+
+    auto edgeAB = mesh.add_elem(Elem::build(EDGE3));
+    edgeAB->set_node(0, vA);
+    edgeAB->set_node(1, vB);
+    edgeAB->set_node(2, mAB);
+
+    auto edgeBC = mesh.add_elem(Elem::build(EDGE3));
+    edgeBC->set_node(0, vB);
+    edgeBC->set_node(1, vC);
+    edgeBC->set_node(2, mBC);
+
+    auto edgeCA = mesh.add_elem(Elem::build(EDGE3));
+    edgeCA->set_node(0, vC);
+    edgeCA->set_node(1, vA);
+    edgeCA->set_node(2, mCA);
+
+    mesh.prepare_for_use();
+
+    Poly2TriTriangulator triangulator(mesh);
+    commonSettings(triangulator);
+    triangulator.elem_type() = TRI6;
+
+    bool threw_desired_exception = false;
+    try {
+      triangulator.triangulate();
+    }
+    catch (libMesh::LogicError & e) {
+      const std::regex msg_regex("tangled quadratic triangle");
+      CPPUNIT_ASSERT(std::regex_search(e.what(), msg_regex));
+      threw_desired_exception = true;
+    }
+    catch (CppUnit::Exception & e) {
+      throw e;
+    }
+    catch (...) {
+      CPPUNIT_ASSERT_MESSAGE("Unexpected exception type thrown", false);
+    }
+    CPPUNIT_ASSERT(threw_desired_exception);
+#endif
   }
 
 

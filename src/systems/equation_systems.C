@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -22,7 +22,9 @@
 #include "libmesh/eigen_system.h"
 #include "libmesh/elem.h"
 #include "libmesh/explicit_system.h"
+#include "libmesh/fe_base.h"
 #include "libmesh/fe_interface.h"
+#include "libmesh/fem_context.h"
 #include "libmesh/frequency_system.h"
 #include "libmesh/int_range.h"
 #include "libmesh/libmesh_logging.h"
@@ -30,10 +32,12 @@
 #include "libmesh/mesh_base.h"
 #include "libmesh/mesh_refinement.h"
 #include "libmesh/newmark_system.h"
+#include "libmesh/node_range.h"
 #include "libmesh/nonlinear_implicit_system.h"
 #include "libmesh/parallel.h"
 #include "libmesh/rb_construction.h"
 #include "libmesh/remote_elem.h"
+#include "libmesh/tensor_tools.h"
 #include "libmesh/transient_rb_construction.h"
 #include "libmesh/transient_system.h"
 
@@ -105,13 +109,23 @@ void EquationSystems::reinit_mesh ()
 
   libmesh_assert_not_equal_to (n_sys, 0);
 
+  // Our DofMaps are going to expect a prepared mesh later, but our
+  // older codes might have used some utilities that mark a mesh
+  // unprepared without re-preparing it.  At *this* point hopefully
+  // everybody's done changing the mesh and we can make sure it's
+  // prepared.
+  if (!_mesh.is_prepared())
+    _mesh.complete_preparation();
+
   // Tell all the \p DofObject entities how many systems
   // there are.
-  for (auto & node : _mesh.node_ptr_range())
-    node->set_n_systems(n_sys);
+  Threads::parallel_for_each
+    (_mesh.node_stored_range(),
+     [n_sys](Node * node) { node->set_n_systems(n_sys); });
 
-  for (auto & elem : _mesh.element_ptr_range())
-    elem->set_n_systems(n_sys);
+  Threads::parallel_for_each
+    (_mesh.element_stored_range(),
+     [n_sys](Elem * elem) { elem->set_n_systems(n_sys); });
 
   //for (auto i : make_range(this->n_systems()))
     //this->get_system(i).init();
@@ -149,12 +163,14 @@ bool EquationSystems::reinit_solutions ()
   // there are.
   {
     // All the nodes
-    for (auto & node : _mesh.node_ptr_range())
-      node->set_n_systems(n_sys);
+    Threads::parallel_for_each
+      (_mesh.node_stored_range(),
+       [n_sys](Node * node) { node->set_n_systems(n_sys); });
 
     // All the elements
-    for (auto & elem : _mesh.element_ptr_range())
-      elem->set_n_systems(n_sys);
+    Threads::parallel_for_each
+      (_mesh.element_stored_range(),
+       [n_sys](Elem * elem) { elem->set_n_systems(n_sys); });
   }
 
   // Localize each system's vectors
@@ -277,11 +293,13 @@ void EquationSystems::allgather ()
 
   // Tell all the \p DofObject entities how many systems
   // there are.
-  for (auto & node : _mesh.node_ptr_range())
-    node->set_n_systems(n_sys);
+  Threads::parallel_for_each
+    (_mesh.node_stored_range(),
+     [n_sys](Node * node) { node->set_n_systems(n_sys); });
 
-  for (auto & elem : _mesh.element_ptr_range())
-    elem->set_n_systems(n_sys);
+  Threads::parallel_for_each
+    (_mesh.element_stored_range(),
+     [n_sys](Elem * elem) { elem->set_n_systems(n_sys); });
 
   // And distribute each system's dofs
   for (auto i : make_range(this->n_systems()))
@@ -564,6 +582,68 @@ void EquationSystems::build_variable_names (std::vector<std::string> & var_names
   var_names.resize(var_num);
 }
 
+bool EquationSystems::is_elemental_data_fe_type (const FEType & type,
+                                                 bool allow_high_order_discontinuous)
+{
+  return (type.order == CONSTANT || allow_high_order_discontinuous) &&
+         (type.family == MONOMIAL ||
+          type.family == MONOMIAL_VEC ||
+          type.family == XYZ);
+}
+
+
+
+void EquationSystems::build_elemental_data_variable_names
+  (std::vector<std::string> & var_names,
+   const std::set<std::string> * system_names,
+   bool allow_high_order_discontinuous) const
+{
+  const std::vector<std::string> name_filter = var_names;
+  const bool is_names_empty = name_filter.empty();
+  var_names.clear();
+
+  const std::vector<std::string> component_suffix = {"_x", "_y", "_z"};
+  const unsigned int dim = _mesh.spatial_dimension();
+  libmesh_error_msg_if(dim > 3, "Invalid dim in build_elemental_data_variable_names");
+
+  for (const auto & [sys_name, sys_ptr] : _systems)
+    {
+      const bool use_current_system = (system_names == nullptr) || system_names->count(sys_name);
+      if (!use_current_system || sys_ptr->hide_output())
+        continue;
+
+      for (auto var : make_range(sys_ptr->n_vars()))
+        {
+          const FEType & var_type = sys_ptr->variable_type(var);
+          if (!EquationSystems::is_elemental_data_fe_type(var_type, allow_high_order_discontinuous))
+            continue;
+
+          if (FEInterface::field_type(var_type) == TYPE_VECTOR)
+            {
+              for (auto comp : make_range(dim))
+                {
+                  const std::string name =
+                    sys_ptr->variable_name(var) + component_suffix[comp];
+
+                  if (is_names_empty ||
+                      std::find(name_filter.begin(), name_filter.end(), name) != name_filter.end())
+                    var_names.push_back(name);
+                }
+            }
+          else
+            {
+              const std::string & name = sys_ptr->variable_name(var);
+
+              if (is_names_empty ||
+                  std::find(name_filter.begin(), name_filter.end(), name) != name_filter.end())
+                var_names.push_back(name);
+            }
+        }
+    }
+
+  std::sort(var_names.begin(), var_names.end());
+}
+
 
 
 void EquationSystems::build_solution_vector (std::vector<Number> &,
@@ -833,8 +913,7 @@ EquationSystems::build_parallel_solution_vector(const std::set<std::string> * sy
           const FEType & fe_type           = system.variable_type(var);
           const Variable & var_description = system.variable(var);
           unsigned int n_vec_dim = FEInterface::n_vec_dim( sys_ptr->get_mesh(), fe_type );
-          const auto vg = dof_map.var_group_from_var_number(var);
-          const bool add_p_level = dof_map.should_p_refine(vg);
+          const bool add_p_level = fe_type.p_refinement;
 
           for (const auto & elem : _mesh.active_local_element_ptr_range())
             {
@@ -1012,29 +1091,18 @@ void EquationSystems::get_vars_active_subdomains(const std::vector<std::string> 
 
 
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
-void EquationSystems::get_solution (std::vector<Number> & soln,
-                                    std::vector<std::string> & names) const
-{
-  libmesh_deprecated();
-  this->build_elemental_solution_vector(soln, names);
-}
-#endif // LIBMESH_ENABLE_DEPRECATED
-
-
-
 void
 EquationSystems::build_elemental_solution_vector (std::vector<Number> & soln,
-                                                  std::vector<std::string> & names) const
+                                                  std::vector<std::string> & names,
+                                                  bool allow_high_order_discontinuous) const
 {
   // Call the parallel version of this function
   std::unique_ptr<NumericVector<Number>> parallel_soln =
-    this->build_parallel_elemental_solution_vector(names);
+    this->build_parallel_elemental_solution_vector(names, allow_high_order_discontinuous);
 
   // Localize into 'soln', provided that parallel_soln is not empty.
   // Note: parallel_soln will be empty in the event that none of the
-  // input names were CONSTANT, MONOMIAL nor components of CONSTANT,
-  // MONOMIAL_VEC variables, or there were simply none of these in
+  // input names were elemental data variables, or there were simply none of these in
   // the EquationSystems object.
   soln.clear();
   if (parallel_soln)
@@ -1045,11 +1113,6 @@ std::vector<std::pair<unsigned int, unsigned int>>
 EquationSystems::find_variable_numbers
   (std::vector<std::string> & names, const FEType * type, const std::vector<FEType> * types) const
 {
-  // This function must be run on all processors at once
-  parallel_object_only();
-
-  libmesh_assert (this->n_systems());
-
   // Resolve class of type input and assert that at least one of them is null
   libmesh_assert_msg(!type || !types,
                      "Input 'type', 'types', or neither in find_variable_numbers, but not both.");
@@ -1059,6 +1122,39 @@ EquationSystems::find_variable_numbers
     type_filter.push_back(*type);
   else if (types)
     type_filter = *types;
+
+  return this->find_variable_numbers_by_predicate
+    (names,
+     [&type_filter](const FEType & var_type)
+     {
+       return type_filter.empty() ||
+              std::find(type_filter.begin(), type_filter.end(), var_type) != type_filter.end();
+     });
+}
+
+
+
+std::vector<std::pair<unsigned int, unsigned int>>
+EquationSystems::find_elemental_data_variable_numbers (std::vector<std::string> & names,
+                                                       bool allow_high_order_discontinuous) const
+{
+  return this->find_variable_numbers_by_predicate
+    (names,
+     [allow_high_order_discontinuous](const FEType & type)
+     { return EquationSystems::is_elemental_data_fe_type(type, allow_high_order_discontinuous); });
+}
+
+
+
+std::vector<std::pair<unsigned int, unsigned int>>
+EquationSystems::find_variable_numbers_by_predicate
+  (std::vector<std::string> & names,
+   const std::function<bool(const FEType &)> & type_filter) const
+{
+  // This function must be run on all processors at once
+  parallel_object_only();
+
+  libmesh_assert (this->n_systems());
 
   // Store a copy of the valid variable names, if any. The names vector will be repopulated with any
   // valid names (or all if 'is_names_empty') in the system that passes through the type filter. If
@@ -1088,8 +1184,7 @@ EquationSystems::find_variable_numbers
         {
           // apply the type filter
           var_type = system.variable_type(var);
-          if (type_filter.size() &&
-              std::find(type_filter.begin(), type_filter.end(), var_type) == type_filter.end())
+          if (!type_filter(var_type))
             continue;
 
           // apply the name filter (note that all variables pass if it is empty)
@@ -1148,14 +1243,14 @@ EquationSystems::find_variable_numbers
 
 
 std::unique_ptr<NumericVector<Number>>
-EquationSystems::build_parallel_elemental_solution_vector (std::vector<std::string> & names) const
+EquationSystems::build_parallel_elemental_solution_vector (std::vector<std::string> & names,
+                                                           bool allow_high_order_discontinuous) const
 {
   // Filter any names that aren't elemental variables and get the system indices for those that are.
-  // Note that it's probably fine if the names vector is empty since we'll still at least filter
-  // out all non-monomials. If there are no monomials, then nothing is output here.
-  std::vector<FEType> type = {FEType(CONSTANT, MONOMIAL), FEType(CONSTANT, MONOMIAL_VEC)};
+  // Note that it's probably fine if the names vector is empty since we'll still filter out all
+  // non-elemental-data variables. If there are none, then nothing is output here.
   std::vector<std::pair<unsigned int, unsigned int>> var_nums =
-    this->find_variable_numbers(names, /*type=*/nullptr, &type);
+    this->find_elemental_data_variable_numbers(names, allow_high_order_discontinuous);
 
   const std::size_t nv = names.size(); /*total number of vars including vector components*/
   const dof_id_type ne = _mesh.n_elem();
@@ -1212,40 +1307,117 @@ EquationSystems::build_parallel_elemental_solution_vector (std::vector<std::stri
 
       NumericVector<Number> & sys_soln(*system.current_local_solution);
 
-      // The DOF indices for the finite element
-      std::vector<dof_id_type> dof_indices;
-
       const unsigned int var = var_num.second;
 
       const Variable & variable = system.variable(var);
       const DofMap & dof_map = system.get_dof_map();
 
-      // We need to check if the constant monomial is a scalar or a vector and set the number of
-      // components as the mesh spatial dimension for the latter as per es.find_variable_numbers().
+      // We need to check if the elemental data variable is a scalar or a vector and set the number of
+      // components for the latter as per es.find_variable_numbers().
       // Even for the case where a variable is not active on any subdomain belonging to the
       // processor, we still need to know this number to update 'var_ctr'.
+      const auto & var_type = system.variable_type(var);
+      const FEFieldType field_type = FEInterface::field_type(var_type);
       const unsigned int n_comps =
-        (system.variable_type(var) == type[1]) ? _mesh.spatial_dimension() : 1;
+        (field_type == TYPE_VECTOR) ?
+        FEInterface::n_vec_dim(_mesh, var_type) : 1;
+
+      // Elemental data variables are normally CONSTANT order, in which case
+      // there is exactly one DOF per component and we can just copy it
+      // directly.  When allow_high_order_discontinuous permits a
+      // non-CONSTANT order variable through, a single DOF no longer
+      // represents the element's value, so we instead compute a
+      // quadrature-weighted average of the FE solution over the element.
+      const bool need_quadrature_average =
+        allow_high_order_discontinuous && var_type.order != CONSTANT;
 
       // Loop over all elements in the mesh and index all components of the variable if it's active
-      for (const auto & elem : _mesh.active_local_element_ptr_range())
-        if (variable.active_on_subdomain(elem->subdomain_id()))
-          {
-            dof_map.dof_indices(elem, dof_indices, var);
+      Threads::parallel_for
+        (_mesh.active_local_element_stored_range(),
+         [&system, &dof_map, &variable, ne, var, var_ctr, n_comps, field_type,
+         need_quadrature_average, &parallel_soln, &sys_soln](const auto & range)
+         {
+           // The DOF indices for the finite element
+           std::vector<dof_id_type> dof_indices;
 
-            // The number of DOF components needs to be equal to the expected number so that we know
-            // where to store data to correctly correspond to variable names.
-            libmesh_assert_equal_to(dof_indices.size(), n_comps);
+           // FE context for the quadrature-average path.  It is built here,
+           // inside the parallel_for lambda body, so that each range
+           // invocation (which runs single-threaded) owns its own; sharing
+           // FE objects across threads would race on reinit().
+           std::unique_ptr<FEMContext> con;
+           if (need_quadrature_average)
+             {
+               const std::vector<unsigned int> active_vars {var};
+               con = std::make_unique<FEMContext>(system, &active_vars,
+                                                  /*allocate_local_matrices=*/false);
+             }
 
-            for (unsigned int comp = 0; comp < n_comps; comp++)
-              parallel_soln.set(ne * (var_ctr + comp) + elem->id(), sys_soln(dof_indices[comp]));
-          }
+           // Quadrature-weighted average of the variable over elem.  The
+           // second argument only selects the value type: Number for
+           // scalar variables, Gradient for vector-valued ones.
+           auto element_average = [&con, &system, var](const Elem * elem, auto zero_value)
+             {
+               typedef decltype(zero_value) OutputType;
+               typedef typename TensorTools::MakeReal<OutputType>::type OutputShape;
+
+               con->pre_fe_reinit(system, elem);
+
+               // Request what interior_value() needs before reinit
+               FEGenericBase<OutputShape> * fe = nullptr;
+               con->get_element_fe(var, fe);
+               const std::vector<Real> & JxW = fe->get_JxW();
+               fe->get_phi();
+
+               con->elem_fe_reinit();
+
+               OutputType avg = zero_value;
+               Real vol = 0;
+               for (auto qp : index_range(JxW))
+                 {
+                   OutputType u_h;
+                   con->interior_value(var, qp, u_h);
+                   avg += JxW[qp] * u_h;
+                   vol += JxW[qp];
+                 }
+               avg /= vol;
+               return avg;
+             };
+
+           for (const Elem * elem : range)
+             {
+               if (variable.active_on_subdomain(elem->subdomain_id()))
+                 {
+                   if (need_quadrature_average)
+                     {
+                       if (field_type == TYPE_SCALAR)
+                         parallel_soln.set(ne * var_ctr + elem->id(), element_average(elem, Number()));
+                       else
+                         {
+                           const Gradient avg = element_average(elem, Gradient());
+                           for (unsigned int comp = 0; comp < n_comps; comp++)
+                             parallel_soln.set(ne * (var_ctr + comp) + elem->id(), avg(comp));
+                         }
+                     }
+                   else
+                     {
+                       dof_map.dof_indices(elem, dof_indices, var);
+
+                       // The number of DOF components needs to be equal to the expected number so that we know
+                       // where to store data to correctly correspond to variable names.
+                       libmesh_assert_equal_to(dof_indices.size(), n_comps);
+
+                       for (unsigned int comp = 0; comp < n_comps; comp++)
+                         parallel_soln.set(ne * (var_ctr + comp) + elem->id(), sys_soln(dof_indices[comp]));
+                     }
+                 }
+             }
+         });
 
       var_ctr += n_comps;
     } // end loop over var_nums
 
   // NOTE: number of output names might not be equal to the number passed to this function. Any that
-  // aren't CONSTANT MONOMIALS or components of CONSTANT MONOMIAL_VECS have been filtered out (see
+  // aren't elemental data variables have been filtered out (see
   // EquationSystems::find_variable_numbers).
   //
   // But, if everything is accounted for properly, then names.size() == var_ctr
@@ -1269,6 +1441,47 @@ EquationSystems::build_discontinuous_solution_vector
 
   libmesh_assert (this->n_systems());
 
+  const std::vector<std::string> component_suffix = {"_x", "_y", "_z"};
+  const auto requested_components =
+    [this, var_names, &component_suffix](const System & system,
+                                         const unsigned int var)
+    {
+      std::vector<unsigned int> components;
+
+      const std::string & var_name = system.variable_name(var);
+      const FEType & fe_type = system.variable_type(var);
+      const unsigned int n_vec_dim = FEInterface::n_vec_dim(_mesh, fe_type);
+
+      if (FEInterface::field_type(fe_type) == TYPE_VECTOR)
+        {
+          libmesh_error_msg_if(n_vec_dim > component_suffix.size(),
+                               "Invalid dim in build_discontinuous_solution_vector");
+
+          const bool use_all_components =
+            (var_names == nullptr) ||
+            std::count(var_names->begin(), var_names->end(), var_name);
+
+          if (n_vec_dim <= 1)
+            {
+              if (use_all_components)
+                components.push_back(0);
+            }
+          else
+            for (auto comp : make_range(n_vec_dim))
+              {
+                const std::string component_name = var_name + component_suffix[comp];
+                if (use_all_components ||
+                    std::count(var_names->begin(), var_names->end(), component_name))
+                  components.push_back(comp);
+              }
+        }
+      else if (var_names == nullptr ||
+               std::count(var_names->begin(), var_names->end(), var_name))
+        components.push_back(0);
+
+      return components;
+    };
+
   // Get the number of variables (nv) by counting the number of variables
   // in each system listed in system_names
   unsigned int nv = 0;
@@ -1285,18 +1498,7 @@ EquationSystems::build_discontinuous_solution_vector
       // Loop over all variables in this System and check whether we
       // are supposed to use each one.
       for (auto var_id : make_range(sys_ptr->n_vars()))
-        {
-          bool use_current_var = (var_names == nullptr);
-          if (!use_current_var)
-            use_current_var = std::count(var_names->begin(),
-                                         var_names->end(),
-                                         sys_ptr->variable_name(var_id));
-
-          // Only increment the total number of vars if we are
-          // supposed to use this one.
-          if (use_current_var)
-            nv++;
-        }
+        nv += cast_int<unsigned int>(requested_components(*sys_ptr, var_id).size());
     }
 
   // get the total "weight" - the number of nodal values to write for
@@ -1370,23 +1572,20 @@ EquationSystems::build_discontinuous_solution_vector
           // the nodal_soln and store it to the "soln" vector. We
           // store zeros for subdomain-restricted variables on
           // elements where they are not active.
-          for (unsigned int var=0; var<nv_sys; var++)
+          for (auto var : make_range(nv_sys))
             {
-              bool use_current_var = (var_names == nullptr);
-              if (!use_current_var)
-                use_current_var = std::count(var_names->begin(),
-                                             var_names->end(),
-                                             system->variable_name(var));
+              const std::vector<unsigned int> components_to_write =
+                requested_components(*system, var);
 
               // If we aren't supposed to write this var, go to the
               // next loop iteration.
-              if (!use_current_var)
+              if (components_to_write.empty())
                 continue;
 
               const FEType & fe_type = system->variable_type(var);
               const Variable & var_description = system->variable(var);
-              const auto vg = dof_map.var_group_from_var_number(var);
-              const bool add_p_level = dof_map.should_p_refine(vg);
+              const bool add_p_level = fe_type.p_refinement;
+              const unsigned int n_vec_dim = FEInterface::n_vec_dim(_mesh, fe_type);
 
               unsigned int nn=0;
 
@@ -1394,7 +1593,7 @@ EquationSystems::build_discontinuous_solution_vector
                 {
                   if (var_description.active_on_subdomain(elem->subdomain_id()))
                     {
-                      system->get_dof_map().dof_indices (elem, dof_indices, var);
+                      dof_map.dof_indices (elem, dof_indices, var);
 
                       soln_coeffs.resize(dof_indices.size());
 
@@ -1410,23 +1609,25 @@ EquationSystems::build_discontinuous_solution_vector
                                                soln_coeffs,
                                                nodal_soln,
                                                add_p_level,
-                                               FEInterface::n_vec_dim(_mesh, fe_type));
+                                               n_vec_dim);
 
                       // infinite elements should be skipped...
                       if (!elem->infinite())
                         {
-                          libmesh_assert_equal_to (nodal_soln.size(), elem->n_nodes());
+                          libmesh_assert_equal_to (nodal_soln.size(), elem->n_nodes()*n_vec_dim);
 
                           const unsigned int n_vals =
                             vertices_only ? elem->n_vertices() : elem->n_nodes();
 
-                          for (unsigned int n=0; n<n_vals; n++)
+                          for (auto n : make_range(n_vals))
                             {
                               // Compute index into global solution vector.
                               std::size_t index =
                                 nv * (nn++) + (n_vars_written_current_system + var_offset);
 
-                              soln[index] += nodal_soln[n];
+                              for (auto component_index : index_range(components_to_write))
+                                soln[index + component_index] +=
+                                  nodal_soln[n_vec_dim*n + components_to_write[component_index]];
                             }
                         }
                     }
@@ -1453,7 +1654,7 @@ EquationSystems::build_discontinuous_solution_vector
                       {
                         if (var_description.active_on_subdomain(elem->subdomain_id()))
                           {
-                            system->get_dof_map().dof_indices (elem, dof_indices, var);
+                            dof_map.dof_indices (elem, dof_indices, var);
 
                             soln_coeffs.resize(dof_indices.size());
 
@@ -1475,11 +1676,11 @@ EquationSystems::build_discontinuous_solution_vector
                                 FEInterface::side_nodal_soln
                                   (fe_type, elem, s, soln_coeffs,
                                    nodal_soln, add_p_level,
-                                   FEInterface::n_vec_dim(_mesh, fe_type));
+                                   n_vec_dim);
 
                                 libmesh_assert_equal_to
                                     (nodal_soln.size(),
-                                     side_nodes.size());
+                                     side_nodes.size()*n_vec_dim);
 
                                 // If we don't have a continuous FE
                                 // then we want to average between
@@ -1497,7 +1698,7 @@ EquationSystems::build_discontinuous_solution_vector
                                     var_description.active_on_subdomain(neigh->subdomain_id()))
                                   {
                                     std::vector<dof_id_type> neigh_indices;
-                                    system->get_dof_map().dof_indices (neigh, neigh_indices, var);
+                                    dof_map.dof_indices (neigh, neigh_indices, var);
                                     std::vector<Number> neigh_coeffs(neigh_indices.size());
 
                                     for (auto i : index_range(neigh_indices))
@@ -1509,7 +1710,7 @@ EquationSystems::build_discontinuous_solution_vector
                                     FEInterface::side_nodal_soln
                                       (fe_type, neigh, s_neigh,
                                        neigh_coeffs, neigh_soln, add_p_level,
-                                       FEInterface::n_vec_dim(_mesh, fe_type));
+                                       n_vec_dim);
 
                                     const std::vector<unsigned int> neigh_nodes =
                                       neigh->nodes_on_side(s_neigh);
@@ -1517,10 +1718,13 @@ EquationSystems::build_discontinuous_solution_vector
                                       for (auto neigh_n : index_range(neigh_nodes))
                                         if (neigh->node_ptr(neigh_nodes[neigh_n])
                                             == elem->node_ptr(side_nodes[n]))
-                                          {
-                                            nodal_soln[n] += neigh_soln[neigh_n];
-                                            nodal_soln[n] /= 2;
-                                          }
+                                          for (auto comp : make_range(n_vec_dim))
+                                            {
+                                              const auto nodal_index = n_vec_dim*n + comp;
+                                              nodal_soln[nodal_index] +=
+                                                neigh_soln[n_vec_dim*neigh_n + comp];
+                                              nodal_soln[nodal_index] /= 2;
+                                            }
                                   }
 
                                 for (auto n : index_range(side_nodes))
@@ -1533,7 +1737,9 @@ EquationSystems::build_discontinuous_solution_vector
                                     std::size_t index =
                                       nv * (nn++) + (n_vars_written_current_system + var_offset);
 
-                                    soln[index] += nodal_soln[n];
+                                    for (auto component_index : index_range(components_to_write))
+                                      soln[index + component_index] +=
+                                        nodal_soln[n_vec_dim*n + components_to_write[component_index]];
                                   }
                               }
                           }
@@ -1562,7 +1768,7 @@ EquationSystems::build_discontinuous_solution_vector
                 }
               // If we made it here, we actually wrote a variable, so increment
               // the number of variables actually written for the current system.
-              n_vars_written_current_system++;
+              n_vars_written_current_system += cast_int<unsigned int>(components_to_write.size());
 
             } // end loop over vars
         } // end if proc 0
@@ -1658,12 +1864,19 @@ std::string EquationSystems::get_info () const
 {
   std::ostringstream oss;
 
+  unsigned int n_hidden_sys = 0;
+  for (auto & pr : _systems)
+    n_hidden_sys += pr.second->hide_output();
+
   oss << " EquationSystems\n"
-      << "  n_systems()=" << this->n_systems() << '\n';
+      << "  n_systems()=" << this->n_systems()
+      << (n_hidden_sys ? " (hidden: " + std::to_string(n_hidden_sys) + ")" : "")
+      << "\n";
 
   // Print the info for the individual systems
   for (const auto & pr : _systems)
-    oss << pr.second->get_info();
+    if (!pr.second->hide_output())
+      oss << pr.second->get_info();
 
 
   //   // Possibly print the parameters
@@ -1743,12 +1956,14 @@ std::size_t EquationSystems::n_active_dofs () const
 void EquationSystems::_add_system_to_nodes_and_elems()
 {
   // All the nodes
-  for (auto & node : _mesh.node_ptr_range())
-    node->add_system();
+  Threads::parallel_for_each
+    (_mesh.node_stored_range(),
+     [](Node * node) { node->add_system(); });
 
   // All the elements
-  for (auto & elem : _mesh.element_ptr_range())
-    elem->add_system();
+  Threads::parallel_for_each
+    (_mesh.element_stored_range(),
+     [](Elem * elem) { elem->add_system(); });
 }
 
 void EquationSystems::_remove_default_ghosting(unsigned int sys_num)

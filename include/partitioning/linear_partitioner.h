@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -63,6 +63,12 @@ public:
   {
     return std::make_unique<LinearPartitioner>(*this);
   }
+
+  /**
+   * Elements are assigned from their position in the range, with no reference to the
+   * partitioning the mesh arrives with.
+   */
+  virtual bool partitions_from_scratch () const override { return true; }
 
   /**
    * Called by the SubdomainPartitioner to partition elements in the range (it, end).

@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -70,7 +70,7 @@ template <typename T> class SparseMatrix;
  * \brief NumericVector interface to PETSc Vec.
  */
 template <typename T>
-class PetscVector final : public NumericVector<T>
+class PetscVector : public NumericVector<T>
 {
 public:
 
@@ -121,7 +121,11 @@ public:
 
   /**
    * Copy assignment operator.
-   * Calls VecCopy after performing various checks.
+   * Supported assignments based on ParallelType combination (note that we lump ghosted into
+   * parallel for this method documentation):
+   *   - Assign from parallel to parallel
+   *   - Assign from serial to serial
+   *   - Assign from parallel to serial
    * \returns A reference to *this as the derived type.
    */
   PetscVector<T> & operator= (const PetscVector<T> & v);
@@ -609,6 +613,24 @@ PetscVector<T>::PetscVector (Vec v,
   VecType ptype;
   LibmeshPetscCall(VecGetType(_vec, &ptype));
 
+  // PETSc supports some exotic types nowadays.  Just use Vec sizes to
+  // determine whether we're SERIAL vs PARALLEL-or-GHOSTED.
+  PetscInt petsc_global_size = 0;
+  LibmeshPetscCall(VecGetSize(_vec, &petsc_global_size));
+
+  // If we have a parallel Vec with all its DoFs on one processor, we
+  // might be unable to tell on that processor that it's not a serial
+  // vector unless we communicate.
+  bool is_serial = (petsc_local_size == petsc_global_size);
+  comm_in.min(is_serial);
+
+#ifdef DEBUG
+  dof_id_type sum_of_local_sizes = petsc_local_size;
+  comm_in.sum(sum_of_local_sizes);
+  libmesh_assert_equal_to(sum_of_local_sizes,
+                          cast_int<dof_id_type>(petsc_global_size));
+#endif
+
 #if PETSC_RELEASE_GREATER_EQUALS(3, 21, 0)
   // Fande only implemented VecGhostGetGhostIS for VECMPI
   if (std::strcmp(ptype, VECMPI) == 0)
@@ -635,17 +657,25 @@ PetscVector<T>::PetscVector (Vec v,
           this->_type = GHOSTED;
           LibmeshPetscCall(ISRestoreIndices(ghostis, &indices));
         }
+      else
+        this->_type = PARALLEL;
     }
-  else if (std::strcmp(ptype,VECSHARED) == 0)
-#else
-  if ((std::strcmp(ptype,VECSHARED) == 0) || (std::strcmp(ptype,VECMPI) == 0))
+  else if (!is_serial)
+#else // PETSc < 3.21.0
+  if (!is_serial)
 #endif
     {
-      ISLocalToGlobalMapping mapping;
-      LibmeshPetscCall(VecGetLocalToGlobalMapping(_vec, &mapping));
+      ISLocalToGlobalMapping mapping = nullptr;
+      Vec localrep = nullptr;
 
-      Vec localrep;
-      LibmeshPetscCall(VecGhostGetLocalForm(_vec,&localrep));
+      // Non-VECMPI types won't even let us call VecGetLocalToGlobalMapping;
+      // we'll just assume for now that no such type is ghosted
+      if (std::strcmp(ptype, VECMPI) == 0)
+        {
+          LibmeshPetscCall(VecGetLocalToGlobalMapping(_vec, &mapping));
+          LibmeshPetscCall(VecGhostGetLocalForm(_vec,&localrep));
+        }
+
       // If is a sparsely stored vector, set up our new mapping
       // Only checking mapping is not enough to determine if a vec is ghosted
       // We need to check if vec has a local representation
@@ -711,17 +741,20 @@ void PetscVector<T>::init (const numeric_index_type n,
   else
     this->_type = ptype;
 
+  // We should have been given consistent settings
   libmesh_assert ((this->_type==SERIAL && n==n_local) ||
+                  (this->n_processors()==1 && n==n_local) ||
                   this->_type==PARALLEL);
 
-  // create a sequential vector if on only 1 processor
-  if (this->_type == SERIAL)
+  // create a sequential vector if on only 1 processor, or if asked
+  if (this->_type == SERIAL || (this->n_processors() == 1))
     {
       LibmeshPetscCallA(PETSC_COMM_SELF, VecCreate(PETSC_COMM_SELF, &_vec));
       LibmeshPetscCallA(PETSC_COMM_SELF, VecSetSizes(_vec, petsc_n, petsc_n));
+      LibmeshPetscCallA(PETSC_COMM_SELF, VecSetOptionsPrefix(_vec, this->options_prefix().c_str()));
       LibmeshPetscCallA(PETSC_COMM_SELF, VecSetFromOptions (_vec));
     }
-  // otherwise create an MPI-enabled vector
+  // or create an MPI-enabled PARALLEL vector w/o ghosting if asked
   else if (this->_type == PARALLEL)
     {
 #ifdef LIBMESH_HAVE_MPI
@@ -735,10 +768,14 @@ void PetscVector<T>::init (const numeric_index_type n,
       LibmeshPetscCallA(PETSC_COMM_SELF, VecCreate(PETSC_COMM_SELF, &_vec));
       LibmeshPetscCallA(PETSC_COMM_SELF, VecSetSizes(_vec, petsc_n, petsc_n));
 #endif
+      LibmeshPetscCall(VecSetOptionsPrefix(_vec, this->options_prefix().c_str()));
       LibmeshPetscCall(VecSetFromOptions(_vec));
     }
+  // or yell because we don't know what to do
   else
-    libmesh_error_msg("Unsupported type " << Utility::enum_to_string(this->_type));
+    libmesh_error_msg("Unsupported type " <<
+                      Utility::enum_to_string(this->_type) <<
+                      " for parallel init with no ghost indices supplied");
 
   this->_is_initialized = true;
   this->_is_closed = true;
@@ -767,9 +804,16 @@ void PetscVector<T>::init (const numeric_index_type n,
                            const numeric_index_type n_local,
                            const std::vector<numeric_index_type> & ghost,
                            const bool fast,
-                           const ParallelType libmesh_dbg_var(ptype))
+                           const ParallelType ptype)
 {
   parallel_object_only();
+
+  if (this->comm().size() == 1)
+    {
+      libmesh_assert(ghost.empty());
+      this->init(n, n_local, fast, ptype);
+      return;
+    }
 
   PetscInt petsc_n=static_cast<PetscInt>(n);
   PetscInt petsc_n_local=static_cast<PetscInt>(n_local);
@@ -813,6 +857,7 @@ void PetscVector<T>::init (const numeric_index_type n,
   // nonghosted vector when using a petsc option.
   // PETSc does not fully support VecGhost on GPU yet. This change allows us to
   // trigger a nonghosted vector to use GPU without bothering the ghosted vectors.
+  LibmeshPetscCall(VecSetOptionsPrefix(_vec, this->options_prefix().c_str()));
   LibmeshPetscCall(PetscObjectAppendOptionsPrefix((PetscObject)_vec,"ghost_"));
 
   LibmeshPetscCall(VecSetFromOptions (_vec));
@@ -857,6 +902,11 @@ void PetscVector<T>::init (const NumericVector<T> & other,
 
   // We want to have a valid Vec, even if it's initially of size zero
   LibmeshPetscCall(VecDuplicate (v._vec, &this->_vec));
+  // VecDuplicate() keeps the type but not the options prefix
+  const char * prefix;
+  LibmeshPetscCall(PetscObjectGetOptionsPrefix((PetscObject)v._vec, &prefix));
+  LibmeshPetscCall(PetscObjectSetOptionsPrefix((PetscObject)this->_vec, prefix));
+  this->_options_prefix = v._options_prefix;
 
   if (fast == false)
     this->zero ();
@@ -874,7 +924,7 @@ void PetscVector<T>::close ()
 
   VecAssemblyBeginEnd(this->comm(), _vec);
 
-  if (this->type() == GHOSTED)
+  if (this->is_effectively_ghosted())
     VecGhostUpdateBeginEnd(this->comm(), _vec, INSERT_VALUES, SCATTER_FORWARD);
 
   this->_is_closed = true;
@@ -919,7 +969,7 @@ void PetscVector<T>::zero ()
 
   PetscScalar z=0.;
 
-  if (this->type() != GHOSTED)
+  if (!this->is_effectively_ghosted())
     LibmeshPetscCall(VecSet (_vec, z));
   else
     {
@@ -1103,10 +1153,8 @@ T PetscVector<T>::operator() (const numeric_index_type i) const
   const numeric_index_type local_index = this->map_global_to_local_index(i);
 
 #ifndef NDEBUG
-  if (this->type() == GHOSTED)
-    {
-      libmesh_assert_less (local_index, _local_size);
-    }
+  if (this->is_effectively_ghosted())
+    libmesh_assert_less (local_index, _local_size);
 #endif
 
   return static_cast<T>(_read_only_values[local_index]);
@@ -1127,10 +1175,8 @@ void PetscVector<T>::get(const std::vector<numeric_index_type> & index,
     {
       const numeric_index_type local_index = this->map_global_to_local_index(index[i]);
 #ifndef NDEBUG
-      if (this->type() == GHOSTED)
-        {
-          libmesh_assert_less (local_index, _local_size);
-        }
+      if (this->is_effectively_ghosted())
+        libmesh_assert_less (local_index, _local_size);
 #endif
       values[i] = static_cast<T>(_read_only_values[local_index]);
     }

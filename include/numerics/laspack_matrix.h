@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -164,7 +164,7 @@ public:
 
   virtual Real l1_norm () const override;
 
-  virtual Real linfty_norm () const override { libmesh_not_implemented(); return 0.; }
+  virtual Real linfty_norm () const override;
 
   virtual bool closed() const override { return _closed; }
 

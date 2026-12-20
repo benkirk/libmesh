@@ -3,7 +3,6 @@
 # these specific headers are required to build libMesh
 # but we do not want to install them!
 noinst_blacklist="base/libmesh_augment_std_namespace.h \
-mesh/nemesis_io_helper.h \
 numerics/laspack_matrix.h \
 numerics/laspack_vector.h \
 solvers/laspack_linear_solver.h \
@@ -31,7 +30,7 @@ echo ""
 echo ""
 } >> include_HEADERS
 
-headers=$(find base enums error_estimation fe geom ghosting mesh numerics parallel partitioning timpi_shims physics quadrature reduced_basis solution_transfer solvers systems utils -name "*.h" -o -name "*specializations" -type f | LC_COLLATE=POSIX sort)
+headers=$(find base enums error_estimation fe geom ghosting gpu mesh numerics parallel partitioning timpi_shims physics quadrature reduced_basis solution_transfer solvers systems utils -name "*.h" -o -name "*specializations" -type f | LC_COLLATE=POSIX sort)
 headers="libmesh_config.h $headers"
 
 {

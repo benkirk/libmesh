@@ -19,8 +19,14 @@ AC_ARG_WITH([gdb-command],
     [gdb_command="$withval"],
     [gdb_command="no"])
 
-AC_DEFINE_UNQUOTED(GDB_COMMAND, "$gdb_command", [command to invoke gdb])
-AC_MSG_RESULT([configuring gdb command... "$gdb_command"])
+AS_IF([test "$gdb_command" != no],
+      [
+        AC_DEFINE_UNQUOTED(GDB_COMMAND, "$gdb_command", [command to invoke gdb])
+        AC_MSG_RESULT([configuring gdb command... "$gdb_command"])
+      ],
+      [
+        AC_MSG_RESULT([configuring with no gdb"])
+      ])
 # -------------------------------------------------------------
 
 
@@ -99,7 +105,7 @@ AC_ARG_ENABLE(forward-declare-enums,
 AS_IF([test "$enablefwdenums" != irrelevant],
       [AC_MSG_WARN([--enable/disable-forward-declare-enums is now deprecated])])
 
-$enablefwdenums=yes
+enablefwdenums=yes
 AC_SUBST(enablefwdenums)
 # --------------------------------------------------------------
 

@@ -1,5 +1,6 @@
 // libmesh includes
 #include <libmesh/dense_matrix.h>
+#include <libmesh/dense_submatrix.h>
 #include <libmesh/dense_vector.h>
 
 #ifdef LIBMESH_HAVE_PETSC
@@ -8,6 +9,7 @@
 
 #include "libmesh_cppunit.h"
 
+#include <limits>
 
 using namespace libMesh;
 
@@ -20,6 +22,8 @@ public:
 
   LIBMESH_CPPUNIT_TEST_SUITE(DenseMatrixTest);
 
+  CPPUNIT_TEST(testClassifiers);
+  CPPUNIT_TEST(testNorms);
   CPPUNIT_TEST(testOuterProduct);
   CPPUNIT_TEST(testSVD);
   CPPUNIT_TEST(testEVDreal);
@@ -31,6 +35,88 @@ public:
 
 
 private:
+
+  void testClassifiers()
+  {
+    LOG_UNIT_TEST;
+
+    DenseMatrix<Real> a(2, 2, {1, 2,
+                               3, 4});
+    CPPUNIT_ASSERT(isfinite(a));
+    CPPUNIT_ASSERT(!isinf(a));
+    CPPUNIT_ASSERT(!isnan(a));
+
+    DenseVector<Real> diag = a.diagonal();
+    CPPUNIT_ASSERT(isfinite(diag));
+    CPPUNIT_ASSERT(!isinf(diag));
+    CPPUNIT_ASSERT(!isnan(diag));
+
+    DenseSubMatrix suba1(a,0,0,1,1);
+    CPPUNIT_ASSERT(isfinite(suba1));
+    CPPUNIT_ASSERT(!isinf(suba1));
+    CPPUNIT_ASSERT(!isnan(suba1));
+
+    DenseSubMatrix suba2(a,1,1,1,1);
+    CPPUNIT_ASSERT(isfinite(suba2));
+    CPPUNIT_ASSERT(!isinf(suba2));
+    CPPUNIT_ASSERT(!isnan(suba2));
+
+    a(0, 0) = std::numeric_limits<Real>::infinity();
+    CPPUNIT_ASSERT(!isfinite(a));
+    CPPUNIT_ASSERT(!isfinite(suba1));
+    CPPUNIT_ASSERT(isfinite(suba2));
+    CPPUNIT_ASSERT(isinf(a));
+    CPPUNIT_ASSERT(isinf(suba1));
+    CPPUNIT_ASSERT(!isinf(suba2));
+    CPPUNIT_ASSERT(!isnan(a));
+    CPPUNIT_ASSERT(!isnan(suba1));
+    CPPUNIT_ASSERT(!isnan(suba2));
+
+    CPPUNIT_ASSERT(isfinite(diag));
+    CPPUNIT_ASSERT(!isinf(diag));
+    CPPUNIT_ASSERT(!isnan(diag));
+    diag = a.diagonal();
+    CPPUNIT_ASSERT(!isfinite(diag));
+    CPPUNIT_ASSERT(isinf(diag));
+    CPPUNIT_ASSERT(!isnan(diag));
+
+    a(0, 0) = 3;
+    a(1, 1) = std::numeric_limits<Real>::quiet_NaN();
+    CPPUNIT_ASSERT(!isfinite(a));
+    CPPUNIT_ASSERT(isfinite(suba1));
+    CPPUNIT_ASSERT(!isfinite(suba2));
+    CPPUNIT_ASSERT(!isinf(a));
+    CPPUNIT_ASSERT(!isinf(suba1));
+    CPPUNIT_ASSERT(!isinf(suba2));
+    CPPUNIT_ASSERT(isnan(a));
+    CPPUNIT_ASSERT(!isnan(suba1));
+    CPPUNIT_ASSERT(isnan(suba2));
+
+    diag = a.diagonal();
+    CPPUNIT_ASSERT(!isfinite(diag));
+    CPPUNIT_ASSERT(!isinf(diag));
+    CPPUNIT_ASSERT(isnan(diag));
+  }
+
+  void testNorms()
+  {
+    LOG_UNIT_TEST;
+
+    DenseVector<Real> a = {3.0, -4.0};
+    LIBMESH_ASSERT_FP_EQUAL(a.l1_norm(), 7, TOLERANCE*TOLERANCE);
+    LIBMESH_ASSERT_FP_EQUAL(a.l2_norm(), 5, TOLERANCE*TOLERANCE);
+    LIBMESH_ASSERT_FP_EQUAL(a.linfty_norm(), 4, TOLERANCE*TOLERANCE);
+
+    DenseVector<Real> b = {1.0, -2.0};
+    LIBMESH_ASSERT_FP_EQUAL(b.l1_norm(), 3, TOLERANCE*TOLERANCE);
+    LIBMESH_ASSERT_FP_EQUAL(b.l2_norm(), std::sqrt(Real(5)), TOLERANCE*TOLERANCE);
+    LIBMESH_ASSERT_FP_EQUAL(b.linfty_norm(), 2, TOLERANCE*TOLERANCE);
+
+    DenseMatrix<Real> a_times_b; // [3 -6; -4 8]
+    a_times_b.outer_product(a, b);
+    LIBMESH_ASSERT_FP_EQUAL(a_times_b.l1_norm(), 14, TOLERANCE*TOLERANCE);
+    LIBMESH_ASSERT_FP_EQUAL(a_times_b.linfty_norm(), 12, TOLERANCE*TOLERANCE);
+  }
 
   void testOuterProduct()
   {

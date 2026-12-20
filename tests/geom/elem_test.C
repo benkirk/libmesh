@@ -6,7 +6,10 @@
 #include <libmesh/mesh_modification.h>
 #include <libmesh/mesh_refinement.h>
 #include <libmesh/parallel_implementation.h>
+#include <libmesh/remote_elem.h>
 #include <libmesh/enum_to_string.h>
+#include <libmesh/elem_quality.h>
+#include <libmesh/node.h>
 
 using namespace libMesh;
 
@@ -49,6 +52,190 @@ public:
       }
   }
 
+  void test_ref_elem()
+  {
+    LOG_UNIT_TEST;
+
+    for (const auto & elem : this->_mesh->active_local_element_ptr_range())
+      {
+        // We don't currently support reference infinite elements
+        if (elem->infinite())
+          continue;
+
+        // We'll probably never support reference polytopes
+        if (elem->runtime_topology())
+          continue;
+
+        const Elem & ref_elem = *elem->reference_elem();
+
+        for (auto i : elem->node_index_range())
+          {
+            LIBMESH_ASSERT_REALVEC_EQUAL(elem->master_point(i),
+                                         ref_elem.point(i),
+                                         TOLERANCE*TOLERANCE);
+          }
+      }
+  }
+
+  // The Elem::side_type/local_side_node/local_edge_node overloads that
+  // take an ElemType have to agree with the virtual versions they shadow;
+  // an element of each type is the only honest way to check that.
+  void test_static_topology()
+  {
+    LOG_UNIT_TEST;
+
+    for (const auto & elem : this->_mesh->active_local_element_ptr_range())
+      {
+        const ElemType type = elem->type();
+
+        for (const auto s : elem->side_index_range())
+          {
+            const ElemType side_type = Elem::side_type(type, s);
+            CPPUNIT_ASSERT_EQUAL(elem->side_type(s), side_type);
+
+            // A polytope's side type follows from its element type even
+            // though its side count does not, but it has no static node
+            // map to check; neither are the infinite elements' maps read
+            // by these lookups, so both stop at the side type.
+            if (elem->runtime_topology() || elem->infinite())
+              continue;
+
+            const auto nodes = elem->nodes_on_side(s);
+            CPPUNIT_ASSERT_EQUAL(std::size_t(Elem::type_to_n_nodes_map[side_type]),
+                                 nodes.size());
+            for (auto n : index_range(nodes))
+              {
+                CPPUNIT_ASSERT_EQUAL(elem->local_side_node(s, n),
+                                     Elem::local_side_node(type, s, n));
+                CPPUNIT_ASSERT_EQUAL(nodes[n],
+                                     Elem::local_side_node(type, s, n));
+              }
+          }
+
+        // 1D elements have no edges.  A 2D element's edges are its sides,
+        // but nodes_on_edge() and local_edge_node() are not the APIs the
+        // loop above exercised, so those are checked here too.
+        if (elem->infinite() || elem->dim() < 2)
+          continue;
+
+        for (const auto e : elem->edge_index_range())
+          {
+            // There is no virtual edge_type() to check against, but the
+            // element classes state the same fact when they build an
+            // edge, so compare with that instead
+            CPPUNIT_ASSERT_EQUAL(elem->build_edge_ptr(e)->type(),
+                                 Elem::edge_type(type));
+
+            if (elem->runtime_topology())
+              continue;
+
+            const auto nodes = elem->nodes_on_edge(e);
+            CPPUNIT_ASSERT_EQUAL(std::size_t(Elem::type_to_n_nodes_map[Elem::edge_type(type)]),
+                                 nodes.size());
+            for (auto n : index_range(nodes))
+              {
+                CPPUNIT_ASSERT_EQUAL(elem->local_edge_node(e, n),
+                                     Elem::local_edge_node(type, e, n));
+                CPPUNIT_ASSERT_EQUAL(nodes[n],
+                                     Elem::local_edge_node(type, e, n));
+              }
+          }
+      }
+  }
+
+  void test_higher_order_node_placement()
+  {
+    LOG_UNIT_TEST;
+
+    // The side/edge map consistency is a static_assert in each element
+    // header now; what's left to check at runtime is where the
+    // higher-order nodes sit.  Every non-vertex reference node is at
+    // the centroid of the vertices of its edge, its face, or the whole
+    // element, except for EDGE4's nodes, which trisect it.
+    for (const auto & elem : this->_mesh->active_local_element_ptr_range())
+      {
+        if (elem->infinite() || elem->runtime_topology())
+          continue;
+
+        const ElemType type = elem->type();
+
+        for (const auto i : elem->node_index_range())
+          {
+            if (elem->is_vertex(i))
+              continue;
+
+            // EDGE4's interior nodes trisect it instead
+            if (type == EDGE4)
+              {
+                LIBMESH_ASSERT_REALVEC_EQUAL(Point(i == 2 ? Real(-1)/3 : Real(1)/3),
+                                             elem->master_point(i),
+                                             TOLERANCE*TOLERANCE);
+                continue;
+              }
+
+            // Find the smallest subentity the node belongs to: an edge
+            // if it sits on one, else a face, else the element itself.
+            // Its vertices are what the node should be the centroid of.
+            std::vector<unsigned int> subentity_vertices;
+            Point expected;
+            bool has_expected = false;
+            if (elem->dim() > 1)
+              for (const auto e : elem->edge_index_range())
+                {
+                  const auto nodes = elem->nodes_on_edge(e);
+                  const auto it = std::find(nodes.begin(), nodes.end(), i);
+                  if (it == nodes.end())
+                    continue;
+
+                  // Convention: edge vertices first, then interior nodes in order
+                  // from nodes[0] toward nodes[1].
+                  libmesh_assert(elem->is_vertex(nodes[0]));
+                  libmesh_assert(elem->is_vertex(nodes[1]));
+                  libmesh_assert(!elem->is_vertex(i));
+
+                  const Real k = (it - nodes.begin()) - 2;       // 0-based among interior
+                  const Real m = nodes.size() - 2;               // interior node count
+                  const Point a = elem->master_point(nodes[0]);
+                  const Point b = elem->master_point(nodes[1]);
+                  expected = a + (b - a) * ((k + 1) / (m + 1));
+                  has_expected = true;
+                  break;
+                }
+            if (!has_expected && type == QUAD16)
+              {
+                const Real t = Real(1)/3;
+                const Point q[4] = {{-t,-t}, {t,-t}, {t,t}, {-t,t}};
+                expected = q[i - 12];
+                has_expected = true;
+              }
+            if (!has_expected)
+              {
+                for (const auto s : elem->side_index_range())
+                  {
+                    const auto nodes = elem->nodes_on_side(s);
+                    if (std::find(nodes.begin(), nodes.end(), i) != nodes.end())
+                      for (auto n : nodes)
+                        if (elem->is_vertex(n))
+                          subentity_vertices.push_back(n);
+                  }
+                if (subentity_vertices.empty())
+                  for (const auto n : elem->node_index_range())
+                    if (elem->is_vertex(n))
+                      subentity_vertices.push_back(n);
+
+                Point centroid;
+                for (auto v : subentity_vertices)
+                  centroid += elem->master_point(v);
+                centroid /= Real(subentity_vertices.size());
+                expected = centroid;
+              }
+
+            LIBMESH_ASSERT_REALVEC_EQUAL(expected, elem->master_point(i),
+                                         TOLERANCE*TOLERANCE);
+          }
+      }
+  }
+
   void test_quality()
   {
     LOG_UNIT_TEST;
@@ -65,8 +252,9 @@ public:
         // We're building isotropic meshes, where even elements
         // dissected from cubes ought to have tolerable quality.
         //
-        // Worst I see is 2 on tets, but let's add a little tolerance
-        // in case we decide to play with rotated meshes here later
+        // Worst I see is 2 on tets and the skewed C0Polyhedron, but
+        // let's add a little tolerance in case we decide to play with
+        // rotated meshes here later.
         CPPUNIT_ASSERT_LESSEQUAL(Real(2+TOLERANCE), edge_length_ratio); // edge_length_ratio <= 2
 
         // The MIN_ANGLE and MAX_ANGLE quality metrics are also defined on all elements
@@ -84,6 +272,64 @@ public:
         // that has a 135 degree angle
         CPPUNIT_ASSERT_LESSEQUAL(135 + TOLERANCE, max_angle);
 
+        const auto assert_quality =
+          [elem](const ElemQuality quality,
+                 const Real expected_value,
+                 const Real expected_lower_bound,
+                 const Real expected_upper_bound)
+          {
+            const auto bounds = elem->qual_bounds(quality);
+            LIBMESH_ASSERT_FP_EQUAL(expected_lower_bound, bounds.first, TOLERANCE);
+            LIBMESH_ASSERT_FP_EQUAL(expected_upper_bound, bounds.second, TOLERANCE);
+            LIBMESH_ASSERT_FP_EQUAL(expected_value, elem->quality(quality), TOLERANCE);
+          };
+
+        if (elem->type() == C0POLYGON)
+          {
+            const std::vector<ElemQuality> expected = {
+              EDGE_LENGTH_RATIO,
+              JACOBIAN,
+              SCALED_JACOBIAN,
+              MAX_ANGLE,
+              MIN_ANGLE
+            };
+
+            CPPUNIT_ASSERT(expected == Quality::valid(elem->type()));
+            CPPUNIT_ASSERT_EQUAL(
+              std::string("Edge Length Ratio"),
+              Quality::name(EDGE_LENGTH_RATIO));
+
+            assert_quality(EDGE_LENGTH_RATIO, std::sqrt(Real(2)), 1., 4.);
+            assert_quality(JACOBIAN, 0.5, 0.5, 1.);
+            assert_quality(
+              SCALED_JACOBIAN, Real(1) / std::sqrt(Real(2)), 0.5, 1.);
+            assert_quality(MAX_ANGLE, 135., 108., 144.);
+            assert_quality(MIN_ANGLE, 90., 54., 108.);
+          }
+        else if (elem->type() == C0POLYHEDRON)
+          {
+            const std::vector<ElemQuality> expected = {
+              EDGE_LENGTH_RATIO,
+              MAX_ANGLE,
+              MIN_ANGLE,
+              MAX_DIHEDRAL_ANGLE,
+              MIN_DIHEDRAL_ANGLE
+            };
+
+            CPPUNIT_ASSERT(expected == Quality::valid(elem->type()));
+
+            const Real min_polyhedron_angle =
+              std::acos(Real(1) / std::sqrt(Real(17))) *
+              Real(180) / libMesh::pi;
+            assert_quality(EDGE_LENGTH_RATIO, 2., 1., 4.);
+            assert_quality(
+              MAX_ANGLE, Real(180) - min_polyhedron_angle, 60., 180.);
+            assert_quality(MIN_ANGLE, min_polyhedron_angle, 30., 180.);
+            assert_quality(MAX_DIHEDRAL_ANGLE, 90., 60., 90.);
+            assert_quality(
+              MIN_DIHEDRAL_ANGLE, min_polyhedron_angle, 30., 90.);
+          }
+
         // Notes on minimum angle we expect to see:
         // 1.) 1D Elements don't have interior angles, so the base
         //     class implementation currently returns 0 for those
@@ -96,6 +342,7 @@ public:
           CPPUNIT_ASSERT_GREATEREQUAL((std::acos(Real(2)/std::sqrt(Real(6))) * 180 / libMesh::pi) - TOLERANCE, min_angle);
 
         // MIN,MAX_DIHEDRAL_ANGLE are implemented for all 3D elements
+        // tested here.
         if (elem->dim() > 2)
           {
             const Real min_dihedral_angle = elem->quality(MIN_DIHEDRAL_ANGLE);
@@ -120,46 +367,152 @@ public:
             CPPUNIT_ASSERT_GREATEREQUAL(45 - TOLERANCE, min_dihedral_angle);
           }
 
-        // The JACOBIAN and SCALED_JACOBIAN quality metrics are also defined on all elements
+        // The generic JACOBIAN metrics require exactly dim() adjacent
+        // edges at a vertex, which is not guaranteed for arbitrary
+        // C0Polyhedron topology.
+        if (elem->type() != C0POLYHEDRON)
+          {
+            // The largest non-infinite elements in this test (Hexes and
+            // Prisms) have a nodal Jacobian (volume) of 8, e.g. the 2x2x2
+            // reference Hex. The infinite elements that we construct for
+            // this testing have a max nodal area of 64 since they are
+            // created (see setUp()) with max side lengths of 4 (4*4*4=64).
+            const Real jac = elem->quality(JACOBIAN);
+            if (elem->infinite())
+              CPPUNIT_ASSERT_LESSEQUAL   (64 + TOLERANCE, jac);
+            else
+              CPPUNIT_ASSERT_LESSEQUAL   (8 + TOLERANCE, jac);
 
-        // The largest non-infinite elements in this test (Hexes and
-        // Prisms) have a nodal Jacobian (volume) of 8, e.g. the 2x2x2
-        // reference Hex. The infinite elements that we construct for
-        // this testing have a max nodal area of 64 since they are
-        // created (see setUp()) with max side lengths of 4 (4*4*4=64).
-        const Real jac = elem->quality(JACOBIAN);
+            // The smallest 2D/3D nodal areas for regular elements in this
+            // test are found in tetrahedra, which have a minimum value of
+            // 2.0. However, we return a default value of 1.0 for 0D and
+            // 1D elements here, and we have a custom distorted-pentagon
+            // C0Polygon with a 0.5 at 3 nodes, so we handle those cases
+            // too.
+            if (elem->dim() < 2)
+              CPPUNIT_ASSERT_GREATEREQUAL(1 - TOLERANCE, jac);
+            else if (elem->type() == C0POLYGON)
+              CPPUNIT_ASSERT_GREATEREQUAL(0.5 - TOLERANCE, jac);
+            else
+              CPPUNIT_ASSERT_GREATEREQUAL(2 - TOLERANCE, jac);
+
+            // The scaled Jacobian should always be <= 1. The minimum
+            // scaled Jacobian value I observed was ~0.408248 for the
+            // tetrahedral meshes. This is consistent with the way that
+            // we generate Tet meshes with build_cube(), as we don't
+            // simply refine the reference tetrahedron in that case.
+            const Real scaled_jac = elem->quality(SCALED_JACOBIAN);
+            CPPUNIT_ASSERT_LESSEQUAL   (1 + TOLERANCE, scaled_jac);
+            CPPUNIT_ASSERT_GREATEREQUAL(    Real(0.4), scaled_jac);
+
+            // Debugging
+            // libMesh::out << "elem->type() = " << Utility::enum_to_string(elem->type())
+            //              << ", jac = " << jac
+            //              << ", scaled_jac = " << scaled_jac
+            //              << std::endl;
+          }
+      }
+  }
+
+  void test_quality_bounds()
+  {
+    LOG_UNIT_TEST;
+
+    // Every quality metric that libMesh considers valid for a type
+    // should evaluate to a value inside its suggested qual_bounds() on
+    // a reasonably-shaped element of that type.
+    for (const auto & elem :
+         this->_mesh->active_local_element_ptr_range())
+      {
+        // qual_bounds() isn't well defined for infinite elements.
         if (elem->infinite())
-          CPPUNIT_ASSERT_LESSEQUAL   (64 + TOLERANCE, jac);
-        else
-          CPPUNIT_ASSERT_LESSEQUAL   (8 + TOLERANCE, jac);
+          continue;
 
-        // The smallest 2D/3D nodal areas for regular elements in this
-        // test are found in tetrahedra, which have a minimum value of
-        // 2.0. However, we return a default value of 1.0 for 0D and
-        // 1D elements here, and we have a custom distorted-pentagon
-        // C0Polygon with a 0.5 at 2 nodes and a custom C0Polyhedron
-        // with a 1, so we handle those cases too.
-        if (elem->dim() < 2 || elem->type() == C0POLYHEDRON)
-          CPPUNIT_ASSERT_GREATEREQUAL(1 - TOLERANCE, jac);
-        else if (elem->type() == C0POLYGON)
-          CPPUNIT_ASSERT_GREATEREQUAL(0.5 - TOLERANCE, jac);
-        else
-          CPPUNIT_ASSERT_GREATEREQUAL(2 - TOLERANCE, jac);
+        for (const ElemQuality q : Quality::valid(elem->type()))
+          {
+            const std::pair<Real, Real> bounds = elem->qual_bounds(q);
 
-        // The scaled Jacobian should always be <= 1. The minimum
-        // scaled Jacobian value I observed was ~0.408248 for the
-        // tetrahedral meshes. This is consistent with the way that
-        // we generate Tet meshes with build_cube(), as we don't
-        // simply refine the reference tetrahedron in that case.
-        const Real scaled_jac = elem->quality(SCALED_JACOBIAN);
-        CPPUNIT_ASSERT_LESSEQUAL   (1 + TOLERANCE, scaled_jac);
-        CPPUNIT_ASSERT_GREATEREQUAL(    Real(0.4), scaled_jac);
+            // A metric may be listed as valid for a type without having
+            // suggested bounds defined; qual_bounds() returns (-1, -1)
+            // as a sentinel in that case, which we skip.
+            if (bounds.first == -1. && bounds.second == -1.)
+              continue;
 
-        // Debugging
-        // libMesh::out << "elem->type() = " << Utility::enum_to_string(elem->type())
-        //              << ", jac = " << jac
-        //              << ", scaled_jac = " << scaled_jac
-        //              << std::endl;
+            const Real value = elem->quality(q);
+
+            // build_cube()'s particular tet dissection (splitting each
+            // cube into 6 tets) is a bit more elongated than the
+            // "suggested" SCALED_JACOBIAN range assumes: its measured
+            // floor is ~0.408 (see the SCALED_JACOBIAN check in
+            // test_quality() above), just under the suggested 0.5.
+            // That's a real, known property of this specific mesh, not
+            // a quality regression, so widen the tolerance for exactly
+            // this combination.
+            const bool is_tet = (elem->type() == TET4 ||
+                                 elem->type() == TET10 ||
+                                 elem->type() == TET14);
+            const Real tol = (q == SCALED_JACOBIAN && is_tet) ?
+              Real(0.1) : TOLERANCE;
+
+            std::ostringstream msg;
+            msg << "Quality metric " << Utility::enum_to_string(q)
+                << " on a " << Utility::enum_to_string(elem->type())
+                << " evaluated to " << value
+                << ", outside its suggested bounds ["
+                << bounds.first << ", " << bounds.second << "]";
+
+            CPPUNIT_ASSERT_MESSAGE(msg.str(),
+                                   value >= bounds.first - tol &&
+                                   value <= bounds.second + tol);
+          }
+      }
+  }
+
+  void test_quality_permutation_invariance()
+  {
+    LOG_UNIT_TEST;
+
+    // A genuine element-shape quality metric cannot depend on how the
+    // element's nodes happen to be numbered: permuting the nodes (i.e.
+    // relabeling which physical corner sits at which local index, via
+    // one of the reference element's symmetries) leaves the physical
+    // shape -- and therefore every quality metric -- unchanged.
+    for (const auto & elem :
+         this->_mesh->active_local_element_ptr_range())
+      {
+        // Permutations of infinite elements aren't well defined.
+        if (elem->infinite())
+          continue;
+
+        const std::vector<ElemQuality> valid_metrics =
+          Quality::valid(elem->type());
+
+        if (valid_metrics.empty())
+          continue;
+
+        std::vector<Real> baseline(valid_metrics.size());
+        for (std::size_t i = 0; i != valid_metrics.size(); ++i)
+          baseline[i] = elem->quality(valid_metrics[i]);
+
+        for (const auto p : IntRange<unsigned int>(0, elem->n_permutations()))
+          {
+            elem->permute(p);
+
+            for (std::size_t i = 0; i != valid_metrics.size(); ++i)
+              {
+                const Real permuted_value = elem->quality(valid_metrics[i]);
+
+                std::ostringstream msg;
+                msg << "Quality metric " << Utility::enum_to_string(valid_metrics[i])
+                    << " on a " << Utility::enum_to_string(elem->type())
+                    << " changed from " << baseline[i]
+                    << " to " << permuted_value
+                    << " after applying permutation " << p;
+
+                CPPUNIT_ASSERT_DOUBLES_EQUAL_MESSAGE
+                  (msg.str(), baseline[i], permuted_value, TOLERANCE);
+              }
+          }
       }
   }
 
@@ -498,6 +851,90 @@ public:
       }
   }
 
+  /// The nodes at the vertices of \p face, in the order Elem::oriented_face_vertices() gives
+  std::vector<const Node *> oriented_face_nodes(const Elem & elem, const unsigned int face)
+  {
+    std::vector<const Node *> sequence;
+    for (const auto v : elem.oriented_face_vertices(face))
+      sequence.push_back(elem.node_ptr(v));
+
+    return sequence;
+  }
+
+  void test_orientation()
+  {
+    LOG_UNIT_TEST;
+
+    for (const auto & elem : this->_mesh->active_local_element_ptr_range())
+      {
+        if (elem->infinite() || elem->type() == C0POLYHEDRON)
+          continue;
+
+        // Permuting renumbers the vertices without moving them
+        for (const auto p : make_range(elem->n_permutations()))
+          {
+            elem->permute(p);
+
+            for (const auto e : make_range(elem->n_edges()))
+              {
+                const bool positive = elem->point(elem->local_edge_node(e, 0)) >
+                                      elem->point(elem->local_edge_node(e, 1));
+
+                CPPUNIT_ASSERT_EQUAL(positive, elem->positive_edge_orientation(e));
+              }
+
+            for (const auto f : make_range(elem->n_faces()))
+              {
+                const unsigned int n_vertices =
+                  Elem::type_to_n_sides_map[elem->side_type(f)];
+                const std::vector<unsigned int> nodes = elem->nodes_on_side(f);
+
+                // The least vertex of the face and the direction from it
+                unsigned int least = 0;
+                for (const auto v : make_range(1u, n_vertices))
+                  if (elem->point(nodes[v]) < elem->point(nodes[least]))
+                    least = v;
+
+                const bool positive =
+                  elem->point(nodes[(least + n_vertices - 1) % n_vertices]) <
+                  elem->point(nodes[(least + 1) % n_vertices]);
+
+                const unsigned int orientation = elem->face_orientation(f);
+
+                CPPUNIT_ASSERT_LESS(2 * n_vertices, orientation);
+                CPPUNIT_ASSERT_EQUAL(2 * least + static_cast<unsigned int>(positive),
+                                     orientation);
+                CPPUNIT_ASSERT_EQUAL(positive, elem->positive_face_orientation(f));
+              }
+          }
+      }
+  }
+
+  void test_orientation_conformity()
+  {
+    LOG_UNIT_TEST;
+
+    // Elements sharing a face may have different orientation indices for it, but the indices
+    // must encode the same vertex sequence.
+    for (const auto & elem : this->_mesh->active_local_element_ptr_range())
+      {
+        if (elem->infinite() || elem->type() == C0POLYHEDRON)
+          continue;
+
+        for (const auto f : make_range(elem->n_faces()))
+          {
+            const Elem * neighbor = elem->neighbor_ptr(f);
+            if (!neighbor || neighbor == remote_elem || neighbor->infinite())
+              continue;
+
+            const unsigned int f_neighbor = neighbor->which_neighbor_am_i(elem);
+
+            CPPUNIT_ASSERT(oriented_face_nodes(*elem, f) ==
+                           oriented_face_nodes(*neighbor, f_neighbor));
+          }
+      }
+  }
+
   void test_center_node_on_side()
   {
     LOG_UNIT_TEST;
@@ -597,6 +1034,7 @@ public:
 #ifdef LIBMESH_ENABLE_AMR
     // We don't support refinement of all element types
     if (elem_type == EDGE4 ||
+        elem_type == QUAD16 ||
         elem_type == PRISM20 ||
         elem_type == PYRAMID5 ||
         elem_type == PYRAMID13 ||
@@ -679,6 +1117,21 @@ public:
                   for (const Node & node : child_side->node_ref_range())
                     CPPUNIT_ASSERT(parent_side->contains_point(node));
 
+                // We can at least check for sharing some node with
+                // a side, on both finite and infinite elements, for
+                // those children that aren't just the middle elements
+                // of triangular sides.
+                bool shares_a_side_node = false;
+                bool shares_a_vertex = false;
+                for (const Node & node : child_side->node_ref_range())
+                  if (parent_side->local_node(node.id()) != invalid_uint)
+                    shares_a_side_node = true;
+                for (const Node & node : elem->node_ref_range())
+                  if (parent->local_node(node.id()) < parent->n_vertices())
+                    shares_a_vertex = true;
+
+                CPPUNIT_ASSERT(shares_a_side_node || !shares_a_vertex);
+
                 if (elem->neighbor_ptr(s) && !elem->neighbor_ptr(s)->is_remote())
                   CPPUNIT_ASSERT_EQUAL(parent->child_neighbor(elem->neighbor_ptr(s)), elem);
               }
@@ -699,6 +1152,15 @@ public:
                 if (!parent_edge->infinite())
                   for (const Node & node : child_edge->node_ref_range())
                     CPPUNIT_ASSERT(parent_edge->contains_point(node));
+
+                // We can at least check for sharing some node with
+                // an edge, on both finite and infinite elements
+                bool shares_an_edge_node = false;
+                for (const Node & node : child_edge->node_ref_range())
+                  if (parent_edge->local_node(node.id()) != invalid_uint)
+                    shares_an_edge_node = true;
+
+                CPPUNIT_ASSERT(shares_an_edge_node);
               }
           }
 
@@ -805,11 +1267,16 @@ public:
             CPPUNIT_ASSERT(elem->is_internal(nd));
           else if ((elem->type() == QUAD9 || elem->type() == QUADSHELL9) && nd == 8)
             CPPUNIT_ASSERT(elem->is_internal(nd));
+          else if (elem->type() == QUAD16 && nd >= 12)
+            CPPUNIT_ASSERT(elem->is_internal(nd));
           else if (elem->type() == TRI7 && nd == 6)
             CPPUNIT_ASSERT(elem->is_internal(nd));
           else if (elem->type() == INFHEX18 && nd == 17)
             CPPUNIT_ASSERT(elem->is_internal(nd));
           else if (elem->type() == INFQUAD6 && nd == 5)
+            CPPUNIT_ASSERT(elem->is_internal(nd));
+          // Accomodate for mid-element node of C0 polyhedron
+          else if (elem->type() == C0POLYHEDRON && nd == elem->n_vertices())
             CPPUNIT_ASSERT(elem->is_internal(nd));
           else
             CPPUNIT_ASSERT(!elem->is_internal(nd));
@@ -852,7 +1319,12 @@ public:
 
 #define ELEMTEST                                \
   CPPUNIT_TEST( test_bounding_box );            \
+  CPPUNIT_TEST( test_ref_elem );                \
+  CPPUNIT_TEST( test_static_topology );         \
+  CPPUNIT_TEST( test_higher_order_node_placement ); \
   CPPUNIT_TEST( test_quality );                 \
+  CPPUNIT_TEST( test_quality_bounds );          \
+  CPPUNIT_TEST( test_quality_permutation_invariance ); \
   CPPUNIT_TEST( test_node_edge_map_consistency ); \
   CPPUNIT_TEST( test_maps );                    \
   CPPUNIT_TEST( test_static_data );             \
@@ -860,6 +1332,8 @@ public:
   CPPUNIT_TEST( test_flip );                    \
   CPPUNIT_TEST( test_orient );                  \
   CPPUNIT_TEST( test_orient_elements );         \
+  CPPUNIT_TEST( test_orientation );             \
+  CPPUNIT_TEST( test_orientation_conformity );  \
   CPPUNIT_TEST( test_contains_point_node );     \
   CPPUNIT_TEST( test_center_node_on_side );     \
   CPPUNIT_TEST( test_side_type );               \
@@ -904,11 +1378,12 @@ INSTANTIATE_ELEMTEST(QUAD8);
 INSTANTIATE_ELEMTEST(QUADSHELL8);
 INSTANTIATE_ELEMTEST(QUAD9);
 INSTANTIATE_ELEMTEST(QUADSHELL9);
+INSTANTIATE_ELEMTEST(QUAD16);
 
 // This just tests with one pentagon, but better than nothing
 INSTANTIATE_ELEMTEST(C0POLYGON);
 
-// And this is just one truncated cube; also better than nothing
+// And this is just one skewed box; also better than nothing
 INSTANTIATE_ELEMTEST(C0POLYHEDRON);
 
 #ifdef LIBMESH_ENABLE_INFINITE_ELEMENTS

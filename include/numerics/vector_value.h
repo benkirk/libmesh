@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -22,6 +22,7 @@
 
 // Local includes
 #include "libmesh/type_vector.h"
+#include "libmesh/libmesh_device.h"
 #include "libmesh/compare_types.h"
 
 #ifdef LIBMESH_HAVE_METAPHYSICL
@@ -75,13 +76,13 @@ public:
    */
   template <typename Scalar1, typename Scalar2, typename Scalar3>
   VectorValue (typename
-               boostcopy::enable_if_c<ScalarTraits<Scalar1>::value,
+               std::enable_if<ScalarTraits<Scalar1>::value,
                const Scalar1>::type & x,
                typename
-               boostcopy::enable_if_c<ScalarTraits<Scalar2>::value,
+               std::enable_if<ScalarTraits<Scalar2>::value,
                const Scalar2>::type & y = 0,
                typename
-               boostcopy::enable_if_c<ScalarTraits<Scalar3>::value,
+               std::enable_if<ScalarTraits<Scalar3>::value,
                const Scalar3>::type & z = 0);
 
 
@@ -94,7 +95,7 @@ public:
   template <typename Scalar>
   VectorValue (const Scalar & x,
                typename
-               boostcopy::enable_if_c<ScalarTraits<Scalar>::value,
+               std::enable_if<ScalarTraits<Scalar>::value,
                const Scalar>::type * sfinae = nullptr);
 
 
@@ -124,7 +125,8 @@ public:
    * Assignment-from-scalar operator.  Used only to zero out vectors.
    */
   template <typename Scalar>
-  typename boostcopy::enable_if_c<
+  LIBMESH_DEVICE_INLINE
+  typename std::enable_if<
     ScalarTraits<Scalar>::value,
     VectorValue &>::type
   operator = (const Scalar & libmesh_dbg_var(p))
@@ -146,7 +148,7 @@ typedef NumberVectorValue   Gradient;
 // Inline functions
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 VectorValue<T>::VectorValue () :
   TypeVector<T> ()
 {
@@ -154,7 +156,7 @@ VectorValue<T>::VectorValue () :
 
 
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 VectorValue<T>::VectorValue (const T & x,
                              const T & y,
                              const T & z) :
@@ -166,15 +168,15 @@ VectorValue<T>::VectorValue (const T & x,
 
 template <typename T>
 template <typename Scalar1, typename Scalar2, typename Scalar3>
-inline
+LIBMESH_DEVICE_INLINE
 VectorValue<T>::VectorValue (typename
-                             boostcopy::enable_if_c<ScalarTraits<Scalar1>::value,
+                             std::enable_if<ScalarTraits<Scalar1>::value,
                              const Scalar1>::type & x,
                              typename
-                             boostcopy::enable_if_c<ScalarTraits<Scalar2>::value,
+                             std::enable_if<ScalarTraits<Scalar2>::value,
                              const Scalar2>::type & y,
                              typename
-                             boostcopy::enable_if_c<ScalarTraits<Scalar3>::value,
+                             std::enable_if<ScalarTraits<Scalar3>::value,
                              const Scalar3>::type & z) :
   TypeVector<T> (x,y,z)
 {
@@ -183,10 +185,10 @@ VectorValue<T>::VectorValue (typename
 
 template <typename T>
 template <typename Scalar>
-inline
+LIBMESH_DEVICE_INLINE
 VectorValue<T>::VectorValue (const Scalar & x,
                              typename
-                             boostcopy::enable_if_c<ScalarTraits<Scalar>::value,
+                             std::enable_if<ScalarTraits<Scalar>::value,
                              const Scalar>::type * /*sfinae*/) :
   TypeVector<T> (x)
 {
@@ -194,7 +196,7 @@ VectorValue<T>::VectorValue (const Scalar & x,
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 VectorValue<T>::VectorValue (const VectorValue<T2> & p) :
   TypeVector<T> (p)
 {
@@ -204,7 +206,7 @@ VectorValue<T>::VectorValue (const VectorValue<T2> & p) :
 
 template <typename T>
 template <typename T2>
-inline
+LIBMESH_DEVICE_INLINE
 VectorValue<T>::VectorValue (const TypeVector<T2> & p) :
   TypeVector<T> (p)
 {
@@ -212,7 +214,7 @@ VectorValue<T>::VectorValue (const TypeVector<T2> & p) :
 
 #ifdef LIBMESH_USE_COMPLEX_NUMBERS
 template <typename T>
-inline
+LIBMESH_DEVICE_INLINE
 VectorValue<T>::VectorValue (const TypeVector<Real> & p_re,
                              const TypeVector<Real> & p_im) :
   TypeVector<T> (Complex (p_re(0), p_im(0)),

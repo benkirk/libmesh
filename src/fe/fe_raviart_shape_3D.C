@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -37,7 +37,7 @@ RealGradient FE<3,RAVIART_THOMAS>::shape(const Elem * elem,
   const Order totalorder = order + add_p_level*elem->p_level();
   libmesh_assert_less(i, n_dofs(elem->type(), totalorder));
 
-  const char sign = elem->positive_face_orientation(i) ? 1 : -1;
+  const int sign = elem->positive_face_orientation(i) ? 1 : -1;
 
   const Real xi   = p(0);
   const Real eta  = p(1);
@@ -184,7 +184,7 @@ RealGradient FE<3,RAVIART_THOMAS>::shape_deriv(const Elem * elem,
   const Order totalorder = order + add_p_level*elem->p_level();
   libmesh_assert_less(i, n_dofs(elem->type(), totalorder));
 
-  const char sign = elem->positive_face_orientation(i) ? 1 : -1;
+  const int sign = elem->positive_face_orientation(i) ? 1 : -1;
 
   switch (totalorder)
     {

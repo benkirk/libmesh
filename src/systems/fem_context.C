@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -42,7 +42,6 @@ FEMContext::FEMContext (const System & sys,
   : FEMContext(sys, sys.extra_quadrature_order, active_vars,
                allocate_local_matrices)
 {
-  init_internal_data(sys);
 }
 
 FEMContext::FEMContext (const System & sys,
@@ -195,6 +194,32 @@ void FEMContext::use_unweighted_quadrature_rules(int extra_quadrature_order)
 }
 
 
+void FEMContext::use_quadrature_rules(QuadratureType qt, int extra_quadrature_order)
+{
+  _extra_quadrature_order = extra_quadrature_order;
+
+  const FEType hardest_fe_type = this->find_hardest_fe_type();
+
+  // Match the accuracy of the default rule (which over-integrates a mass
+  // matrix), then add any requested extra order on top.
+  const Order order = static_cast<Order>(hardest_fe_type.default_quadrature_order()
+                                         + extra_quadrature_order);
+
+  for (const auto & dim : _elem_dims)
+    {
+      // Create the requested quadrature rule for the element and its
+      // lower-dimensional sides/edges
+      _element_qrule[dim] = QBase::build(qt, dim, order);
+      if (dim)
+        _side_qrule[dim] = QBase::build(qt, cast_int<unsigned int>(dim - 1), order);
+      if (dim == 3)
+        _edge_qrule = QBase::build(qt, 1, order);
+    }
+
+  this->attach_quadrature_rules();
+}
+
+
 void FEMContext::init_internal_data(const System & sys)
 {
   // Reserve space for the FEAbstract and QBase objects for each
@@ -244,8 +269,7 @@ void FEMContext::init_internal_data(const System & sys)
                                    unsigned int i)
     {
       FEType fe_type = sys.variable_type(i);
-      const auto & dof_map = sys.get_dof_map();
-      const bool add_p_level = dof_map.should_p_refine(dof_map.var_group_from_var_number(i));
+      const bool add_p_level = fe_type.p_refinement;
 
       auto & element_fe = _element_fe[dim][fe_type];
       auto & side_fe = _side_fe[dim][fe_type];
@@ -1488,8 +1512,9 @@ void FEMContext::elem_fe_reinit(const std::vector<Point> * const pts)
     {
       if (this->has_elem())
         pr.second->reinit(&(this->get_elem()), pts);
-      else
-        // If !this->has_elem(), then we assume we are dealing with a SCALAR variable
+        // If !this->has_elem(), then still might need to reinit for a
+        // SCALAR variable; everything else will depend on an elem
+      else if (pr.first.family == SCALAR)
         pr.second->reinit(nullptr);
     }
 }

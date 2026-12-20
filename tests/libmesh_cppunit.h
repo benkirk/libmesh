@@ -19,16 +19,28 @@
          CPPUNIT_ASSERT_DOUBLES_EQUAL(expected,actual,tolerance)
 #endif
 
-#ifdef LIBMESH_USE_COMPLEX_NUMBERS
-# define LIBMESH_ASSERT_NUMBERS_EQUAL(expected,actual,tolerance) \
+# define LIBMESH_ASSERT_COMPLEX_EQUAL(expected,actual,tolerance) \
   do { \
     LIBMESH_ASSERT_FP_EQUAL(libMesh::libmesh_real(expected),libMesh::libmesh_real(actual),tolerance); \
     LIBMESH_ASSERT_FP_EQUAL(libMesh::libmesh_imag(expected),libMesh::libmesh_imag(actual),tolerance); \
   } while (0)
+
+#ifdef LIBMESH_USE_COMPLEX_NUMBERS
+# define LIBMESH_ASSERT_NUMBERS_EQUAL(expected,actual,tolerance) \
+         LIBMESH_ASSERT_COMPLEX_EQUAL(expected,actual,tolerance)
 #else
 # define LIBMESH_ASSERT_NUMBERS_EQUAL(expected,actual,tolerance) \
          LIBMESH_ASSERT_FP_EQUAL(expected,actual,tolerance)
 #endif
+
+
+#define LIBMESH_ASSERT_REALVEC_EQUAL(expected,actual,tolerance) \
+  do { \
+    VectorValue<Real> expected_vec{expected}; \
+    VectorValue<Real> actual_vec{actual}; \
+  for (int realvec_d=0; realvec_d != LIBMESH_DIM; ++realvec_d) \
+    LIBMESH_ASSERT_FP_EQUAL(expected_vec(realvec_d), actual_vec(realvec_d), tolerance); \
+  } while(0)
 
 // THE CPPUNIT_TEST_SUITE_END macro expands to code that involves
 // std::auto_ptr, which in turn produces -Wdeprecated-declarations

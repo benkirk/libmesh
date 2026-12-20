@@ -174,8 +174,12 @@ AS_IF([test "x$enablemarch" != "xno"],
 # flag, for the current compiler, for the user's requested C++
 # standards level.  Adds the required flag to CXXFLAGS if
 # one is found.  Exits if no acceptable flag is found.
+#
+# Don't turn on GNU extensions.  We don't use them, and with device
+# computing we might be using a mix of compilers that don't all
+# support them.
 # --------------------------------------------------------------
-ACSM_CXX_COMPILER_STANDARD([2017], [2017])
+ACSM_CXX_COMPILER_STANDARD([2017], [2017], [defaultnoext])
 
 # --------------------------------------------------------------
 # See compiler.m4 for the definition of this function.  It uses the
@@ -184,6 +188,11 @@ ACSM_CXX_COMPILER_STANDARD([2017], [2017])
 # flags like _GLIBCXX_DEBUG_PEDANTIC which were not present in older versions.
 # --------------------------------------------------------------
 LIBMESH_SET_BUILD_FLAGS
+
+#----------------------------------------------------------
+# Checks for #include <execution> support and required LIBS
+#----------------------------------------------------------
+ACSM_CXX_EXECUTION_POLICIES
 
 #------------------------------------------------------
 # Checks for code coverage
@@ -221,6 +230,11 @@ LIBMESH_TEST_CXX17_FALLTHROUGH_ATTRIBUTE
 # only shared libraries on platforms that support them
 #-----------------------------------------------------
 LT_INIT([disable-static])
+
+# Make the --enable-static setting visible in config header
+AS_IF([test "x$enable_static" = "xyes"], [
+  AC_DEFINE([HAVE_STATIC_LIBS], [1], [Define to 1 if static libraries are enabled.])
+])
 
 #-----------------------------------------------------
 # See if the user requested --enable-all-static
@@ -319,6 +333,7 @@ AC_SUBST(CFLAGS_OPT)
 AC_SUBST(CFLAGS_DBG)
 AC_SUBST(CFLAGS_DVL)
 AC_SUBST(LDFLAGS)
+AC_SUBST(ACSM_IEEE754_FLAGS)
 AC_SUBST(NODEPRECATEDFLAG)
 AC_SUBST(CXXSHAREDFLAG)
 AC_SUBST(RPATHFLAG)
@@ -430,6 +445,8 @@ AS_IF([test "x$enableexamples" = "xyes"],
                          examples/fem_system/fem_system_ex3/Makefile
                          examples/fem_system/fem_system_ex4/Makefile
                          examples/fem_system/fem_system_ex5/Makefile
+                         examples/fem_system/fem_system_ex6/Makefile
+                         examples/finite_volume/finite_volume_ex1/Makefile
                          examples/solution_transfer/solution_transfer_ex1/Makefile
                          examples/miscellaneous/miscellaneous_ex1/Makefile
                          examples/miscellaneous/miscellaneous_ex2/Makefile

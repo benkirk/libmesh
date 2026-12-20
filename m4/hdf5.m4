@@ -33,7 +33,6 @@ AC_DEFUN([CONFIGURE_HDF5],
                          [AC_MSG_ERROR(bad value ${enableval} for --enable-hdf5-required)])],
                 [hdf5required=no])
 
-
   AS_IF([test "x$enablehdf5" = "xyes"],
         [
           AX_PATH_HDF5(1.8.0,$hdf5required)
@@ -120,11 +119,20 @@ dnl expands to the string in 'equal', otherwise to the string in
 dnl 'not-equal'.
 is_package_required=ifelse([$2], ,no, $2)
 
+dnl If we're told that HDF5 is required, but we weren't told where to
+dnl look for it, let's hope it's in the compiler paths already: we'll
+dnl set with_hdf5=yes so that we have a chance to auto-detect it and
+dnl so that we hit the code paths where we scream if we don't detect
+dnl it (or detect too old a version of it).
+AS_IF([test "x$is_package_required" = "xyes"],
+      [with_hdf5=yes])
+
 AS_IF([test "x${with_hdf5}" != "xno"],
       [
     AS_IF([test -d "${HDF5_PREFIX}/lib"],
           [
-            HDF5_LIBS="-L${HDF5_PREFIX}/lib -lhdf5"
+            HDF5_LDFLAGS="-L${HDF5_PREFIX}/lib"
+            HDF5_LIBS="-lhdf5"
           ])
 
     dnl If there is an "rpath" flag detected, append it to the various
@@ -132,7 +140,7 @@ AS_IF([test "x${with_hdf5}" != "xno"],
     dnl not the right approach for some compilers.
     AS_IF([test "x$RPATHFLAG" != "x" && test -d "${HDF5_PREFIX}/lib"],
           [
-            HDF5_LIBS="${HDF5_LIBS} ${RPATHFLAG}${HDF5_PREFIX}/lib"
+            HDF5_LDFLAGS="${HDF5_LDFLAGS} ${RPATHFLAG}${HDF5_PREFIX}/lib"
           ])
 
     AS_IF([test -d "${HDF5_PREFIX}/include"], [HDF5_CPPFLAGS="-I${HDF5_PREFIX}/include"])
@@ -144,7 +152,8 @@ AS_IF([test "x${with_hdf5}" != "xno"],
 
     CFLAGS="${HDF5_CPPFLAGS} ${CFLAGS}"
     CPPFLAGS="${HDF5_CPPFLAGS} ${CPPFLAGS}"
-    LDFLAGS="${HDF5_LIBS} ${LDFLAGS}"
+    LDFLAGS="${HDF5_LDFLAGS} ${LDFLAGS}"
+    LIBS="${HDF5_LIBS} ${LIBS}"
     AC_LANG_PUSH([C])
     AC_CHECK_HEADER([hdf5.h],[found_header=yes],[found_header=no])
 
@@ -231,6 +240,7 @@ AS_IF([test "x${with_hdf5}" != "xno"],
             AC_DEFINE(HAVE_HDF5,1,[Define if HDF5 is available])
             AC_SUBST(HDF5_CFLAGS)
             AC_SUBST(HDF5_CPPFLAGS)
+            AC_SUBST(HDF5_LDFLAGS)
             AC_SUBST(HDF5_LIBS)
             AC_SUBST(HDF5_PREFIX)
           ])

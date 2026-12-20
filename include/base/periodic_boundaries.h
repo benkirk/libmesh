@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -29,6 +29,7 @@
 // C++ Includes
 #include <map>
 #include <memory>
+#include <vector>
 
 namespace libMesh
 {
@@ -69,6 +70,19 @@ public:
                         const Elem * e,
                         unsigned int side,
                         unsigned int * neigh_side = nullptr) const;
+
+  /**
+   * \returns \p true if this set maps each boundary id of \p other the
+   * same way as \p other does.  This set then finds every periodic
+   * neighbor that \p other finds.
+   */
+  bool covers(const PeriodicBoundaries & other) const;
+
+  /**
+   * Removes null, empty and redundant sets from \p sets.  A set is
+   * redundant if an earlier set covers() it.
+   */
+  static void remove_redundant_sets(std::vector<const PeriodicBoundaries *> & sets);
 };
 
 } // namespace libMesh

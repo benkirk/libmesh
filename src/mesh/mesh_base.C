@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -41,6 +41,8 @@
 #include "libmesh/enum_to_string.h"
 #include "libmesh/point_locator_nanoflann.h"
 #include "libmesh/elem_side_builder.h"
+#include "libmesh/elem_range.h"
+#include "libmesh/node_range.h"
 
 // C++ includes
 #include <algorithm> // for std::min
@@ -49,10 +51,34 @@
 #include <sstream>   // for std::ostringstream
 #include <unordered_map>
 
+#include "libmesh/periodic_boundaries.h"
+#include "libmesh/periodic_boundary.h"
+
+namespace {
+  using namespace libMesh;
+
+  template <typename ConstRange, typename Range>
+  const ConstRange &
+  const_shim(const MeshBase & mesh,
+             const Range & (MeshBase::*range_func)(),
+             std::unique_ptr<ConstRange> & shim_range)
+  {
+    if (!shim_range)
+      {
+        MeshBase & evil = const_cast<MeshBase &>(mesh);
+        const Range & range = (evil.*range_func)();
+
+        shim_range =
+          std::make_unique<ConstRange>
+            (range.begin(), range.end(), range.grainsize());
+      }
+
+    return *shim_range;
+  }
+}
+
 namespace libMesh
 {
-
-
 
 // ------------------------------------------------------------
 // MeshBase class member functions
@@ -63,7 +89,19 @@ MeshBase::MeshBase (const Parallel::Communicator & comm_in,
   _n_parts       (1),
   _default_mapping_type(LAGRANGE_MAP),
   _default_mapping_data(0),
-  _is_prepared   (false),
+  _preparation (),
+  _element_stored_range (),
+  _const_element_stored_range (),
+  _active_local_element_stored_range (),
+  _const_active_local_element_stored_range (),
+  _local_element_stored_range (),
+  _const_local_element_stored_range (),
+  _node_stored_range (),
+  _const_node_stored_range (),
+  _local_node_stored_range (),
+  _const_local_node_stored_range (),
+  _unpartitioned_node_stored_range (),
+  _const_unpartitioned_node_stored_range (),
   _point_locator (),
   _count_lower_dim_elems_in_point_locator(true),
   _partitioner   (),
@@ -75,12 +113,19 @@ MeshBase::MeshBase (const Parallel::Communicator & comm_in,
   _skip_all_partitioning(libMesh::on_command_line("--skip-partitioning")),
   _skip_renumber_nodes_and_elements(false),
   _skip_find_neighbors(false),
+  _skip_detect_interior_parents(false),
   _allow_remote_element_removal(true),
+  _allow_node_and_elem_unique_id_overlap(false),
+  _is_redistributing(false),
   _spatial_dimension(d),
   _default_ghosting(std::make_unique<GhostPointNeighbors>(*this)),
+  _n_constraint_rows(0),
   _point_locator_close_to_point_tol(0.)
 {
   _elem_dims.insert(d);
+#ifdef LIBMESH_ENABLE_PERIODIC
+  _default_ghosting->use_mesh_periodic_boundaries(true);
+#endif
   _ghosting_functors.push_back(_default_ghosting.get());
   libmesh_assert_less_equal (LIBMESH_DIM, 3);
   libmesh_assert_greater_equal (LIBMESH_DIM, d);
@@ -95,7 +140,21 @@ MeshBase::MeshBase (const MeshBase & other_mesh) :
   _n_parts       (other_mesh._n_parts),
   _default_mapping_type(other_mesh._default_mapping_type),
   _default_mapping_data(other_mesh._default_mapping_data),
-  _is_prepared   (other_mesh._is_prepared),
+  _preparation (other_mesh._preparation),
+  // Clear cached ranges; we can't copy them and it's most efficient
+  // to regenerate them on demand vs in advance
+  _element_stored_range (),
+  _const_element_stored_range (),
+  _active_local_element_stored_range (),
+  _const_active_local_element_stored_range (),
+  _local_element_stored_range (),
+  _const_local_element_stored_range (),
+  _node_stored_range (),
+  _const_node_stored_range (),
+  _local_node_stored_range (),
+  _const_local_node_stored_range (),
+  _unpartitioned_node_stored_range (),
+  _const_unpartitioned_node_stored_range (),
   _point_locator (),
   _count_lower_dim_elems_in_point_locator(other_mesh._count_lower_dim_elems_in_point_locator),
   _partitioner   (),
@@ -110,16 +169,25 @@ MeshBase::MeshBase (const MeshBase & other_mesh) :
   _skip_all_partitioning(other_mesh._skip_all_partitioning),
   _skip_renumber_nodes_and_elements(other_mesh._skip_renumber_nodes_and_elements),
   _skip_find_neighbors(other_mesh._skip_find_neighbors),
+  _skip_detect_interior_parents(other_mesh._skip_detect_interior_parents),
   _allow_remote_element_removal(other_mesh._allow_remote_element_removal),
+  _allow_node_and_elem_unique_id_overlap(other_mesh._allow_node_and_elem_unique_id_overlap),
+  _is_redistributing(false),
   _elem_dims(other_mesh._elem_dims),
   _elem_default_orders(other_mesh._elem_default_orders),
   _supported_nodal_order(other_mesh._supported_nodal_order),
+  _mesh_subdomains(other_mesh._mesh_subdomains),
   _elemset_codes_inverse_map(other_mesh._elemset_codes_inverse_map),
   _all_elemset_ids(other_mesh._all_elemset_ids),
   _spatial_dimension(other_mesh._spatial_dimension),
   _default_ghosting(std::make_unique<GhostPointNeighbors>(*this)),
+  _n_constraint_rows(0),
   _point_locator_close_to_point_tol(other_mesh._point_locator_close_to_point_tol)
 {
+#ifdef LIBMESH_ENABLE_PERIODIC
+  _default_ghosting->use_mesh_periodic_boundaries(true);
+#endif
+
   const GhostingFunctor * const other_default_ghosting = other_mesh._default_ghosting.get();
 
   for (GhostingFunctor * const gf : other_mesh._ghosting_functors)
@@ -154,6 +222,18 @@ MeshBase::MeshBase (const MeshBase & other_mesh) :
   if (other_mesh._partitioner.get())
     _partitioner = other_mesh._partitioner->clone();
 
+#ifdef LIBMESH_ENABLE_PERIODIC
+  // Deep copy of all periodic boundaries
+  if (other_mesh._disjoint_neighbor_boundary_pairs)
+    {
+      _disjoint_neighbor_boundary_pairs = std::make_unique<PeriodicBoundaries>();
+
+      for (const auto & [id, pb] : *other_mesh._disjoint_neighbor_boundary_pairs)
+        if (pb)
+          (*_disjoint_neighbor_boundary_pairs)[id] = pb->clone();
+    }
+#endif
+
   // _elemset_codes stores pointers to entries in _elemset_codes_inverse_map,
   // so it is not possible to simply copy it directly from other_mesh
   for (const auto & [set, code] : _elemset_codes_inverse_map)
@@ -167,10 +247,18 @@ MeshBase& MeshBase::operator= (MeshBase && other_mesh)
   // Move assign as a ParallelObject.
   this->ParallelObject::operator=(other_mesh);
 
+  // We can safely clear stored ranges, rebuilding them on-demand
+  // whenever they're requested later.
+  //
+  // We *might* be able to safely move stored ranges from other_mesh,
+  // but I'm less confident about that and I don't want to try it
+  // without more test coverage.
+  this->clear_stored_ranges();
+
   _n_parts = other_mesh.n_partitions();
   _default_mapping_type = other_mesh.default_mapping_type();
   _default_mapping_data = other_mesh.default_mapping_data();
-  _is_prepared = other_mesh.is_prepared();
+  _preparation = other_mesh._preparation;
   _point_locator = std::move(other_mesh._point_locator);
   _count_lower_dim_elems_in_point_locator = other_mesh.get_count_lower_dim_elems_in_point_locator();
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
@@ -184,11 +272,14 @@ MeshBase& MeshBase::operator= (MeshBase && other_mesh)
   _skip_all_partitioning = other_mesh.skip_partitioning();
   _skip_renumber_nodes_and_elements = !(other_mesh.allow_renumbering());
   _skip_find_neighbors = !(other_mesh.allow_find_neighbors());
+  _skip_detect_interior_parents = !(other_mesh.allow_detect_interior_parents());
   _allow_remote_element_removal = other_mesh.allow_remote_element_removal();
+  _allow_node_and_elem_unique_id_overlap = other_mesh.allow_node_and_elem_unique_id_overlap();
   _block_id_to_name = std::move(other_mesh._block_id_to_name);
   _elem_dims = std::move(other_mesh.elem_dimensions());
   _elem_default_orders = std::move(other_mesh.elem_default_orders());
   _supported_nodal_order = other_mesh.supported_nodal_order();
+  _mesh_subdomains = other_mesh._mesh_subdomains;
   _elemset_codes = std::move(other_mesh._elemset_codes);
   _elemset_codes_inverse_map = std::move(other_mesh._elemset_codes_inverse_map);
   _all_elemset_ids = std::move(other_mesh._all_elemset_ids);
@@ -197,7 +288,22 @@ MeshBase& MeshBase::operator= (MeshBase && other_mesh)
   _elem_integer_default_values = std::move(other_mesh._elem_integer_default_values);
   _node_integer_names = std::move(other_mesh._node_integer_names);
   _node_integer_default_values = std::move(other_mesh._node_integer_default_values);
+  _n_constraint_rows = other_mesh._n_constraint_rows;
   _point_locator_close_to_point_tol = other_mesh.get_point_locator_close_to_point_tol();
+
+#ifdef LIBMESH_ENABLE_PERIODIC
+  // Deep copy of all periodic boundaries:
+  // We must clone each PeriodicBoundaryBase in the source map,
+  // since unique_ptr cannot be copied and we need independent instances
+  if (other_mesh._disjoint_neighbor_boundary_pairs)
+    {
+      _disjoint_neighbor_boundary_pairs = std::make_unique<PeriodicBoundaries>();
+
+      for (const auto & [id, pb] : *other_mesh._disjoint_neighbor_boundary_pairs)
+        if (pb)
+          (*_disjoint_neighbor_boundary_pairs)[id] = pb->clone();
+    }
+#endif
 
   // This relies on our subclasses *not* invalidating pointers when we
   // do their portion of the move assignment later!
@@ -233,7 +339,57 @@ bool MeshBase::operator== (const MeshBase & other_mesh) const
 }
 
 
+void MeshBase::assert_equal_to (const MeshBase & other_mesh,
+                                std::string_view failure_context) const
+{
+#ifndef NDEBUG
+  LOG_SCOPE("assert_equal_to()", "MeshBase");
+
+  std::string_view local_diff = first_difference_from(other_mesh);
+
+  bool diff_found = !local_diff.empty();
+  this->comm().max(diff_found);
+
+  if (diff_found)
+    {
+      // Construct a user-friendly message to throw on pid 0
+      std::set<std::string> unique_diffs;
+      if (!local_diff.empty())
+        unique_diffs.insert(std::string(local_diff));
+      this->comm().set_union(unique_diffs);
+
+      if (!this->processor_id())
+        {
+          std::string error_msg {failure_context};
+          error_msg += "\nMeshes failed asserted equality in at least these aspects:\n";
+          for (auto & diff : unique_diffs)
+            {
+              error_msg += diff;
+              error_msg += '\n';
+            }
+          libmesh_assert_msg(!diff_found, error_msg);
+        }
+
+      // We're not going to throw on other processors because we don't
+      // want to accidentally preempt pid 0's error message.  We're
+      // not even going to exit on other processors because for all we
+      // know user code is going to catch that error and sync up with
+      // us later.
+    }
+#else
+  libmesh_ignore(other_mesh, failure_context);
+#endif // NDEBUG
+}
+
+
 bool MeshBase::locally_equals (const MeshBase & other_mesh) const
+{
+  const std::string_view diff = first_difference_from(other_mesh);
+  return diff.empty();
+}
+
+
+std::string_view MeshBase::first_difference_from(const MeshBase & other_mesh) const
 {
   // Check whether (almost) everything in the base is equal
   //
@@ -241,21 +397,19 @@ bool MeshBase::locally_equals (const MeshBase & other_mesh) const
   // change in a DistributedMesh prepare_for_use(); it's conceptually
   // "mutable".
   //
-  // We use separate if statements instead of logical operators here,
-  // to make it easy to see the failing condition when using a
-  // debugger to figure out why a MeshTools::valid_is_prepared(mesh)
-  // is failing.
-  if (_n_parts != other_mesh._n_parts)
-    return false;
-  if (_default_mapping_type != other_mesh._default_mapping_type)
-    return false;
-  if (_default_mapping_data != other_mesh._default_mapping_data)
-    return false;
-  if (_is_prepared != other_mesh._is_prepared)
-    return false;
-  if (_count_lower_dim_elems_in_point_locator !=
-        other_mesh._count_lower_dim_elems_in_point_locator)
-    return false;
+  // We use separate tests here and return strings for each test,
+  // to make it easy to see the failing condition a
+  // MeshTools::libmesh_valid_is_prepared(mesh) is failing.
+
+#define CHECK_MEMBER(member_name) \
+  if (member_name != other_mesh.member_name) \
+    return #member_name;
+
+  CHECK_MEMBER(_n_parts);
+  CHECK_MEMBER(_default_mapping_type);
+  CHECK_MEMBER(_default_mapping_data);
+  CHECK_MEMBER(_preparation);
+  CHECK_MEMBER(_count_lower_dim_elems_in_point_locator);
 
   // We should either both have our own interior parents or both not;
   // but if we both don't then we can't really assert anything else
@@ -263,48 +417,44 @@ bool MeshBase::locally_equals (const MeshBase & other_mesh) const
   // pointing at two different copies of "the same" interior mesh.
   if ((_interior_mesh == this) !=
       (other_mesh._interior_mesh == &other_mesh))
-    return false;
+    return "_interior_mesh";
 
-  if (_skip_noncritical_partitioning != other_mesh._skip_noncritical_partitioning)
-    return false;
-  if (_skip_all_partitioning != other_mesh._skip_all_partitioning)
-    return false;
-  if (_skip_renumber_nodes_and_elements != other_mesh._skip_renumber_nodes_and_elements)
-    return false;
-  if (_skip_find_neighbors != other_mesh._skip_find_neighbors)
-    return false;
-  if (_allow_remote_element_removal != other_mesh._allow_remote_element_removal)
-    return false;
-  if (_spatial_dimension != other_mesh._spatial_dimension)
-    return false;
-  if (_point_locator_close_to_point_tol != other_mesh._point_locator_close_to_point_tol)
-    return false;
-  if (_block_id_to_name != other_mesh._block_id_to_name)
-    return false;
-  if (_elem_dims != other_mesh._elem_dims)
-    return false;
-  if (_elem_default_orders != other_mesh._elem_default_orders)
-    return false;
-  if (_supported_nodal_order != other_mesh._supported_nodal_order)
-    return false;
-  if (_mesh_subdomains != other_mesh._mesh_subdomains)
-    return false;
-  if (_all_elemset_ids != other_mesh._all_elemset_ids)
-    return false;
-  if (_elem_integer_names != other_mesh._elem_integer_names)
-    return false;
-  if (_elem_integer_default_values != other_mesh._elem_integer_default_values)
-    return false;
-  if (_node_integer_names != other_mesh._node_integer_names)
-    return false;
-  if (_node_integer_default_values != other_mesh._node_integer_default_values)
-    return false;
-  if (bool(_default_ghosting) != bool(other_mesh._default_ghosting))
-    return false;
-  if (bool(_partitioner) != bool(other_mesh._partitioner))
-    return false;
+  CHECK_MEMBER(_skip_noncritical_partitioning);
+  CHECK_MEMBER(_skip_all_partitioning);
+  CHECK_MEMBER(_skip_renumber_nodes_and_elements);
+  CHECK_MEMBER(_skip_find_neighbors);
+  CHECK_MEMBER(_skip_detect_interior_parents);
+  CHECK_MEMBER(_allow_remote_element_removal);
+  CHECK_MEMBER(_allow_node_and_elem_unique_id_overlap);
+  CHECK_MEMBER(_spatial_dimension);
+  CHECK_MEMBER(_n_constraint_rows);
+  CHECK_MEMBER(_point_locator_close_to_point_tol);
+  CHECK_MEMBER(_block_id_to_name);
+  CHECK_MEMBER(_elem_dims);
+  CHECK_MEMBER(_elem_default_orders);
+  CHECK_MEMBER(_supported_nodal_order);
+  CHECK_MEMBER(_mesh_subdomains);
+  CHECK_MEMBER(_all_elemset_ids);
+  CHECK_MEMBER(_elem_integer_names);
+  CHECK_MEMBER(_elem_integer_default_values);
+  CHECK_MEMBER(_node_integer_names);
+  CHECK_MEMBER(_node_integer_default_values);
+
+  if (static_cast<bool>(_default_ghosting) != static_cast<bool>(other_mesh._default_ghosting))
+    return "_default_ghosting";
+  if (static_cast<bool>(_partitioner) != static_cast<bool>(other_mesh._partitioner))
+    return "_partitioner";
   if (*boundary_info != *other_mesh.boundary_info)
-    return false;
+    return "boundary_info";
+
+  // First check whether the "existence" of the two pointers differs (one present, one absent)
+  if (static_cast<bool>(_disjoint_neighbor_boundary_pairs) !=
+      static_cast<bool>(other_mesh._disjoint_neighbor_boundary_pairs))
+    return "_disjoint_neighbor_boundary_pairs existence";
+  // If both exist, compare the contents (Weak Test: just compare sizes like `_ghosting_functors`)
+  if (_disjoint_neighbor_boundary_pairs &&
+      (_disjoint_neighbor_boundary_pairs->size() != other_mesh._disjoint_neighbor_boundary_pairs->size()))
+    return "_disjoint_neighbor_boundary_pairs size";
 
   const constraint_rows_type & other_rows =
     other_mesh.get_constraint_rows();
@@ -313,15 +463,15 @@ bool MeshBase::locally_equals (const MeshBase & other_mesh) const
       const dof_id_type node_id = node->id();
       const Node * other_node = other_mesh.query_node_ptr(node_id);
       if (!other_node)
-        return false;
+        return "_constraint_rows node presence";
 
       auto it = other_rows.find(other_node);
       if (it == other_rows.end())
-        return false;
+        return "_constraint_rows row presence";
 
       const auto & other_row = it->second;
       if (row.size() != other_row.size())
-        return false;
+        return "_constraint_rows row size";
 
       for (auto i : index_range(row))
         {
@@ -334,14 +484,14 @@ bool MeshBase::locally_equals (const MeshBase & other_mesh) const
               elem_pair.second !=
               other_elem_pair.second ||
               coef != other_coef)
-            return false;
+            return "_constraint_rows row entry";
         }
     }
 
   for (const auto & [elemset_code, elemset_ptr] : this->_elemset_codes)
     if (const auto it = other_mesh._elemset_codes.find(elemset_code);
         it == other_mesh._elemset_codes.end() || *elemset_ptr != *it->second)
-      return false;
+      return "_elemset_codes";
 
   // FIXME: we have no good way to compare ghosting functors, since
   // they're in a vector of pointers, and we have no way *at all*
@@ -350,13 +500,13 @@ bool MeshBase::locally_equals (const MeshBase & other_mesh) const
   // we have the same number, is all.
   if (_ghosting_functors.size() !=
       other_mesh._ghosting_functors.size())
-    return false;
+    return "_ghosting_functors size";
 
   // Same deal for partitioners.  We tested that we both have one or
   // both don't, but are they equivalent?  Let's guess "yes".
 
   // Now let the subclasses decide whether everything else is equal
-  return this->subclass_locally_equals(other_mesh);
+  return this->subclass_first_difference_from(other_mesh);
 }
 
 
@@ -489,14 +639,16 @@ void MeshBase::change_elemset_code(dof_id_type old_code, dof_id_type new_code)
   unsigned int elemset_index = this->get_elem_integer_index("elemset_code");
 
   // Loop over all elems and update code
-  for (auto & elem : this->element_ptr_range())
-    {
-      dof_id_type elemset_code =
-        elem->get_extra_integer(elemset_index);
+  Threads::parallel_for_each
+    (this->element_stored_range(),
+     [elemset_index, old_code, new_code](Elem * elem)
+     {
+       dof_id_type elemset_code =
+         elem->get_extra_integer(elemset_index);
 
-      if (elemset_code == old_code)
-        elem->set_extra_integer(elemset_index, new_code);
-    }
+       if (elemset_code == old_code)
+         elem->set_extra_integer(elemset_index, new_code);
+     });
 }
 
 void MeshBase::change_elemset_id(elemset_id_type old_id, elemset_id_type new_id)
@@ -538,11 +690,6 @@ void MeshBase::change_elemset_id(elemset_id_type old_id, elemset_id_type new_id)
   // Update _all_elemset_ids
   _all_elemset_ids.erase(old_id);
   _all_elemset_ids.insert(new_id);
-}
-
-unsigned int MeshBase::spatial_dimension () const
-{
-  return cast_int<unsigned int>(_spatial_dimension);
 }
 
 
@@ -751,6 +898,8 @@ void MeshBase::remove_orphaned_nodes ()
   for (const auto & node : this->node_ptr_range())
     if (!connected_nodes.count(node))
       this->delete_node(node);
+
+  _preparation.has_removed_orphaned_nodes = true;
 }
 
 
@@ -791,18 +940,39 @@ void MeshBase::prepare_for_use (const bool skip_renumber_nodes_and_elements)
 
 
 
+
 void MeshBase::prepare_for_use ()
 {
-  LOG_SCOPE("prepare_for_use()", "MeshBase");
+  // Mark everything as unprepared, except for those things we've been
+  // told we don't need to prepare, for backwards compatibility
+  this->clear_point_locator();
+  this->clear_stored_ranges();
+  _preparation = false;
+  _preparation.has_neighbor_ptrs = _skip_find_neighbors;
+  _preparation.has_removed_remote_elements = !_allow_remote_element_removal;
+
+  this->complete_preparation();
+}
+
+
+void MeshBase::complete_preparation()
+{
+  LOG_SCOPE("complete_preparation()", "MeshBase");
 
   parallel_object_only();
 
   libmesh_assert(this->comm().verify(this->is_serial()));
 
+  _preparation.libmesh_assert_consistent(this->comm());
+
+#ifdef DEBUG
   // If we don't go into this method with valid constraint rows, we're
   // only going to be able to make that worse.
-#ifdef DEBUG
   MeshTools::libmesh_assert_valid_constraint_rows(*this);
+
+  // If this mesh thinks it's already  partially prepared, then in
+  // optimized builds we'll trust it, but in debug builds we'll check.
+  const bool was_partly_prepared = (_preparation == Preparation());
 #endif
 
   // A distributed mesh may have processors with no elements (or
@@ -828,15 +998,21 @@ void MeshBase::prepare_for_use ()
   // using, but our partitioner might need that consistency and/or
   // might be confused by orphaned nodes.
   if (!_skip_renumber_nodes_and_elements)
-    this->renumber_nodes_and_elements();
+    {
+      if (!_preparation.has_removed_orphaned_nodes ||
+          !_preparation.has_synched_id_counts)
+        this->renumber_nodes_and_elements();
+    }
   else
     {
-      this->remove_orphaned_nodes();
-      this->update_parallel_id_counts();
+      if (!_preparation.has_removed_orphaned_nodes)
+        this->remove_orphaned_nodes();
+      if (!_preparation.has_synched_id_counts)
+        this->update_parallel_id_counts();
     }
 
   // Let all the elements find their neighbors
-  if (!_skip_find_neighbors)
+  if (!_skip_find_neighbors && !_preparation.has_neighbor_ptrs)
     this->find_neighbors();
 
   // The user may have set boundary conditions.  We require that the
@@ -849,11 +1025,29 @@ void MeshBase::prepare_for_use ()
 
   // Search the mesh for all the dimensions of the elements
   // and cache them.
-  this->cache_elem_data();
+  if (!_preparation.has_cached_elem_data)
+    this->cache_elem_data();
+
+  // libMesh expects every processor to know about every subdomain
+  // name, but distributed mesh generators may only have set names for
+  // the part of the mesh they know about, so make sure the map is
+  // consistent everywhere.
+  if (!_preparation.has_synched_subdomain_name_map)
+    this->sync_subdomain_name_map();
 
   // Search the mesh for elements that have a neighboring element
   // of dim+1 and set that element as the interior parent
-  this->detect_interior_parents();
+  if (!_preparation.has_interior_parent_ptrs)
+    {
+      if (!_skip_detect_interior_parents)
+        this->detect_interior_parents();
+      else
+        {
+          // We must set the flag that says "interior parent pointers have been set up"
+          // even though we skip detect_interior_parents().
+          _preparation.has_interior_parent_ptrs = true;
+        }
+    }
 
   // Fix up node unique ids in case mesh generation code didn't take
   // exceptional care to do so.
@@ -865,41 +1059,55 @@ void MeshBase::prepare_for_use ()
   MeshTools::libmesh_assert_valid_unique_ids(*this);
 #endif
 
-  // Reset our PointLocator.  Any old locator is invalidated any time
-  // the elements in the underlying elements in the mesh have changed,
-  // so we clear it here.
-  this->clear_point_locator();
-
   // Allow our GhostingFunctor objects to reinit if necessary.
   // Do this before partitioning and redistributing, and before
   // deleting remote elements.
-  this->reinit_ghosting_functors();
+  if (!_preparation.has_reinit_ghosting_functors)
+    this->reinit_ghosting_functors();
 
   // Partition the mesh unless *all* partitioning is to be skipped.
   // If only noncritical partitioning is to be skipped, the
   // partition() call will still check for orphaned nodes.
-  if (!skip_partitioning())
+  if (!skip_partitioning() && !_preparation.is_partitioned)
     this->partition();
+  else if (!this->n_unpartitioned_elem() &&
+           !this->n_unpartitioned_nodes())
+    _preparation.is_partitioned = true;
 
   // If we're using DistributedMesh, we'll probably want it
   // parallelized.
-  if (this->_allow_remote_element_removal)
+  if (this->_allow_remote_element_removal &&
+      !_preparation.has_removed_remote_elements)
     this->delete_remote_elements();
+  else
+    _preparation.has_removed_remote_elements = true;
 
   // Much of our boundary info may have been for now-remote parts of the mesh,
   // in which case we don't want to keep local copies of data meant to be
   // local. On the other hand we may have deleted, or the user may have added in
   // a distributed fashion, boundary data that is meant to be global. So we
   // handle both of those scenarios here
-  this->get_boundary_info().regenerate_id_sets();
+  if (!_preparation.has_boundary_id_sets)
+    this->get_boundary_info().regenerate_id_sets();
 
   if (!_skip_renumber_nodes_and_elements)
     this->renumber_nodes_and_elements();
 
-  // The mesh is now prepared for use.
-  _is_prepared = true;
+  // The mesh is now prepared for use, with the possible exception of
+  // partitioning that was supposed to be skipped, and it should know
+  // it.
+#ifndef NDEBUG
+  Preparation completed_preparation = _preparation;
+  if (skip_partitioning())
+    completed_preparation.is_partitioned = true;
+  libmesh_assert(completed_preparation);
+#endif
 
 #ifdef DEBUG
+  // The if() here avoids both unnecessary work *and* stack overflow
+  if (was_partly_prepared)
+    MeshTools::libmesh_assert_valid_is_prepared(*this);
+
   MeshTools::libmesh_assert_valid_boundary_ids(*this);
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
   MeshTools::libmesh_assert_valid_unique_ids(*this);
@@ -915,6 +1123,8 @@ MeshBase::reinit_ghosting_functors()
       libmesh_assert(gf);
       gf->mesh_reinit();
     }
+
+  _preparation.has_reinit_ghosting_functors = true;
 }
 
 void MeshBase::clear ()
@@ -922,8 +1132,8 @@ void MeshBase::clear ()
   // Reset the number of partitions
   _n_parts = 1;
 
-  // Reset the _is_prepared flag
-  _is_prepared = false;
+  // Reset the preparation flags
+  _preparation = false;
 
   // Clear boundary information
   if (boundary_info)
@@ -938,11 +1148,26 @@ void MeshBase::clear ()
   _elemset_codes_inverse_map.clear();
 
   _constraint_rows.clear();
+  _n_constraint_rows = 0;
 
   // Clear our point locator.
   this->clear_point_locator();
+  this->clear_stored_ranges();
 }
 
+
+bool MeshBase::is_prepared() const
+{
+  return static_cast<bool>(_preparation);
+}
+
+
+void MeshBase::unset_is_prepared()
+{
+  _preparation = false;
+  this->clear_point_locator();
+  this->clear_stored_ranges();
+}
 
 
 void MeshBase::add_ghosting_functor(GhostingFunctor & ghosting_functor)
@@ -999,10 +1224,26 @@ void MeshBase::subdomain_ids (std::set<subdomain_id_type> & ids, const bool glob
   if (global)
     parallel_object_only();
 
-  ids.clear();
+  struct SBDInserter {
+    std::set<subdomain_id_type> my_ids;
 
-  for (const auto & elem : this->active_local_element_ptr_range())
-    ids.insert(elem->subdomain_id());
+    SBDInserter () {}
+    SBDInserter (SBDInserter &, Threads::split) {}
+
+    void operator()(const ConstElemRange & range) {
+      for (const Elem * elem : range)
+        my_ids.insert(elem->subdomain_id());
+    }
+
+    void join(SBDInserter & other) {
+      my_ids.merge(other.my_ids);
+    }
+  };
+
+  SBDInserter inserter;
+  Threads::parallel_reduce(this->active_local_element_stored_range(), inserter);
+
+  ids.swap(inserter.my_ids);
 
   if (global)
     {
@@ -1027,6 +1268,33 @@ void MeshBase::redistribute()
   for (auto & gf : as_range(this->ghosting_functors_begin(),
                             this->ghosting_functors_end()))
     gf->redistribute();
+}
+
+
+
+void MeshBase::update_post_partitioning()
+{
+  // Any range over local objects is obsolete if our partitioner
+  // changed the definition of "local".
+  _active_local_element_stored_range.reset();
+  _const_active_local_element_stored_range.reset();
+  _local_element_stored_range.reset();
+  _const_local_element_stored_range.reset();
+  _local_node_stored_range.reset();
+  _const_local_node_stored_range.reset();
+  _unpartitioned_node_stored_range.reset();
+  _const_unpartitioned_node_stored_range.reset();
+
+  // A range over all elements or nodes might still be fine here, but
+  // not if there's a possibility that we've remoted or gathered
+  // previously-remote objects.
+  if (!this->is_replicated())
+    {
+      _element_stored_range.reset();
+      _const_element_stored_range.reset();
+      _node_stored_range.reset();
+      _const_node_stored_range.reset();
+    }
 }
 
 
@@ -1129,7 +1397,10 @@ std::string MeshBase::get_info(const unsigned int verbosity /* = 0 */, const boo
                 --_elem_dims.end(), // --end() is valid if the set is non-empty
                 std::ostream_iterator<unsigned int>(oss, ", "));
       oss << cast_int<unsigned int>(*_elem_dims.rbegin());
-      oss << "}\n";
+      oss << "}";
+      if (!this->preparation().has_cached_elem_data)
+        oss << " (may be out of date)";
+      oss << '\n';
     }
 
   if (!_elem_default_orders.empty())
@@ -1141,12 +1412,23 @@ std::string MeshBase::get_info(const unsigned int verbosity /* = 0 */, const boo
                      [](Order o)
                        { return Utility::enum_to_string<Order>(o); });
       oss << Utility::enum_to_string<Order>(*_elem_default_orders.rbegin());
-      oss << "}\n";
+      oss << "}";
+      if (!this->preparation().has_cached_elem_data)
+        oss << " (may be out of date)";
+      oss << '\n';
     }
 
-  oss << "  supported_nodal_order()=" << this->supported_nodal_order()                        << '\n'
-      << "  spatial_dimension()="     << this->spatial_dimension()                            << '\n'
-      << "  n_nodes()="               << this->n_nodes()                                      << '\n'
+  oss << "  supported_nodal_order()=" << this->_supported_nodal_order;
+  if (!this->preparation().has_cached_elem_data)
+    oss << " (may be out of date)";
+  oss << '\n';
+
+  oss << "  spatial_dimension()=" << int(this->_spatial_dimension);
+  if (!this->preparation().has_cached_elem_data)
+    oss << " (may be out of date)";
+  oss << '\n';
+
+  oss << "  n_nodes()="               << this->n_nodes()                                      << '\n'
       << "    n_local_nodes()="       << this->n_local_nodes()                                << '\n'
       << "  n_elem()="                << this->n_elem()                                       << '\n'
       << "    n_local_elem()="        << this->n_local_elem()                                 << '\n';
@@ -1640,6 +1922,8 @@ void MeshBase::partition (const unsigned int n_parts)
       // Make sure any other locally cached data is correct
       this->update_post_partitioning();
     }
+
+  _preparation.is_partitioned = true;
 }
 
 void MeshBase::all_second_order (const bool full_ordered)
@@ -1725,11 +2009,21 @@ bool MeshBase::get_count_lower_dim_elems_in_point_locator() const
 }
 
 
-
+#ifdef LIBMESH_ENABLE_DEPRECATED
 std::string & MeshBase::subdomain_name(subdomain_id_type id)
 {
+  // Use set_subdomain_name() instead
+  libmesh_deprecated();
+
+  // We'd like to do this so our preparation isn't invalidated by a
+  // write, but for all we know the user is just reading from a
+  // non-const mesh!
+  // this->unset_has_synched_subdomain_name_map();
+
   return _block_id_to_name[id];
 }
+#endif // LIBMESH_ENABLE_DEPRECATED
+
 
 const std::string & MeshBase::subdomain_name(subdomain_id_type id) const
 {
@@ -1743,7 +2037,16 @@ const std::string & MeshBase::subdomain_name(subdomain_id_type id) const
     return iter->second;
 }
 
-
+void MeshBase::set_subdomain_name(const subdomain_id_type id,
+                                  const std::string & name,
+                                  const bool synchronous)
+{
+  if (synchronous)
+    parallel_object_only();
+  else
+    this->unset_has_synched_subdomain_name_map();
+  _block_id_to_name[id] =  name;
+}
 
 
 subdomain_id_type MeshBase::get_id_by_name(std::string_view name) const
@@ -1757,6 +2060,268 @@ subdomain_id_type MeshBase::get_id_by_name(std::string_view name) const
   // with the requested name, so return Elem::invalid_subdomain_id.
   return Elem::invalid_subdomain_id;
 }
+
+
+const ElemRange & MeshBase::element_stored_range()
+{
+  if (!_element_stored_range)
+    {
+      // Assigning to our cache may not be safe within threads
+      libmesh_assert(!Threads::in_threads);
+
+      _element_stored_range =
+        std::make_unique<ElemRange>(this->elements_begin(),
+                                    this->elements_end());
+    }
+  else
+#ifdef DEBUG
+    libmesh_assert(*_element_stored_range ==
+                   ElemRange(this->elements_begin(),
+                             this->elements_end()));
+#else
+    libmesh_assert_equal_to
+      (cast_int<std::ptrdiff_t>(_element_stored_range->size()),
+       std::distance(this->elements_begin(), this->elements_end()));
+#endif
+
+  return *_element_stored_range;
+}
+
+
+const ConstElemRange & MeshBase::element_stored_range() const
+{
+  return const_shim(*this, &MeshBase::element_stored_range,
+                    _const_element_stored_range);
+}
+
+
+const ConstElemRange & MeshBase::const_element_stored_range() const
+{
+  return const_shim(*this, &MeshBase::element_stored_range,
+                    _const_element_stored_range);
+}
+
+
+const ElemRange & MeshBase::active_local_element_stored_range()
+{
+  if (!_active_local_element_stored_range)
+    {
+      // Assigning to our cache may not be safe within threads
+      libmesh_assert(!Threads::in_threads);
+
+      _active_local_element_stored_range =
+        std::make_unique<ElemRange>(this->active_local_elements_begin(),
+                                    this->active_local_elements_end());
+    }
+  else
+#ifdef DEBUG
+    libmesh_assert(*_active_local_element_stored_range ==
+                   ElemRange(this->active_local_elements_begin(),
+                             this->active_local_elements_end()));
+#else
+    libmesh_assert_equal_to
+      (cast_int<std::ptrdiff_t>(_active_local_element_stored_range->size()),
+       std::distance(this->active_local_elements_begin(),
+                     this->active_local_elements_end()));
+#endif
+
+  return *_active_local_element_stored_range;
+}
+
+
+const ConstElemRange & MeshBase::active_local_element_stored_range() const
+{
+  return const_shim(*this, &MeshBase::active_local_element_stored_range,
+                    _const_active_local_element_stored_range);
+}
+
+
+const ConstElemRange & MeshBase::const_active_local_element_stored_range() const
+{
+  return const_shim(*this, &MeshBase::active_local_element_stored_range,
+                    _const_active_local_element_stored_range);
+}
+
+
+const ElemRange & MeshBase::local_element_stored_range()
+{
+  if (!_local_element_stored_range)
+    {
+      // Assigning to our cache may not be safe within threads
+      libmesh_assert(!Threads::in_threads);
+
+      _local_element_stored_range =
+        std::make_unique<ElemRange>(this->local_elements_begin(),
+                                    this->local_elements_end());
+    }
+  else
+#ifdef DEBUG
+    libmesh_assert(*_local_element_stored_range ==
+                   ElemRange(this->local_elements_begin(),
+                             this->local_elements_end()));
+#else
+    libmesh_assert_equal_to
+      (cast_int<std::ptrdiff_t>(_local_element_stored_range->size()),
+       std::distance(this->local_elements_begin(),
+                     this->local_elements_end()));
+#endif
+
+  return *_local_element_stored_range;
+}
+
+
+const ConstElemRange & MeshBase::local_element_stored_range() const
+{
+  return const_shim(*this, &MeshBase::local_element_stored_range,
+                    _const_local_element_stored_range);
+}
+
+
+const ConstElemRange & MeshBase::const_local_element_stored_range() const
+{
+  return const_shim(*this, &MeshBase::local_element_stored_range,
+                    _const_local_element_stored_range);
+}
+
+
+const NodeRange & MeshBase::node_stored_range()
+{
+  if (!_node_stored_range)
+    {
+      // Assigning to our cache may not be safe within threads
+      libmesh_assert(!Threads::in_threads);
+
+      _node_stored_range =
+        std::make_unique<NodeRange>(this->nodes_begin(),
+                                    this->nodes_end());
+    }
+  else
+#ifdef DEBUG
+    libmesh_assert(*_node_stored_range ==
+                   NodeRange(this->nodes_begin(),
+                             this->nodes_end()));
+#else
+    libmesh_assert_equal_to
+      (cast_int<std::ptrdiff_t>(_node_stored_range->size()),
+       std::distance(this->nodes_begin(), this->nodes_end()));
+#endif
+
+  return *_node_stored_range;
+}
+
+
+const ConstNodeRange & MeshBase::node_stored_range() const
+{
+  return const_shim(*this, &MeshBase::node_stored_range,
+                    _const_node_stored_range);
+}
+
+
+const ConstNodeRange & MeshBase::const_node_stored_range() const
+{
+  return const_shim(*this, &MeshBase::node_stored_range,
+                    _const_node_stored_range);
+}
+
+
+const NodeRange & MeshBase::local_node_stored_range()
+{
+  if (!_local_node_stored_range)
+    {
+      // Assigning to our cache may not be safe within threads
+      libmesh_assert(!Threads::in_threads);
+
+      _local_node_stored_range =
+        std::make_unique<NodeRange>(this->local_nodes_begin(),
+                                    this->local_nodes_end());
+    }
+  else
+#ifdef DEBUG
+    libmesh_assert(*_local_node_stored_range ==
+                   NodeRange(this->local_nodes_begin(),
+                             this->local_nodes_end()));
+#else
+    libmesh_assert_equal_to
+      (cast_int<std::ptrdiff_t>(_local_node_stored_range->size()),
+       std::distance(this->local_nodes_begin(),
+                     this->local_nodes_end()));
+#endif
+
+  return *_local_node_stored_range;
+}
+
+
+const ConstNodeRange & MeshBase::local_node_stored_range() const
+{
+  return const_shim(*this, &MeshBase::local_node_stored_range,
+                    _const_local_node_stored_range);
+}
+
+
+const ConstNodeRange & MeshBase::const_local_node_stored_range() const
+{
+  return const_shim(*this, &MeshBase::local_node_stored_range,
+                    _const_local_node_stored_range);
+}
+
+
+const NodeRange & MeshBase::unpartitioned_node_stored_range()
+{
+  if (!_unpartitioned_node_stored_range)
+    {
+      // Assigning to our cache may not be safe within threads
+      libmesh_assert(!Threads::in_threads);
+
+      _unpartitioned_node_stored_range =
+        std::make_unique<NodeRange>(this->pid_nodes_begin(DofObject::invalid_processor_id),
+                                    this->pid_nodes_end(DofObject::invalid_processor_id));
+    }
+  else
+#ifdef DEBUG
+    libmesh_assert(*_unpartitioned_node_stored_range ==
+                   NodeRange(this->pid_nodes_begin(DofObject::invalid_processor_id),
+                             this->pid_nodes_end(DofObject::invalid_processor_id)));
+#else
+    libmesh_assert_equal_to
+      (cast_int<std::ptrdiff_t>(_unpartitioned_node_stored_range->size()),
+       std::distance(this->pid_nodes_begin(DofObject::invalid_processor_id),
+                     this->pid_nodes_end(DofObject::invalid_processor_id)));
+#endif
+
+  return *_unpartitioned_node_stored_range;
+}
+
+
+const ConstNodeRange & MeshBase::unpartitioned_node_stored_range() const
+{
+  return const_shim(*this, &MeshBase::unpartitioned_node_stored_range,
+                    _const_unpartitioned_node_stored_range);
+}
+
+
+const ConstNodeRange & MeshBase::const_unpartitioned_node_stored_range() const
+{
+  return const_shim(*this, &MeshBase::unpartitioned_node_stored_range,
+                    _const_unpartitioned_node_stored_range);
+}
+
+
+void MeshBase::clear_stored_ranges()
+{
+  _element_stored_range.reset();
+  _const_element_stored_range.reset();
+  _active_local_element_stored_range.reset();
+  _const_active_local_element_stored_range.reset();
+  _local_element_stored_range.reset();
+  _const_local_element_stored_range.reset();
+  _node_stored_range.reset();
+  _const_node_stored_range.reset();
+  _local_node_stored_range.reset();
+  _const_local_node_stored_range.reset();
+  _unpartitioned_node_stored_range.reset();
+  _const_unpartitioned_node_stored_range.reset();
+}
+
 
 #ifdef LIBMESH_ENABLE_DEPRECATED
 void MeshBase::cache_elem_dims()
@@ -1788,16 +2353,6 @@ void MeshBase::cache_elem_data()
       static_cast<Order>
         (std::min(static_cast<int>(_supported_nodal_order),
                   static_cast<int>(elem->supported_nodal_order())));
-  }
-
-  if (!this->is_serial())
-  {
-    // Some different dimension/order/subdomain elements may only live
-    // on other processors
-    this->comm().set_union(_elem_dims);
-    this->comm().set_union(_elem_default_orders);
-    this->comm().min(_supported_nodal_order);
-    this->comm().set_union(_mesh_subdomains);
   }
 
   // If the largest element dimension found is larger than the current
@@ -1843,17 +2398,109 @@ void MeshBase::cache_elem_data()
 #endif
         }
     }
+
+  if (!this->is_serial())
+    {
+      // Some different dimension/order/subdomain elements may only
+      // live on other processors
+      this->comm().set_union(_elem_dims);
+      this->comm().set_union(_elem_default_orders);
+      this->comm().min(_supported_nodal_order);
+      this->comm().set_union(_mesh_subdomains);
+      this->comm().max(_spatial_dimension);
+    }
+
+  _preparation.has_cached_elem_data = true;
 }
+
+
+void MeshBase::sync_subdomain_name_map()
+{
+  // This requires every processor
+  parallel_object_only();
+
+  this->comm().set_union(_block_id_to_name);
+
+  _preparation.has_synched_subdomain_name_map = true;
+}
+
 
 void MeshBase::detect_interior_parents()
 {
+  LOG_SCOPE("detect_interior_parents()", "MeshBase");
+
   // This requires an inspection on every processor
   parallel_object_only();
 
-  // Check if the mesh contains mixed dimensions. If so, then we may
-  // have interior parents to set.  Otherwise return.
-  if (this->elem_dimensions().size() == 1)
-    return;
+  // This requires up-to-date mesh dimensions, but if we don't have
+  // them cached then we can't update them without changing the mesh
+  // in unexpected ways that interfere with our tests of
+  // partially-prepared meshes in MeshTools::*valid_is_prepared
+  std::set<unsigned char> elem_dims_copy;
+  if (_preparation.has_cached_elem_data)
+    elem_dims_copy = this->elem_dimensions();
+  else
+    {
+      for (const auto & elem : this->active_element_ptr_range())
+        elem_dims_copy.insert(cast_int<unsigned char>(elem->dim()));
+      if (!this->is_serial())
+        this->comm().set_union(elem_dims_copy);
+    }
+
+  // Early return if the mesh is empty or has elements of a single spatial dimension.
+  if (elem_dims_copy.size() <= 1)
+    {
+      _preparation.has_interior_parent_ptrs = true;
+      return;
+    }
+
+  // Convenient elem_dimensions iterators
+  const auto dim_start = elem_dims_copy.begin();
+  const auto dim_end = elem_dims_copy.end();
+
+  // In this function we find only +1 dimensional interior parents,
+  // (so, for a given element el, the interior parent p must satisfy p.dim() == el.dim() + 1).
+  // Therefore, we can avoid checking the existence of interior parents
+  // for all those elements el such there there is no p with p.dim() == el.dim() + 1.
+  // We store whether to skip any given dimension in the construction of interior parents
+  // inside the vector in dimensions_to_skip_for_interior_parents.
+  std::vector<bool> skip_dimension_for_interior_parents(/*count=*/LIBMESH_DIM+1, /*value=*/false);
+  skip_dimension_for_interior_parents.back() = true;
+
+  // Moreover, in the following, we will build a node-to-elem map.
+  // It is among the elems of this map that we will look for interior parents.
+  // Therefore, we can skip all elems p such that there is no el with el.dim() == p.dim() - 1.
+  // We store whether to skip any given dimension in the construction of the node-to-elem map
+  // in the vector skip_dimensions_for_node_to_el_map.
+  std::vector<bool> skip_dimensions_for_node_to_el_map(/*count=*/LIBMESH_DIM+1, /*value=*/false);
+  skip_dimensions_for_node_to_el_map[*dim_start] = true;
+
+  // We also create a flag to know if all dimensions should be skipped,
+  // and if we should therefore return early.
+  bool skip_all_dimensions = true;
+
+  // Fill dimensions_to_skip_for_interior_parents and dimensions_to_skip_for_node_to_el_map.
+  for (auto [it, next] = std::make_tuple(dim_start, std::next(dim_start));
+       next != dim_end; ++it, ++next)
+    {
+      if (*it + 1 != *next) // if sequential dimensions differ by exactly 1
+        {
+          skip_dimension_for_interior_parents[*it] = true;
+          skip_dimensions_for_node_to_el_map[*next] = true;
+        }
+      else if (!skip_dimension_for_interior_parents[*it])
+        skip_all_dimensions = false;
+    }
+
+  // There is nothing to do if all dimensions should be
+  // skipped. Before returning, we must also set the flag that says
+  // "interior parent pointers have been set up" even though we
+  // determined there was no work to be done.
+  if (skip_all_dimensions)
+    {
+      _preparation.has_interior_parent_ptrs = true;
+      return;
+    }
 
   // Do we have interior parent pointers going to a different mesh?
   // If so then we'll still check to make sure that's the only place
@@ -1865,6 +2512,10 @@ void MeshBase::detect_interior_parents()
 
   for (const auto & elem : this->element_ptr_range())
     {
+      // Ignore element if it cannot be interior parent of any other elem.
+      if (skip_dimensions_for_node_to_el_map[elem->dim()])
+        continue;
+
       // Populating the node_to_elem map, same as MeshTools::build_nodes_to_elem_map
       for (auto n : make_range(elem->n_vertices()))
         {
@@ -1877,43 +2528,50 @@ void MeshBase::detect_interior_parents()
   // Automatically set interior parents
   for (const auto & element : this->element_ptr_range())
     {
-      // Ignore an 3D element or an element that already has an interior parent
-      if (element->dim()>=LIBMESH_DIM || element->interior_parent())
+      // Ignore elements with dimensions to skip
+      // or elements that already have an interior parent.
+      if (skip_dimension_for_interior_parents[element->dim()] || element->interior_parent())
         continue;
 
-      // Start by generating a SET of elements that are dim+1 to the current
-      // element at each vertex of the current element, thus ignoring interior nodes.
-      // If one of the SET of elements is empty, then we will not have an interior parent
-      // since an interior parent must be connected to all vertices of the current element
+      // Start by generating sets of dim+1 dimensional elements that
+      // touch each vertex of the current element.  If we encounter a
+      // vertex not connected to _any_ dim+1 dimensional elements,
+      // then we can exit the loop without checking the remaining
+      // vertices since an interior parent (if it exists) will be
+      // connected to all vertices of the current element.
       std::vector<std::set<dof_id_type>> neighbors( element->n_vertices() );
 
-      bool found_interior_parents = false;
+      bool found_interior_parents = true;
 
       for (auto n : make_range(element->n_vertices()))
         {
-          std::vector<dof_id_type> & element_ids = node_to_elem[element->node_id(n)];
-          for (const auto & eid : element_ids)
-            if (this->elem_ref(eid).dim() == element->dim()+1)
-              neighbors[n].insert(eid);
+          auto it = node_to_elem.find(element->node_id(n));
 
-          if (neighbors[n].size()>0)
+          // Check at first that this node is not isolated.
+          if (it == node_to_elem.end())
             {
-              found_interior_parents = true;
-            }
-          else
-            {
-              // We have found an empty set, no reason to continue
-              // Ensure we set this flag to false before the break since it could have
-              // been set to true for previous vertex
               found_interior_parents = false;
-              break;
+              break; // out of n-loop
+            }
+
+          for (const auto & vertex_neighbor_id : it->second)
+            if (this->elem_ref(vertex_neighbor_id).dim() == element->dim()+1)
+              neighbors[n].insert(vertex_neighbor_id);
+
+          if (neighbors[n].empty())
+            {
+              // We have found an empty set for one vertex, no reason
+              // to continue.
+              found_interior_parents = false;
+              break; // out of n-loop
             }
         }
 
-      // If we have successfully generated a set of elements for each vertex, we will compare
-      // the set for vertex 0 will the sets for the vertices until we find a id that exists in
-      // all sets.  If found, this is our an interior parent id.  The interior parent id found
-      // will be the lowest element id if there is potential for multiple interior parents.
+      // If we have generated a non-empty set of elements for each
+      // vertex, we will now look for a vertex_neighbor_id that
+      // appears in _all_ of those sets.  If found, this is our interior
+      // parent id.  If multiple such common ids are found, we will
+      // take the lowest such id to be the interior parent id.
       if (found_interior_parents)
         {
           std::set<dof_id_type> & neighbors_0 = neighbors[0];
@@ -1949,7 +2607,123 @@ void MeshBase::detect_interior_parents()
               ("interior_parent() values in multiple meshes are unsupported.");
         }
     }
+
+  // This flag doesn't necessarily mean any Elems actually have
+  // interior parent pointers, just that we did all the work to
+  // determine whether or not they do.
+  _preparation.has_interior_parent_ptrs = true;
 }
+
+
+
+#ifdef LIBMESH_ENABLE_PERIODIC
+  /**
+   * Register a pair of boundaries as disjoint neighbor boundary pairs.
+   */
+  void MeshBase::add_disjoint_neighbor_boundary_pairs(const boundary_id_type b1,
+                                             const boundary_id_type b2,
+                                             const RealVectorValue & translation)
+    {
+      // Lazily allocate the container the first time it’s needed
+      if (!_disjoint_neighbor_boundary_pairs)
+        _disjoint_neighbor_boundary_pairs = std::make_unique<PeriodicBoundaries>();
+
+      PeriodicBoundaries & db = *_disjoint_neighbor_boundary_pairs;
+
+      // Create forward and inverse boundary mappings
+      PeriodicBoundary forward(translation);
+      PeriodicBoundary inverse(translation * -1.0);
+
+      forward.myboundary       = b1;
+      forward.pairedboundary   = b2;
+      inverse.myboundary       = b2;
+      inverse.pairedboundary   = b1;
+
+      // Add both directions into the container
+      db.emplace(b1, forward.clone());
+      db.emplace(b2, inverse.clone());
+    }
+
+  PeriodicBoundaries * MeshBase::get_disjoint_neighbor_boundary_pairs()
+    {
+      return _disjoint_neighbor_boundary_pairs.get();
+    }
+
+  const PeriodicBoundaries * MeshBase::get_disjoint_neighbor_boundary_pairs() const
+    {
+      return _disjoint_neighbor_boundary_pairs.get();
+    }
+
+    void MeshBase::remove_disjoint_boundary_pair(const boundary_id_type b1,
+                                                   const boundary_id_type b2)
+    {
+      // Nothing to remove if not allocated or empty
+      if (!_disjoint_neighbor_boundary_pairs || _disjoint_neighbor_boundary_pairs->empty())
+        return;
+
+      auto & pairs = *_disjoint_neighbor_boundary_pairs;
+
+      // Helper to check and erase both directions
+      auto erase_if_match = [](boundary_id_type key,
+                              boundary_id_type pair,
+                              PeriodicBoundaries & pb_map)
+        {
+          auto it = pb_map.find(key);
+          if (it != pb_map.end())
+            {
+              const auto & pb = *(it->second);
+              // Check both directions
+              if ((pb.myboundary == key && pb.pairedboundary == pair) ||
+                  (pb.pairedboundary == key && pb.myboundary == pair))
+                pb_map.erase(it);
+            }
+        };
+
+      erase_if_match(b1, b2, pairs);
+      erase_if_match(b2, b1, pairs);
+    }
+
+
+
+void MeshBase::add_periodic_boundaries(const PeriodicBoundaries & periodic_bcs)
+{
+  libmesh_assert(std::find(_periodic_boundary_sets.begin(),
+                           _periodic_boundary_sets.end(),
+                           &periodic_bcs) == _periodic_boundary_sets.end());
+
+  _periodic_boundary_sets.push_back(&periodic_bcs);
+  this->invalidate_periodic_boundary_sets();
+}
+
+
+
+void MeshBase::remove_periodic_boundaries(const PeriodicBoundaries & periodic_bcs)
+{
+  auto it = std::find(_periodic_boundary_sets.begin(),
+                      _periodic_boundary_sets.end(), &periodic_bcs);
+  libmesh_assert(it != _periodic_boundary_sets.end());
+  _periodic_boundary_sets.erase(it);
+  this->invalidate_periodic_boundary_sets();
+}
+
+
+
+const std::vector<const PeriodicBoundaries *> &
+MeshBase::periodic_boundary_sets() const
+{
+  if (!_reduced_periodic_boundary_sets)
+    {
+      libmesh_assert(!Threads::in_threads);
+      _reduced_periodic_boundary_sets = _periodic_boundary_sets;
+      PeriodicBoundaries::remove_redundant_sets(*_reduced_periodic_boundary_sets);
+    }
+
+  return *_reduced_periodic_boundary_sets;
+}
+
+
+
+#endif
 
 
 
@@ -1977,8 +2751,13 @@ Real MeshBase::get_point_locator_close_to_point_tol() const
 void MeshBase::size_elem_extra_integers()
 {
   const std::size_t new_size = _elem_integer_names.size();
-  for (auto elem : this->element_ptr_range())
-    elem->add_extra_integers(new_size, _elem_integer_default_values);
+
+  Threads::parallel_for_each
+    (this->element_stored_range(),
+     [new_size, this](Elem * elem)
+     {
+       elem->add_extra_integers(new_size, this->_elem_integer_default_values);
+     });
 }
 
 
@@ -1986,8 +2765,12 @@ void MeshBase::size_elem_extra_integers()
 void MeshBase::size_node_extra_integers()
 {
   const std::size_t new_size = _node_integer_names.size();
-  for (auto node : this->node_ptr_range())
-    node->add_extra_integers(new_size, _node_integer_default_values);
+  Threads::parallel_for_each
+    (this->node_stored_range(),
+     [this, new_size](Node * node)
+     {
+       node->add_extra_integers(new_size, _node_integer_default_values);
+     });
 }
 
 
@@ -2031,6 +2814,7 @@ MeshBase::post_dofobject_moves(MeshBase && other_mesh)
 
   // _constraint_rows
   _constraint_rows = std::move(other_mesh._constraint_rows);
+  _n_constraint_rows = other_mesh._n_constraint_rows;
 
   if (other_mesh.partitioner())
     _partitioner = std::move(other_mesh.partitioner());
@@ -2078,7 +2862,7 @@ bool MeshBase::nodes_and_elements_equal(const MeshBase & other_mesh) const
 }
 
 
-dof_id_type MeshBase::n_constraint_rows() const
+dof_id_type MeshBase::count_constraint_rows()
 {
   dof_id_type n_local_rows=0, n_unpartitioned_rows=0;
   for (const auto & [node, node_constraints] : _constraint_rows)
@@ -2100,6 +2884,8 @@ void
 MeshBase::copy_constraint_rows(const MeshBase & other_mesh)
 {
   LOG_SCOPE("copy_constraint_rows(mesh)", "MeshBase");
+
+  _n_constraint_rows = other_mesh._n_constraint_rows;
 
   _constraint_rows.clear();
 
@@ -2240,6 +3026,20 @@ MeshBase::copy_constraint_rows(const SparseMatrix<T> & constraint_operator,
 
   const subdomain_id_type new_sbd_id = *subdomain_ids.rbegin() + 1;
 
+  // If we're on a DistributedMesh, even when we're serialized the
+  // mesh may try to add new objects using the sparse id rule designed
+  // for distributed additions.  Manually choosing object ids will
+  // avoid creating non-contiguous ids unnecessarily.
+  dof_id_type next_node_id = this->max_node_id();
+  dof_id_type next_elem_id = this->max_elem_id();
+
+  // Make sure we don't screw up contiguous numbering of an input
+#ifndef NDEBUG
+  const bool mesh_was_contiguous =
+    this->max_elem_id() == this->n_elem() &&
+    this->max_node_id() == this->n_nodes();
+#endif
+
   for (auto j : make_range(constraint_operator.n()))
     {
       // If we already have a good node for this then we're done
@@ -2286,10 +3086,11 @@ MeshBase::copy_constraint_rows(const SparseMatrix<T> & constraint_operator,
       else
         newpt /= total_entries;
 
-      Node *n = this->add_point(newpt);
+      Node *n = this->add_point(newpt, next_node_id++);
       std::unique_ptr<Elem> elem = Elem::build(NODEELEM);
       elem->set_node(0, n);
       elem->subdomain_id() = new_sbd_id;
+      elem->set_id(next_elem_id++);
 
       Elem * added_elem = this->add_elem(std::move(elem));
       this->_elem_dims.insert(0);
@@ -2387,6 +3188,13 @@ MeshBase::copy_constraint_rows(const SparseMatrix<T> & constraint_operator,
       this->_constraint_rows.emplace(constrained_node,
                                      std::move(constraint_row));
     }
+
+  _n_constraint_rows = this->count_constraint_rows();
+
+  // Make sure we didn't screw up contiguous numbering of an input
+  libmesh_assert(!mesh_was_contiguous ||
+                 (this->max_elem_id() == this->n_elem() &&
+                  this->max_node_id() == this->n_nodes()));
 }
 
 
@@ -2450,7 +3258,97 @@ std::string MeshBase::get_local_constraints(bool print_nonlocal) const
   return os.str();
 }
 
+MeshBase::Preparation::Preparation() :
+  is_partitioned(false),
+  has_synched_id_counts(false),
+  has_neighbor_ptrs(false),
+  has_cached_elem_data(false),
+  has_interior_parent_ptrs(false),
+  has_removed_remote_elements(false),
+  has_removed_orphaned_nodes(false),
+  has_boundary_id_sets(false),
+  has_reinit_ghosting_functors(false),
+  has_synched_subdomain_name_map(false)
+{}
 
+MeshBase::Preparation::operator bool() const
+{
+  return is_partitioned &&
+         has_synched_id_counts &&
+         has_neighbor_ptrs &&
+         has_cached_elem_data &&
+         has_interior_parent_ptrs &&
+         has_removed_remote_elements &&
+         has_removed_orphaned_nodes &&
+         has_reinit_ghosting_functors &&
+         has_boundary_id_sets &&
+         has_synched_subdomain_name_map;
+}
+
+MeshBase::Preparation &
+MeshBase::Preparation::operator= (bool set_all)
+{
+  is_partitioned = set_all;
+  has_synched_id_counts = set_all;
+  has_neighbor_ptrs = set_all;
+  has_cached_elem_data = set_all;
+  has_interior_parent_ptrs = set_all;
+  has_removed_remote_elements = set_all;
+  has_removed_orphaned_nodes = set_all;
+  has_reinit_ghosting_functors = set_all;
+  has_boundary_id_sets = set_all;
+  has_synched_subdomain_name_map = set_all;
+
+  return *this;
+}
+
+bool
+MeshBase::Preparation::operator== (const Preparation & other) const
+{
+  if (is_partitioned != other.is_partitioned)
+    return false;
+  if (has_synched_id_counts != other.has_synched_id_counts)
+    return false;
+  if (has_neighbor_ptrs != other.has_neighbor_ptrs)
+    return false;
+  if (has_cached_elem_data != other.has_cached_elem_data)
+    return false;
+  if (has_interior_parent_ptrs != other.has_interior_parent_ptrs)
+    return false;
+  if (has_removed_remote_elements != other.has_removed_remote_elements)
+    return false;
+  if (has_removed_orphaned_nodes != other.has_removed_orphaned_nodes)
+    return false;
+  if (has_reinit_ghosting_functors != other.has_reinit_ghosting_functors)
+    return false;
+  if (has_boundary_id_sets != other.has_boundary_id_sets)
+    return false;
+  if (has_synched_subdomain_name_map != other.has_synched_subdomain_name_map)
+    return false;
+
+  return true;
+}
+
+bool
+MeshBase::Preparation::operator!= (const Preparation & other) const
+{
+  return !(*this == other);
+}
+
+
+void
+MeshBase::Preparation::libmesh_assert_consistent (const Parallel::Communicator & libmesh_dbg_var(comm))
+{
+  libmesh_assert(comm.verify(is_partitioned));
+  libmesh_assert(comm.verify(has_synched_id_counts));
+  libmesh_assert(comm.verify(has_neighbor_ptrs));
+  libmesh_assert(comm.verify(has_cached_elem_data));
+  libmesh_assert(comm.verify(has_interior_parent_ptrs));
+  libmesh_assert(comm.verify(has_removed_remote_elements));
+  libmesh_assert(comm.verify(has_removed_orphaned_nodes));
+  libmesh_assert(comm.verify(has_reinit_ghosting_functors));
+  libmesh_assert(comm.verify(has_boundary_id_sets));
+}
 
 
 // Explicit instantiations for our template function

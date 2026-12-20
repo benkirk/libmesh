@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -23,6 +23,7 @@
 #include <memory>
 #include <sstream>
 #include <fstream>
+#include <tuple> // For XDR API probing trick
 
 // Local includes
 #include "libmesh/xdr_cxx.h"
@@ -556,17 +557,98 @@ bool xdr_translate(XDR * x, std::vector<std::string> & s)
   return b;
 }
 
+
+// https://lists.libguestfs.org/archives/list/guestfs@lists.libguestfs.org/message/JNRVVA5VOIDBBQHTF7QYRSWZ2AQG4P7U/
+//
+//  With Mac OS X 10.9, xdrproc_t is no longer defined as:
+//  typedef bool_t (*xdrproc_t)(XDR *, ...);
+//  but instead as:
+//  typdef bool_t (*xdrproc_t)(XDR *, void *, unsigned int);
+//  For reference, Linux systems typically define it as:
+//  typedef bool_t (*xdrproc_t)(XDR *, void *, ...);
+//
+// I'm not sure why it took over a decade later, but we're starting to
+// get "converts to incompatible function type" errors on some OSX
+// builds when trying to pass XDR's own functions to xdrproc_t
+// arguments - apparently because the xdr_foo functions now only take
+// two arguments?  We'll add some shims to convert them.
+
+#ifdef __APPLE__
+
+// We want these shims to be as robust as possible, and it turns out
+// that *every* XDR implementation sucks in its own way: in TIRPC,
+// xdr_longlong_t does not actually take a long long *, it takes a
+// quad_t *, which my system defines as long *.  My long and long long
+// are the same size, but a pointer to one can't be implicitly
+// converted into a pointer to the other.  So, we'll do crazy template
+// tricks to make sure that, even when we reinterpret_cast that
+// pointer, we're not changing the underlying meaning.
+
+template<typename F>
+struct function_signature;
+
+template<typename returnval, typename... Args>
+struct function_signature<returnval (*)(Args...)>
+{
+  template <std::size_t N>
+  struct arg {
+    static_assert(N < sizeof...(Args), "Function argument index too high");
+    using type = typename std::tuple_element<N, std::tuple<Args...>>::type;
+  };
+};
+
+#define libmesh_define_xdr(ourfunc, theirfunc, cxx_type) \
+  bool_t libmesh_xdr_##ourfunc(XDR * x, cxx_type * v, unsigned int) { \
+    using api_type = \
+      std::remove_pointer<typename function_signature<decltype(&xdr_##theirfunc)>::template arg<1>::type>::type; \
+    static_assert(sizeof(cxx_type) == \
+                  sizeof(api_type), \
+                  "Cannot safely cast data for use with XDR"); \
+    return xdr_##theirfunc(x, reinterpret_cast<api_type *>(v)); \
+  }
+
+// In my OSX SDK, xdr_long is defined to take int*, not long*, despite
+// their sizes not matching.  We'll use the long long* functions to be
+// safe while we wait for Apple programmers to repent of their sins.
+#ifdef __LP64__
+libmesh_define_xdr(long, longlong_t, long long)
+libmesh_define_xdr(u_long, u_longlong_t, unsigned long long)
+#else
+libmesh_define_xdr(long, long, long)
+libmesh_define_xdr(u_long, u_long, unsigned long)
+#endif
+
+#else
+  #define libmesh_define_xdr(ourfunc, theirfunc, type) \
+    const xdrproc_t libmesh_xdr_##ourfunc = (xdrproc_t)xdr_##theirfunc;
+
+libmesh_define_xdr(long, long, long)
+libmesh_define_xdr(u_long, u_long, unsigned long)
+#endif
+
+libmesh_define_xdr(char, char, char)
+libmesh_define_xdr(short, short, short)
+libmesh_define_xdr(int, int, int)
+libmesh_define_xdr(longlong_t, longlong_t, long long)
+libmesh_define_xdr(u_char, u_char, unsigned char)
+libmesh_define_xdr(u_short, u_short, unsigned short)
+libmesh_define_xdr(u_int, u_int, unsigned int)
+libmesh_define_xdr(u_longlong_t, u_longlong_t, unsigned long long)
+libmesh_define_xdr(float, float, float)
+libmesh_define_xdr(double, double, double)
+
+
 template <>
 xdrproc_t xdr_translator<int>()
 {
   // Don't let XDR truncate anything on systems where int is 64-bit;
   // xdr_int is hard-coded to write 32 bits.
   if (sizeof(int) <= 4)
-    return (xdrproc_t)(xdr_int);
+    return (xdrproc_t)(libmesh_xdr_int);
   else if (sizeof(int) == sizeof(long long))
-    return (xdrproc_t)(xdr_longlong_t);
+    return (xdrproc_t)(libmesh_xdr_longlong_t);
   else if (sizeof(int) == sizeof(long))
-    return (xdrproc_t)(xdr_long);
+    return (xdrproc_t)(libmesh_xdr_long);
   else
     libmesh_error();
 }
@@ -577,11 +659,11 @@ xdrproc_t xdr_translator<unsigned int>()
   // Don't let XDR truncate anything on systems where int is 64-bit;
   // xdr_u_int is hard-coded to write 32 bits.
   if (sizeof(unsigned int) <= 4)
-    return (xdrproc_t)(xdr_u_int);
+    return (xdrproc_t)(libmesh_xdr_u_int);
   else if (sizeof(unsigned int) == sizeof(unsigned long))
-    return (xdrproc_t)(xdr_u_long);
+    return (xdrproc_t)(libmesh_xdr_u_long);
   else if (sizeof(unsigned int) == sizeof(unsigned long long))
-    return (xdrproc_t)(xdr_u_longlong_t);
+    return (xdrproc_t)(libmesh_xdr_u_longlong_t);
   else
     libmesh_error();
 }
@@ -592,9 +674,9 @@ xdrproc_t xdr_translator<long int>()
   // Don't let XDR truncate anything on systems where long is 64-bit;
   // xdr_long is hard-coded to write 32 bits.
   if (sizeof(long int) <= 4)
-    return (xdrproc_t)(xdr_long);
+    return (xdrproc_t)(libmesh_xdr_long);
   else if (sizeof(long int) == sizeof(long long))
-    return (xdrproc_t)(xdr_longlong_t);
+    return (xdrproc_t)(libmesh_xdr_longlong_t);
   else
     libmesh_error();
 }
@@ -605,9 +687,9 @@ xdrproc_t xdr_translator<unsigned long int>()
   // Don't let XDR truncate anything on systems where long is 64-bit;
   // xdr_u_long is hard-coded to write 32 bits.  This bit us HARD.
   if (sizeof(unsigned long int) <= 4)
-    return (xdrproc_t)(xdr_u_long);
+    return (xdrproc_t)(libmesh_xdr_u_long);
   else if (sizeof(unsigned long int) == sizeof(unsigned long long))
-    return (xdrproc_t)(xdr_u_longlong_t);
+    return (xdrproc_t)(libmesh_xdr_u_longlong_t);
   else
     libmesh_error();
 }
@@ -621,39 +703,39 @@ xdrproc_t xdr_translator<unsigned long int>()
 // store n>2^64 in one.  Welcome, 22nd century programmers; sorry we
 // couldn't accommodate you.
 template <>
-xdrproc_t xdr_translator<long long>() { return (xdrproc_t)(xdr_longlong_t); }
+xdrproc_t xdr_translator<long long>() { return (xdrproc_t)(libmesh_xdr_longlong_t); }
 
 template <>
-xdrproc_t xdr_translator<unsigned long long>() { return (xdrproc_t)(xdr_u_longlong_t); }
+xdrproc_t xdr_translator<unsigned long long>() { return (xdrproc_t)(libmesh_xdr_u_longlong_t); }
 
 template <>
-xdrproc_t xdr_translator<short int>() { return (xdrproc_t)(xdr_short); }
+xdrproc_t xdr_translator<short int>() { return (xdrproc_t)(libmesh_xdr_short); }
 
 template <>
-xdrproc_t xdr_translator<unsigned short int>() { return (xdrproc_t)(xdr_u_short); }
+xdrproc_t xdr_translator<unsigned short int>() { return (xdrproc_t)(libmesh_xdr_u_short); }
 
 template <>
-xdrproc_t xdr_translator<char>() { return (xdrproc_t)(xdr_char); }
+xdrproc_t xdr_translator<char>() { return (xdrproc_t)(libmesh_xdr_char); }
 
 template <>
-xdrproc_t xdr_translator<signed char>() { return (xdrproc_t)(xdr_char); }
+xdrproc_t xdr_translator<signed char>() { return (xdrproc_t)(libmesh_xdr_char); }
 
 template <>
-xdrproc_t xdr_translator<unsigned char>() { return (xdrproc_t)(xdr_u_char); }
+xdrproc_t xdr_translator<unsigned char>() { return (xdrproc_t)(libmesh_xdr_u_char); }
 
 template <>
-xdrproc_t xdr_translator<float>() { return (xdrproc_t)(xdr_float); }
+xdrproc_t xdr_translator<float>() { return (xdrproc_t)(libmesh_xdr_float); }
 
 template <>
-xdrproc_t xdr_translator<double>() { return (xdrproc_t)(xdr_double); }
+xdrproc_t xdr_translator<double>() { return (xdrproc_t)(libmesh_xdr_double); }
 
 // FIXME - no XDR love for quadruple precision; not even for long double?
 template <>
-xdrproc_t xdr_translator<long double>() { return (xdrproc_t)(xdr_double); }
+xdrproc_t xdr_translator<long double>() { return (xdrproc_t)(libmesh_xdr_double); }
 
 #ifdef LIBMESH_DEFAULT_QUADRUPLE_PRECISION
 template <>
-xdrproc_t xdr_translator<Real>() { return (xdrproc_t)(xdr_double); }
+xdrproc_t xdr_translator<Real>() { return (xdrproc_t)(libmesh_xdr_double); }
 #endif
 
 } // end anonymous namespace
@@ -961,7 +1043,7 @@ void Xdr::data_stream (double * val, const unsigned int len, const unsigned int 
   this->_xfp_data_stream
     (val, len,
 #ifdef LIBMESH_HAVE_XDR
-     (xdrproc_t)xdr_double,
+     (xdrproc_t)libmesh_xdr_double,
 #else
      nullptr,
 #endif
@@ -976,7 +1058,7 @@ void Xdr::data_stream (float * val, const unsigned int len, const unsigned int l
   this->_xfp_data_stream
     (val, len,
 #ifdef LIBMESH_HAVE_XDR
-     (xdrproc_t)xdr_float,
+     (xdrproc_t)libmesh_xdr_float,
 #else
      nullptr,
 #endif
@@ -1055,7 +1137,7 @@ void Xdr::_xfp_data_stream (XFP * val, const unsigned int len,
                        reinterpret_cast<char *>(io_buffer.data()),
                        len,
                        sizeof(double),
-                       (xdrproc_t) xdr_double);
+                       (xdrproc_t) libmesh_xdr_double);
 
             // Fill val array if we are reading.
             if (mode == DECODE)
@@ -1196,7 +1278,7 @@ void Xdr::_complex_data_stream (std::complex<T> * val, const unsigned int len, c
                        reinterpret_cast<char *>(io_buffer.data()),
                        2*len,
                        sizeof(double),
-                       (xdrproc_t) xdr_double);
+                       (xdrproc_t) libmesh_xdr_double);
 
             // Fill val array if we are reading.
             if (mode == DECODE)

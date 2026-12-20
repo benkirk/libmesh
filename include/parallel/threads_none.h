@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -70,9 +70,13 @@ class split {};
  */
 template <typename Range, typename Body>
 inline
-void parallel_for (const Range & range, const Body & body)
+void parallel_for (const Range & range, const Body & body,
+                   unsigned int n_threads = libMesh::n_threads())
 {
-  BoolAcquire b(in_threads);
+  libmesh_error_msg_if(n_threads > libMesh::n_threads(),
+                       "Requested n_threads (" << n_threads << ") exceeds the "
+                       "global thread count (" << libMesh::n_threads() << ").");
+  BoolAcquire set_in_threads(in_threads);
   body(range);
 }
 
@@ -84,9 +88,13 @@ void parallel_for (const Range & range, const Body & body)
  */
 template <typename Range, typename Body, typename Partitioner>
 inline
-void parallel_for (const Range & range, const Body & body, const Partitioner &)
+void parallel_for (const Range & range, const Body & body, const Partitioner &,
+                   unsigned int n_threads = libMesh::n_threads())
 {
-  BoolAcquire b(in_threads);
+  libmesh_error_msg_if(n_threads > libMesh::n_threads(),
+                       "Requested n_threads (" << n_threads << ") exceeds the "
+                       "global thread count (" << libMesh::n_threads() << ").");
+  BoolAcquire set_in_threads(in_threads);
   body(range);
 }
 
@@ -98,9 +106,13 @@ void parallel_for (const Range & range, const Body & body, const Partitioner &)
  */
 template <typename Range, typename Body>
 inline
-void parallel_reduce (const Range & range, Body & body)
+void parallel_reduce (const Range & range, Body & body,
+                      unsigned int n_threads = libMesh::n_threads())
 {
-  BoolAcquire b(in_threads);
+  libmesh_error_msg_if(n_threads > libMesh::n_threads(),
+                       "Requested n_threads (" << n_threads << ") exceeds the "
+                       "global thread count (" << libMesh::n_threads() << ").");
+  BoolAcquire set_in_threads(in_threads);
   body(range);
 }
 
@@ -112,9 +124,13 @@ void parallel_reduce (const Range & range, Body & body)
  */
 template <typename Range, typename Body, typename Partitioner>
 inline
-void parallel_reduce (const Range & range, Body & body, const Partitioner &)
+void parallel_reduce (const Range & range, Body & body, const Partitioner &,
+                      unsigned int n_threads = libMesh::n_threads())
 {
-  BoolAcquire b(in_threads);
+  libmesh_error_msg_if(n_threads > libMesh::n_threads(),
+                       "Requested n_threads (" << n_threads << ") exceeds the "
+                       "global thread count (" << libMesh::n_threads() << ").");
+  BoolAcquire set_in_threads(in_threads);
   body(range);
 }
 

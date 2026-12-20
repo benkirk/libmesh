@@ -60,6 +60,17 @@ class OverlappingCouplingFunctor : public GhostingFunctor
 
   virtual ~OverlappingCouplingFunctor(){};
 
+  virtual std::unique_ptr<GhostingFunctor> clone () const override
+  {
+    auto clone_functor =
+      std::make_unique<OverlappingCouplingFunctor>(_system);
+
+    auto coupling_matrix =
+      std::make_unique<CouplingMatrix>(*_coupling_matrix);
+    clone_functor->set_coupling_matrix(coupling_matrix);
+    return clone_functor;
+  }
+
   void set_coupling_matrix (std::unique_ptr<CouplingMatrix> & coupling_matrix)
   { _coupling_matrix = std::move(coupling_matrix); }
 
@@ -143,6 +154,8 @@ public:
   {
     return std::make_unique<OverlappingTestPartitioner>(*this);
   }
+
+  virtual bool partitions_from_scratch () const override { return true; }
 
 protected:
 
@@ -295,6 +308,8 @@ protected:
         MeshRefinement refine(*_mesh);
         refine.uniformly_refine(n_refinements);
       }
+#else
+    CPPUNIT_ASSERT_EQUAL(n_refinements, 0u);
 #endif // LIBMESH_ENABLE_AMR
   }
 
@@ -358,11 +373,13 @@ public:
 
 #ifdef LIBMESH_HAVE_SOLVER
   CPPUNIT_TEST( checkCouplingFunctorQuad );
-  CPPUNIT_TEST( checkCouplingFunctorQuadUnifRef );
   CPPUNIT_TEST( checkCouplingFunctorTri );
-  CPPUNIT_TEST( checkCouplingFunctorTriUnifRef );
   CPPUNIT_TEST( checkOverlappingPartitioner );
+# ifdef LIBMESH_ENABLE_AMR
+  CPPUNIT_TEST( checkCouplingFunctorQuadUnifRef );
+  CPPUNIT_TEST( checkCouplingFunctorTriUnifRef );
   CPPUNIT_TEST( checkOverlappingPartitionerUnifRef );
+# endif
 #endif
 
   CPPUNIT_TEST_SUITE_END();
@@ -424,6 +441,8 @@ private:
         refine.uniformly_refine(n_refinements);
         _es->reinit();
       }
+#else
+    CPPUNIT_ASSERT_EQUAL(n_refinements, 0u);
 #endif
 
     System & system = _es->get_system("SimpleSystem");
@@ -459,6 +478,8 @@ private:
         refine.uniformly_refine(n_refinements);
         _es->reinit();
       }
+#else
+    CPPUNIT_ASSERT_EQUAL(n_refinements, 0u);
 #endif // LIBMESH_ENABLE_AMR
 
     System & system = _es->get_system("SimpleSystem");
@@ -507,7 +528,9 @@ public:
 
   CPPUNIT_TEST( testGhostingCouplingMatrix );
   CPPUNIT_TEST( testGhostingNullCouplingMatrix );
+#ifdef LIBMESH_ENABLE_AMR
   CPPUNIT_TEST( testGhostingNullCouplingMatrixUnifRef );
+#endif
 
   CPPUNIT_TEST_SUITE_END();
 
@@ -627,7 +650,9 @@ public:
 
   CPPUNIT_TEST( testSparsityCouplingMatrix );
   CPPUNIT_TEST( testSparsityNullCouplingMatrix );
+#ifdef LIBMESH_ENABLE_AMR
   CPPUNIT_TEST( testSparsityNullCouplingMatrixUnifRef );
+#endif
 
   CPPUNIT_TEST_SUITE_END();
 

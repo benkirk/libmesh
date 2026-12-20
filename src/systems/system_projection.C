@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -102,6 +102,7 @@ void convert_from_receive (SendT & received,
 #include "libmesh/dense_vector.h"
 #include "libmesh/dof_map.h"
 #include "libmesh/elem.h"
+#include "libmesh/enum_to_string.h"
 #include "libmesh/fe_base.h"
 #include "libmesh/fe_interface.h"
 #include "libmesh/generic_projector.h"
@@ -245,7 +246,9 @@ public:
 // ------------------------------------------------------------
 // System implementation
 void System::project_vector (NumericVector<Number> & vector,
-                             int is_adjoint) const
+                             int is_adjoint,
+                             std::optional<ConstElemRange> active_local_range,
+                             std::optional<std::vector<unsigned int>> variable_numbers) const
 {
   // Create a copy of the vector, which currently
   // contains the old data.
@@ -253,7 +256,7 @@ void System::project_vector (NumericVector<Number> & vector,
     old_vector (vector.clone());
 
   // Project the old vector to the new vector
-  this->project_vector (*old_vector, vector, is_adjoint);
+  this->project_vector (*old_vector, vector, is_adjoint, active_local_range, variable_numbers);
 }
 
 
@@ -264,7 +267,9 @@ void System::project_vector (NumericVector<Number> & vector,
  */
 void System::project_vector (const NumericVector<Number> & old_v,
                              NumericVector<Number> & new_v,
-                             int is_adjoint) const
+                             int is_adjoint,
+                             std::optional<ConstElemRange> active_local_range,
+                             std::optional<std::vector<unsigned int>> variable_numbers) const
 {
   LOG_SCOPE ("project_vector(old,new)", "System");
 
@@ -285,9 +290,10 @@ void System::project_vector (const NumericVector<Number> & old_v,
   std::unique_ptr<NumericVector<Number>> local_old_vector_built;
   const NumericVector<Number> * old_vector_ptr = nullptr;
 
-  ConstElemRange active_local_elem_range
-    (this->get_mesh().active_local_elements_begin(),
-     this->get_mesh().active_local_elements_end());
+  const ConstElemRange & range =
+    active_local_range ?
+      active_local_range.value() :
+      this->get_mesh().active_local_element_stored_range();
 
   // If the old vector was uniprocessor, make the new
   // vector uniprocessor
@@ -304,8 +310,7 @@ void System::project_vector (const NumericVector<Number> & old_v,
     {
       // Build a send list for efficient localization
       BuildProjectionList projection_list(*this);
-      Threads::parallel_reduce (active_local_elem_range,
-                                projection_list);
+      Threads::parallel_reduce (range, projection_list);
 
       // Create a sorted, unique send_list
       projection_list.unique();
@@ -328,8 +333,7 @@ void System::project_vector (const NumericVector<Number> & old_v,
     {
       // Build a send list for efficient localization
       BuildProjectionList projection_list(*this);
-      Threads::parallel_reduce (active_local_elem_range,
-                                projection_list);
+      Threads::parallel_reduce (range, projection_list);
 
       // Create a sorted, unique send_list
       projection_list.unique();
@@ -362,12 +366,28 @@ void System::project_vector (const NumericVector<Number> & old_v,
 
   if (n_variables)
     {
-      std::vector<unsigned int> vars(n_variables);
-      std::iota(vars.begin(), vars.end(), 0);
-      std::vector<unsigned int> regular_vars, vector_vars;
+      std::vector<unsigned int> vars;
+      if (variable_numbers)
+        {
+          vars = *variable_numbers;
+          for (auto v : vars)
+            if (v >= n_variables)
+              libmesh_error_msg("ERROR: variable number " << v <<
+                               " out of range for system with " <<
+                               n_variables << " variables.");
+        }
+      else
+        {
+          vars.resize(n_variables);
+          std::iota(vars.begin(), vars.end(), 0);
+        }
+
+      std::vector<unsigned int> regular_vars, vector_vars, scalar_vars;
       for (auto var : vars)
       {
-        if (FEInterface::field_type(this->variable_type(var)) == TYPE_SCALAR)
+        if (this->variable(var).type().family == SCALAR)
+          scalar_vars.push_back(var);
+        else if (FEInterface::field_type(this->variable_type(var)) == TYPE_SCALAR)
           regular_vars.push_back(var);
         else
           vector_vars.push_back(var);
@@ -389,7 +409,7 @@ void System::project_vector (const NumericVector<Number> & old_v,
             g(*this, old_vector, &regular_vars);
 
           FEMProjector projector(*this, f, &g, setter, regular_vars);
-          projector.project(active_local_elem_range);
+          projector.project(range);
         }
 
       if (!vector_vars.empty())
@@ -403,7 +423,7 @@ void System::project_vector (const NumericVector<Number> & old_v,
           OldSolutionValue<Tensor, &FEMContext::point_gradient> g_vector(*this, old_vector, &vector_vars);
 
           FEMVectorProjector vector_projector(*this, f_vector, &g_vector, setter, vector_vars);
-          vector_projector.project(active_local_elem_range);
+          vector_projector.project(range);
         }
 
       // Copy the SCALAR dofs from old_vector to new_vector
@@ -412,16 +432,15 @@ void System::project_vector (const NumericVector<Number> & old_v,
       if (this->processor_id() == (this->n_processors()-1))
         {
           const DofMap & dof_map = this->get_dof_map();
-          for (auto var : make_range(this->n_vars()))
-            if (this->variable(var).type().family == SCALAR)
-              {
-                // We can just map SCALAR dofs directly across
-                std::vector<dof_id_type> new_SCALAR_indices, old_SCALAR_indices;
-                dof_map.SCALAR_dof_indices (new_SCALAR_indices, var, false);
-                dof_map.SCALAR_dof_indices (old_SCALAR_indices, var, true);
-                for (auto i : index_range(new_SCALAR_indices))
-                  new_vector.set(new_SCALAR_indices[i], old_vector(old_SCALAR_indices[i]));
-              }
+          for (auto var : scalar_vars)
+            {
+              // We can just map SCALAR dofs directly across
+              std::vector<dof_id_type> new_SCALAR_indices, old_SCALAR_indices;
+              dof_map.SCALAR_dof_indices (new_SCALAR_indices, var, false);
+              dof_map.SCALAR_dof_indices (old_SCALAR_indices, var, true);
+              for (auto i : index_range(new_SCALAR_indices))
+                new_vector.set(new_SCALAR_indices[i], old_vector(old_SCALAR_indices[i]));
+            }
         }
     }
 
@@ -477,7 +496,7 @@ void System::project_vector (const NumericVector<Number> & old_v,
   // AMR is disabled: simply copy the vector
   new_v = old_v;
 
-  libmesh_ignore(is_adjoint);
+  libmesh_ignore(is_adjoint, active_local_range, variable_numbers);
 
 #endif // #ifdef LIBMESH_ENABLE_AMR
 }
@@ -966,10 +985,6 @@ void System::projection_matrix (SparseMatrix<Number> & proj_mat) const
 
   if (n_variables)
     {
-      ConstElemRange active_local_elem_range
-        (this->get_mesh().active_local_elements_begin(),
-         this->get_mesh().active_local_elements_end());
-
       std::vector<unsigned int> vars(n_variables);
       std::iota(vars.begin(), vars.end(), 0);
 
@@ -988,7 +1003,7 @@ void System::projection_matrix (SparseMatrix<Number> & proj_mat) const
       MatrixFillAction<Real, Number> setter(proj_mat);
 
       ProjMatFiller mat_filler(*this, f, &g, setter, vars);
-      mat_filler.project(active_local_elem_range);
+      mat_filler.project(this->get_mesh().active_local_element_stored_range());
 
       // Set the SCALAR dof transfer entries too.
       // Note: We assume that all SCALAR dofs are on the
@@ -1026,11 +1041,13 @@ void System::projection_matrix (SparseMatrix<Number> & proj_mat) const
  */
 void System::project_solution (ValueFunctionPointer fptr,
                                GradientFunctionPointer gptr,
-                               const Parameters & function_parameters) const
+                               const Parameters & function_parameters,
+                               std::optional<ConstElemRange> active_local_range,
+                               std::optional<std::vector<unsigned int>> variable_numbers) const
 {
   WrappedFunction<Number> f(*this, fptr, &function_parameters);
   WrappedFunction<Gradient> g(*this, gptr, &function_parameters);
-  this->project_solution(&f, &g);
+  this->project_solution(&f, &g, active_local_range, variable_numbers);
 }
 
 
@@ -1039,9 +1056,11 @@ void System::project_solution (ValueFunctionPointer fptr,
  * projections and nodal interpolations on each element.
  */
 void System::project_solution (FunctionBase<Number> * f,
-                               FunctionBase<Gradient> * g) const
+                               FunctionBase<Gradient> * g,
+                               std::optional<ConstElemRange> active_local_range,
+                               std::optional<std::vector<unsigned int>> variable_numbers) const
 {
-  this->project_vector(*solution, f, g);
+  this->project_vector(*solution, f, g, /*is_adjoint=*/-1, active_local_range, variable_numbers);
 
   solution->localize(*current_local_solution, _dof_map->get_send_list());
 }
@@ -1052,9 +1071,11 @@ void System::project_solution (FunctionBase<Number> * f,
  * projections and nodal interpolations on each element.
  */
 void System::project_solution (FEMFunctionBase<Number> * f,
-                               FEMFunctionBase<Gradient> * g) const
+                               FEMFunctionBase<Gradient> * g,
+                               std::optional<ConstElemRange> active_local_range,
+                               std::optional<std::vector<unsigned int>> variable_numbers) const
 {
-  this->project_vector(*solution, f, g);
+  this->project_vector(*solution, f, g, /*is_adjoint=*/-1, active_local_range, variable_numbers);
 
   solution->localize(*current_local_solution, _dof_map->get_send_list());
 }
@@ -1068,11 +1089,13 @@ void System::project_vector (ValueFunctionPointer fptr,
                              GradientFunctionPointer gptr,
                              const Parameters & function_parameters,
                              NumericVector<Number> & new_vector,
-                             int is_adjoint) const
+                             int is_adjoint,
+                             std::optional<ConstElemRange> active_local_range,
+                             std::optional<std::vector<unsigned int>> variable_numbers) const
 {
   WrappedFunction<Number> f(*this, fptr, &function_parameters);
   WrappedFunction<Gradient> g(*this, gptr, &function_parameters);
-  this->project_vector(new_vector, &f, &g, is_adjoint);
+  this->project_vector(new_vector, &f, &g, is_adjoint, active_local_range, variable_numbers);
 }
 
 /**
@@ -1082,7 +1105,9 @@ void System::project_vector (ValueFunctionPointer fptr,
 void System::project_vector (NumericVector<Number> & new_vector,
                              FunctionBase<Number> * f,
                              FunctionBase<Gradient> * g,
-                             int is_adjoint) const
+                             int is_adjoint,
+                             std::optional<ConstElemRange> active_local_range,
+                             std::optional<std::vector<unsigned int>> variable_numbers) const
 {
   LOG_SCOPE ("project_vector(FunctionBase)", "System");
 
@@ -1094,10 +1119,10 @@ void System::project_vector (NumericVector<Number> & new_vector,
     {
       WrappedFunctor<Gradient> g_fem(*g);
 
-      this->project_vector(new_vector, &f_fem, &g_fem, is_adjoint);
+      this->project_vector(new_vector, &f_fem, &g_fem, is_adjoint, active_local_range, variable_numbers);
     }
   else
-    this->project_vector(new_vector, &f_fem, nullptr, is_adjoint);
+    this->project_vector(new_vector, &f_fem, nullptr, is_adjoint, active_local_range, variable_numbers);
 }
 
 
@@ -1108,22 +1133,39 @@ void System::project_vector (NumericVector<Number> & new_vector,
 void System::project_vector (NumericVector<Number> & new_vector,
                              FEMFunctionBase<Number> * f,
                              FEMFunctionBase<Gradient> * g,
-                             int is_adjoint) const
+                             int is_adjoint,
+                             std::optional<ConstElemRange> active_local_range,
+                             std::optional<std::vector<unsigned int>> variable_numbers) const
 {
   LOG_SCOPE ("project_fem_vector()", "System");
 
   libmesh_assert (f);
 
-  ConstElemRange active_local_range
-    (this->get_mesh().active_local_elements_begin(),
-     this->get_mesh().active_local_elements_end() );
+  const ConstElemRange & range =
+    active_local_range ?
+      active_local_range.value() :
+      this->get_mesh().active_local_element_stored_range();
 
   VectorSetAction<Number> setter(new_vector);
 
   const unsigned int n_variables = this->n_vars();
 
-  std::vector<unsigned int> vars(n_variables);
-  std::iota(vars.begin(), vars.end(), 0);
+  std::vector<unsigned int> vars;
+  if (variable_numbers)
+    {
+      vars = *variable_numbers;
+      for (auto v : vars)
+        if (v >= n_variables)
+          libmesh_error_msg("ERROR: variable number " << v <<
+                           " out of range for system with " <<
+                           n_variables << " variables.");
+    }
+  else
+    {
+      vars.resize(n_variables);
+      std::iota(vars.begin(), vars.end(), 0);
+    }
+
 
   // Use a typedef to make the calling sequence for parallel_for() a bit more readable
   typedef
@@ -1137,12 +1179,12 @@ void System::project_vector (NumericVector<Number> & new_vector,
       FEMFunctionWrapper<Gradient> gw(*g);
 
       FEMProjector projector(*this, fw, &gw, setter, vars);
-      projector.project(active_local_range);
+      projector.project(range);
     }
   else
     {
       FEMProjector projector(*this, fw, nullptr, setter, vars);
-      projector.project(active_local_range);
+      projector.project(range);
     }
 
   // Also, load values into the SCALAR dofs
@@ -1154,7 +1196,7 @@ void System::project_vector (NumericVector<Number> & new_vector,
       FEMContext context( *this );
 
       const DofMap & dof_map = this->get_dof_map();
-      for (auto var : make_range(this->n_vars()))
+      for (auto var : vars)
         if (this->variable(var).type().family == SCALAR)
           {
             // FIXME: We reinit with an arbitrary element in case the user
@@ -1197,7 +1239,7 @@ void System::project_vector (NumericVector<Number> & new_vector,
     {
       // Look for a spline node: a NodeElem with a rational variable
       // on it.
-      for (auto & elem : active_local_range)
+      for (auto & elem : range)
         if (elem->type() == NODEELEM)
           for (auto rational_var : rational_vars)
             if (rational_var->active_on_subdomain(elem->subdomain_id()))
@@ -1237,11 +1279,13 @@ void System::boundary_project_solution (const std::set<boundary_id_type> & b,
                                         const std::vector<unsigned int> & variables,
                                         ValueFunctionPointer fptr,
                                         GradientFunctionPointer gptr,
-                                        const Parameters & function_parameters)
+                                        const Parameters & function_parameters,
+                                        std::optional<ConstElemRange> active_local_range)
+
 {
   WrappedFunction<Number> f(*this, fptr, &function_parameters);
   WrappedFunction<Gradient> g(*this, gptr, &function_parameters);
-  this->boundary_project_solution(b, variables, &f, &g);
+  this->boundary_project_solution(b, variables, &f, &g, active_local_range);
 }
 
 
@@ -1253,9 +1297,10 @@ void System::boundary_project_solution (const std::set<boundary_id_type> & b,
 void System::boundary_project_solution (const std::set<boundary_id_type> & b,
                                         const std::vector<unsigned int> & variables,
                                         FunctionBase<Number> * f,
-                                        FunctionBase<Gradient> * g)
+                                        FunctionBase<Gradient> * g,
+                                        std::optional<ConstElemRange> active_local_range)
 {
-  this->boundary_project_vector(b, variables, *solution, f, g);
+  this->boundary_project_vector(b, variables, *solution, f, g, -1 /*is_adjoint*/, active_local_range);
 
   solution->localize(*current_local_solution);
 }
@@ -1274,12 +1319,13 @@ void System::boundary_project_vector (const std::set<boundary_id_type> & b,
                                       GradientFunctionPointer gptr,
                                       const Parameters & function_parameters,
                                       NumericVector<Number> & new_vector,
-                                      int is_adjoint) const
+                                      int is_adjoint,
+                                      std::optional<ConstElemRange> active_local_range) const
 {
   WrappedFunction<Number> f(*this, fptr, &function_parameters);
   WrappedFunction<Gradient> g(*this, gptr, &function_parameters);
   this->boundary_project_vector(b, variables, new_vector, &f, &g,
-                                is_adjoint);
+                                is_adjoint, active_local_range);
 }
 
 /**
@@ -1291,13 +1337,18 @@ void System::boundary_project_vector (const std::set<boundary_id_type> & b,
                                       NumericVector<Number> & new_vector,
                                       FunctionBase<Number> * f,
                                       FunctionBase<Gradient> * g,
-                                      int is_adjoint) const
+                                      int is_adjoint,
+                                      std::optional<ConstElemRange> active_local_range) const
 {
   LOG_SCOPE ("boundary_project_vector()", "System");
 
+  const ConstElemRange & range =
+    active_local_range ?
+      active_local_range.value() :
+      this->get_mesh().active_local_element_stored_range();
+
   Threads::parallel_for
-    (ConstElemRange (this->get_mesh().active_local_elements_begin(),
-                     this->get_mesh().active_local_elements_end() ),
+    (range,
      BoundaryProjectSolution(b, variables, *this, f, g,
                              this->get_equation_systems().parameters,
                              new_vector)
@@ -2041,6 +2092,18 @@ void BoundaryProjectSolution::operator()(const ConstElemRange & range) const
 void System::solve_for_unconstrained_dofs(NumericVector<Number> & vec,
                                           int is_adjoint) const
 {
+  // We generally don't need this function if we don't have
+  // non-assembly elements, but let's make sure it's robust to
+  // pre-INVALID_MAP definitions of those, and let's make sure
+  // *that's* robust to meshes with non-spline NodeElem too.
+  //
+  // Once everything's INVALID_MAP compliant we can remove this.
+  if (!this->get_mesh().n_constraint_rows())
+    {
+      libmesh_warning("Called solve_for_unconstrained_dofs on a mesh with no constraint_rows?");
+      return;
+    }
+
   const DofMap & dof_map = this->get_dof_map();
 
   std::unique_ptr<SparseMatrix<Number>> mat =
@@ -2069,9 +2132,9 @@ void System::solve_for_unconstrained_dofs(NumericVector<Number> & vec,
             PARALLEL);
 
   // Here we start with the unconstrained (and indeterminate) linear
-  // system, K*u = f, where K is the identity matrix for constrained
-  // DoFs and 0 elsewhere, and f is the current solution values for
-  // constrained DoFs and 0 elsewhere.
+  // system, K*u = f, where K is the identity matrix for
+  // DoFs which have been evaluated and 0 elsewhere, and f is the
+  // current solution values for evaluated DoFs and 0 elsewhere.
   // We then apply the usual heterogeneous constraint matrix C and
   // offset h, where u = C*x + h,
   // to get C^T*K*C*x = C^T*f - C^T*K*h
@@ -2083,12 +2146,43 @@ void System::solve_for_unconstrained_dofs(NumericVector<Number> & vec,
   // discretization-dependent norm.  That only seems to give ~0.1%
   // excess error even in coarse unit test cases, but at some point it
   // might be reasonable to weight K and f properly.
+  //
+  // We used to do this by distinguishing "constrained" from
+  // "unconstrained" DoFs rather than "evaluated" vs "unevaluated",
+  // but that was failing for any IGA meshes where we didn't bother to
+  // duplicate spline nodes that were exactly equal to assembly
+  // element vertices.
 
-  for (dof_id_type d : IntRange<dof_id_type>(dof_map.first_dof(),
-                                             dof_map.end_dof()))
+  // Keep track of which DoFs we've added.  We have a contiguous DoF
+  // range [a,b) so we'll store a vector with indices [0,b-a) for
+  // efficiency
+  std::size_t n_local_dofs = dof_map.n_local_dofs();
+  std::vector<bool> have_added(n_local_dofs, false);
+  std::set<dof_id_type> have_added_ghost;
+  std::size_t first_dof = dof_map.first_dof();
+
+  std::vector<dof_id_type> di;
+
+  for (const auto & elem : this->get_mesh().active_local_element_ptr_range())
     {
-      if (dof_map.is_constrained_dof(d))
+      // INVALID_MAP for the upcoming spline node change, plus
+      // NODEELEM for meshes pre-change.  If we have non-spline-node
+      // NODEELEM we should have returned early already.
+      if (elem->mapping_type() == INVALID_MAP ||
+          (elem->type() == NODEELEM))
+        continue;
+
+      dof_map.dof_indices(elem, di);
+
+      for (auto d : di)
         {
+          if (d < first_dof)
+            continue;
+          const std::size_t i = d - first_dof;
+          if (i >= n_local_dofs ||
+              have_added[i])
+            continue;
+
           DenseMatrix<Number> K(1,1);
           DenseVector<Number> F(1);
           std::vector<dof_id_type> dof_indices(1, d);
@@ -2098,7 +2192,62 @@ void System::solve_for_unconstrained_dofs(NumericVector<Number> & vec,
             (K, F, dof_indices, false, is_adjoint);
           mat->add_matrix(K, dof_indices);
           rhs->add_vector(F, dof_indices);
+
+          // Keep track of both constrained and constraining additions
+          // to mat, so we can fix any "leftovers" later.  Otherwise if
+          // someone puts a non-constraining DoF on a spline node we
+          // end up with a singular system.
+          for (auto d2 : dof_indices)
+            {
+              if (d2 < first_dof)
+                {
+                  have_added_ghost.insert(d2);
+                  continue;
+                }
+              const std::size_t i2 = d2 - first_dof;
+              if (i2 >= n_local_dofs)
+                {
+                  have_added_ghost.insert(d2);
+                  continue;
+                }
+
+              have_added[i2] = true;
+            }
         }
+    }
+
+  std::unordered_map<processor_id_type, std::vector<dof_id_type>> adds_to_push;
+  processor_id_type p=0;
+  dof_id_type end_p_dof = dof_map.end_dof(0);
+  for (auto d : have_added_ghost)
+    {
+      while (d >= end_p_dof)
+        {
+          ++p;
+          end_p_dof = dof_map.end_dof(p);
+        }
+      adds_to_push[p].push_back(d);
+    }
+
+  auto act_on_adds = [&have_added, first_dof]
+    (processor_id_type, const std::vector<dof_id_type> & dofs)
+    {
+      for (auto d : dofs)
+        have_added[d-first_dof] = true;
+    };
+
+  Parallel::push_parallel_vector_data
+    (this->comm(), adds_to_push, act_on_adds);
+
+  // Pin any unconstraining DoFs that lived on spline nodes
+  for (auto i : index_range(have_added))
+    {
+      if (have_added[i])
+        continue;
+
+      const std::size_t d = i + first_dof;
+      mat->add(d, d, 1);
+      rhs->add(d, (*this->solution)(d));
     }
 
   std::unique_ptr<LinearSolver<Number>> linear_solver =
@@ -2107,6 +2256,9 @@ void System::solve_for_unconstrained_dofs(NumericVector<Number> & vec,
   linear_solver->solve(*mat, vec, *rhs,
                        double(this->get_equation_systems().parameters.get<Real>("linear solver tolerance")),
                        this->get_equation_systems().parameters.get<unsigned int>("linear solver maximum iterations"));
+
+  LinearConvergenceReason conv_flag = linear_solver->get_converged_reason();
+  libmesh_error_msg_if(conv_flag < 0, "Projection to unconstrained DoF space failed: " << Utility::enum_to_string(conv_flag) << std::endl);
 }
 
 

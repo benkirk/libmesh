@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -257,7 +257,7 @@ void TetGenIO::element_in (std::istream & ele_stream)
 
           // Make sure that the id we read can be successfully cast to
           // an integral value of type subdomain_id_type.
-          elem->subdomain_id() = cast_int<subdomain_id_type>(region);
+          elem->subdomain_id() = restrict_int<subdomain_id_type>(region);
         }
     }
 }

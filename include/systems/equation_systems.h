@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -36,6 +36,7 @@
 
 // C++ includes
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -133,6 +134,10 @@ public:
    * solves, and removing the default algebraic ghosting functor is
    * only safe for codes where no evaluations on neighbor cells (e.g.
    * no jump error estimators) are done.
+   *
+   * Periodic constraints on a distributed mesh currently need every
+   * element point neighbor of a periodic vertex and its image.  The
+   * default ghosting functor ghosts those elements.
    */
   virtual void enable_default_ghosting (bool enable);
 
@@ -281,6 +286,30 @@ public:
                              const std::set<std::string> * system_names=nullptr) const;
 
   /**
+   * \returns Whether \p type can be represented as elemental data.
+   *
+   * Elemental data variables are CONSTANT element-interior fields,
+   * regardless of their p_refinement flag, unless
+   * \p allow_high_order_discontinuous is true, in which case
+   * higher-order discontinuous (MONOMIAL, MONOMIAL_VEC, XYZ) fields
+   * are also accepted.
+   */
+  static bool is_elemental_data_fe_type (const FEType & type,
+                                         bool allow_high_order_discontinuous = false);
+
+  /**
+   * Filter \p var_names to names of variables that can be represented as
+   * elemental data. If \p var_names is empty, all eligible variable names are
+   * returned. Vector-valued variables are decomposed into component names.
+   * If \p system_names!=nullptr, only include names from the specified systems.
+   * See is_elemental_data_fe_type() for \p allow_high_order_discontinuous.
+   */
+  void build_elemental_data_variable_names
+    (std::vector<std::string> & var_names,
+     const std::set<std::string> * system_names=nullptr,
+     bool allow_high_order_discontinuous = false) const;
+
+  /**
    * Fill the input vector \p soln with the solution values for the
    * system named \p name.
    *
@@ -294,7 +323,7 @@ public:
 
   /**
    * Fill the input vector \p soln with solution values.  The
-   * entries will be in variable-major format (corresponding to
+   * entries will be in node-major format (corresponding to
    * the names from \p build_variable_names()).
    *
    * If systems_names!=nullptr, only include data from the
@@ -326,31 +355,20 @@ public:
   void get_vars_active_subdomains(const std::vector<std::string> & names,
                                   std::vector<std::set<subdomain_id_type>> & vars_active_subdomains) const;
 
-#ifdef LIBMESH_ENABLE_DEPRECATED
   /**
-   * Retrieve the solution data for CONSTANT MONOMIALs and/or components of
-   * CONSTANT MONOMIAL_VECs. If 'names' is populated, only the variables
-   * corresponding to those names will be retrieved. This can be used to
-   * filter which variables are retrieved.
-   *
-   * \deprecated Call the more appropriately-named build_elemental_solution_vector()
-   * instead.
-   */
-  void get_solution (std::vector<Number> & soln,
-                     std::vector<std::string> & names) const;
-#endif // LIBMESH_ENABLE_DEPRECATED
-
-  /**
-   * Retrieve the solution data for CONSTANT MONOMIALs and/or components of
-   * CONSTANT MONOMIAL_VECs. If 'names' is populated, only the variables
-   * corresponding to those names will be retrieved. This can be used to
-   * filter which variables are retrieved.
+   * Retrieve the solution data for elemental data variables. If 'names' is
+   * populated, only the variables corresponding to those names will be
+   * retrieved. This can be used to filter which variables are retrieved.
    *
    * This is the more appropriately-named replacement for the get_solution()
-   * function defined above.
+   * function defined above. See is_elemental_data_fe_type() for
+   * \p allow_high_order_discontinuous; when true, higher-order
+   * discontinuous variables are included and their values are a
+   * quadrature average over each element rather than a single DOF.
    */
   void build_elemental_solution_vector (std::vector<Number> & soln,
-                                        std::vector<std::string> & names) const;
+                                        std::vector<std::string> & names,
+                                        bool allow_high_order_discontinuous = false) const;
 
   /**
    * Finds system and variable numbers for any variables of 'type' or of
@@ -380,8 +398,17 @@ public:
                          const std::vector<FEType> * types=nullptr) const;
 
   /**
-   * Builds a parallel vector of CONSTANT MONOMIAL and/or components of
-   * CONSTANT MONOMIAL_VEC solution values corresponding to the entries
+   * Finds system and variable numbers for variables that can be represented
+   * as elemental data. See find_variable_numbers() for name filtering,
+   * component decomposition, and sorting details, and
+   * is_elemental_data_fe_type() for \p allow_high_order_discontinuous.
+   */
+  std::vector<std::pair<unsigned int, unsigned int>>
+  find_elemental_data_variable_numbers (std::vector<std::string> & names,
+                                        bool allow_high_order_discontinuous = false) const;
+
+  /**
+   * Builds a parallel vector of elemental data solution values corresponding to the entries
    * in the input 'names' vector. This vector is approximately uniformly
    * distributed across all of the available processors.
    *
@@ -389,21 +416,27 @@ public:
    * implemented by calling this function and then calling
    * localize_to_one() on the resulting vector.
    *
-   * Returns a nullptr if no CONSTANT, MONOMIAL/MONOMIAL_VEC variables
-   * exist in the 'names' vector (if it is empty, then it will return all
-   * variables in the system of this type if any) or a std::unique_ptr to
+   * Returns a nullptr if no elemental data variables exist in the 'names'
+   * vector (if it is empty, then it will return all variables in the system
+   * of this type if any) or a std::unique_ptr to
    * a var-major numeric vector of total length n_elem * n_vars, where
    * n_vars includes all components of vectors, ordered according to:
-   * [u0, u1, ... uN, v0, v1, ... vN, w0, w1, ... wN] for constant monomial
+   * [u0, u1, ... uN, v0, v1, ... vN, w0, w1, ... wN] for elemental data
    * variables (u, v, w) on a mesh with N elements.
+   *
+   * See is_elemental_data_fe_type() for \p allow_high_order_discontinuous;
+   * when true, the value stored for a higher-order discontinuous variable
+   * is a quadrature average of its solution over each element, rather
+   * than a single DOF.
    */
   std::unique_ptr<NumericVector<Number>>
-  build_parallel_elemental_solution_vector (std::vector<std::string> & names) const;
+  build_parallel_elemental_solution_vector (std::vector<std::string> & names,
+                                            bool allow_high_order_discontinuous = false) const;
 
   /**
    * Fill the input vector \p soln with solution values.  The
-   * entries will be in variable-major format (corresponding to
-   * the names from \p build_variable_names()).
+   * entries will be in geometry-major format: element, then local
+   * node/vertex, then variable.
 
    * If systems_names!=nullptr, only include data from the
    * specified systems.
@@ -623,6 +656,14 @@ protected:
   bool _enable_default_ghosting;
 
 private:
+  /**
+   * Implementation detail for find_variable_numbers() variants.
+   */
+  std::vector<std::pair<unsigned int, unsigned int>>
+  find_variable_numbers_by_predicate
+    (std::vector<std::string> & names,
+     const std::function<bool(const FEType &)> & type_filter) const;
+
   /**
    * This function is used in the implementation of add_system,
    * it loops over the nodes and elements of the Mesh, adding the

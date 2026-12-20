@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -53,11 +53,17 @@ extern "C" {
 #include <cfenv> // workaround for HDF5 bug
 #include <cstdlib> // std::strtol
 #include <sstream>
+#include <string>
 #include <unordered_map>
 
 // Anonymous namespace for file local data and helper functions
 namespace
 {
+
+// ExodusII defaults to 32 bytes names, but we've had user complaints
+// about truncation with those.
+// It looks like the maximum they'll support is 80 byte names.
+static constexpr int libmesh_max_str_length = MAX_LINE_LENGTH;
 
 using namespace libMesh;
 
@@ -195,52 +201,148 @@ const std::vector<int> prism_inverse_face_map = {4, 1, 2, 3, 5};
 
 
   std::map<subdomain_id_type, std::vector<unsigned int>>
-  build_subdomain_map(const MeshBase & mesh, bool add_sides, subdomain_id_type & subdomain_id_end)
+  build_subdomain_map(const MeshBase & mesh,
+                      bool add_sides,
+                      bool reduce,
+                      subdomain_id_type & subdomain_id_end)
   {
-    std::map<subdomain_id_type, std::vector<unsigned int>> subdomain_map;
+    // Without a reduction across ranks, the subdomain map is only
+    // complete if the whole mesh is available here.
+    libmesh_assert(reduce || mesh.is_serial_on_zero());
+    if (reduce)
+      libmesh_parallel_only(mesh.comm());
 
-    // If we've been asked to add side elements, those will go in
-    // their own blocks.
+    // When reducing, each rank only contributes its local elements, so
+    // that no element is counted twice on a replicated mesh.
+    auto for_each_elem = [&mesh, reduce](auto && f)
+      {
+        if (reduce)
+          for (const auto & elem : mesh.active_local_element_ptr_range())
+            f(*elem);
+        else
+          for (const auto & elem : mesh.active_element_ptr_range())
+            f(*elem);
+      };
+
+    // Exodus requires every element block to contain a single element
+    // type.  Group elements first by subdomain id and then by element
+    // type, so that a subdomain containing more than one element type
+    // (for example a mix of C0POLYHEDRON and HEX8 cells) is split across
+    // multiple blocks rather than written as a single, invalid block.
+    std::map<subdomain_id_type,
+             std::map<ElemType, std::vector<unsigned int>>> elems_by_subdomain_type;
+
+    // We skip writing infinite elements to the Exodus file, so don't
+    // put them in the map. That way the number of blocks should be
+    // correct.
+    if (reduce)
+      {
+        std::vector<dof_id_type> elem_ids;
+        std::vector<subdomain_id_type> elem_sbd_ids;
+        std::vector<int> elem_types;
+        for_each_elem([&](const Elem & elem)
+          {
+            if (elem.infinite())
+              return;
+            elem_ids.push_back(elem.id());
+            elem_sbd_ids.push_back(elem.subdomain_id());
+            elem_types.push_back(elem.type());
+          });
+
+        // Every rank contributes the same number of entries to each
+        // vector, so the gathered vectors stay aligned.
+        mesh.comm().allgather(elem_ids);
+        mesh.comm().allgather(elem_sbd_ids);
+        mesh.comm().allgather(elem_types);
+
+        for (auto i : index_range(elem_ids))
+          elems_by_subdomain_type[elem_sbd_ids[i]][static_cast<ElemType>(elem_types[i])]
+            .push_back(cast_int<unsigned int>(elem_ids[i]));
+
+        // Gathered ids arrive grouped by rank; sort them to match the
+        // id ordering of a serial traversal.
+        for (auto & [sbd_id, type_map] : elems_by_subdomain_type)
+          {
+            libmesh_ignore(sbd_id);
+            for (auto & [elem_t, ids] : type_map)
+              {
+                libmesh_ignore(elem_t);
+                std::sort(ids.begin(), ids.end());
+              }
+          }
+      }
+    else
+      for_each_elem([&](const Elem & elem)
+        {
+          if (elem.infinite())
+            return;
+          elems_by_subdomain_type[elem.subdomain_id()][elem.type()].push_back(elem.id());
+        });
+
+    // Assign a block id to each (subdomain, element type) group.  The
+    // first element type in each subdomain keeps the subdomain id as its
+    // block id, so single-type subdomains (the common case) are written
+    // exactly as before.  Any additional element types in the same
+    // subdomain get synthesized block ids allocated above all existing
+    // subdomain ids.
+    std::map<subdomain_id_type, std::vector<unsigned int>> subdomain_map;
+    subdomain_id_type next_synth_block_id = elems_by_subdomain_type.empty() ?
+      0 : elems_by_subdomain_type.rbegin()->first + 1;
+
+    for (auto & [sbd_id, type_map] : elems_by_subdomain_type)
+      {
+        bool first_type = true;
+        for (auto & [elem_t, elem_ids] : type_map)
+          {
+            libmesh_ignore(elem_t);
+            const subdomain_id_type block_id =
+              first_type ? sbd_id : next_synth_block_id++;
+
+            first_type = false;
+            subdomain_map[block_id] = std::move(elem_ids);
+          }
+      }
+
+    // Real element blocks occupy the ids below subdomain_id_end; any
+    // blocks synthesized for visualization sides are numbered after them.
+    if (!subdomain_map.empty())
+      subdomain_id_end = subdomain_map.rbegin()->first + 1;
+
+    // If we've been asked to add side elements, those go in their own
+    // blocks.  We don't have any ids to list for elements that don't
+    // explicitly exist in the mesh, but we add an entry to keep track of
+    // the number of elements we'll add in each new block.
     if (add_sides)
       {
-        std::set<subdomain_id_type> sbd_ids;
-        mesh.subdomain_ids(sbd_ids);
-        if (!sbd_ids.empty())
-          subdomain_id_end = *sbd_ids.rbegin()+1;
+        std::map<subdomain_id_type, unsigned int> side_block_counts;
+        for_each_elem([&](const Elem & elem)
+          {
+            if (elem.infinite())
+              return;
+
+            for (auto s : elem.side_index_range())
+              {
+                if (EquationSystems::redundant_added_side(elem,s))
+                  continue;
+
+                const subdomain_id_type side_block_id =
+                  cast_int<subdomain_id_type>(subdomain_id_end + elem.side_type(s));
+
+                // Guard the invariant above (also catches subdomain_id_type
+                // overflow wrapping a side block id back down onto an
+                // element block id).
+                libmesh_assert_greater_equal(side_block_id, subdomain_id_end);
+
+                ++side_block_counts[side_block_id];
+              }
+          });
+
+        if (reduce)
+          mesh.comm().sum(side_block_counts);
+
+        for (const auto & [side_block_id, count] : side_block_counts)
+          subdomain_map[side_block_id] = {count};
       }
-
-    // Loop through element and map between block and element vector.
-    for (const auto & elem : mesh.active_element_ptr_range())
-      {
-        // We skip writing infinite elements to the Exodus file, so
-        // don't put them in the subdomain_map. That way the number of
-        // blocks should be correct.
-        if (elem->infinite())
-          continue;
-
-        subdomain_map[ elem->subdomain_id() ].push_back(elem->id());
-
-        // If we've been asked to add side elements, those will go in their own
-        // blocks.  We don't have any ids to list for elements that don't
-        // explicitly exist in the mesh, but we do an entry to keep
-        // track of the number of elements we'll add in each new block.
-        if (add_sides)
-          for (auto s : elem->side_index_range())
-            {
-              if (EquationSystems::redundant_added_side(*elem,s))
-                continue;
-
-              auto & marker =
-                subdomain_map[subdomain_id_end + elem->side_type(s)];
-              if (marker.empty())
-                marker.push_back(1);
-              else
-                ++marker[0];
-            }
-      }
-
-    if (!add_sides && !subdomain_map.empty())
-      subdomain_id_end = subdomain_map.rbegin()->first + 1;
 
     return subdomain_map;
   }
@@ -269,6 +371,8 @@ ExodusII_IO_Helper::ExodusII_IO_Helper(const ParallelObject & parent,
   num_elem_blk(header_info.num_elem_blk),
   num_edge(header_info.num_edge),
   num_edge_blk(header_info.num_edge_blk),
+  num_face(header_info.num_face),
+  num_face_blk(header_info.num_face_blk),
   num_node_sets(header_info.num_node_sets),
   num_side_sets(header_info.num_side_sets),
   num_elem_sets(header_info.num_elem_sets),
@@ -286,6 +390,7 @@ ExodusII_IO_Helper::ExodusII_IO_Helper(const ParallelObject & parent,
   num_nodal_vars(0),
   num_elem_vars(0),
   verbose(v),
+  set_unique_ids_from_maps(false),
   opened_for_writing(false),
   opened_for_reading(false),
   _run_only_on_proc0(run_only_on_proc0),
@@ -295,12 +400,13 @@ ExodusII_IO_Helper::ExodusII_IO_Helper(const ParallelObject & parent,
   _nodal_vars_initialized(false),
   _use_mesh_dimension_instead_of_spatial_dimension(false),
   _write_hdf5(true),
+  _max_name_length(32),
   _end_elem_id(0),
   _write_as_dimension(0),
   _single_precision(single_precision)
 {
   title.resize(MAX_LINE_LENGTH+1);
-  elem_type.resize(MAX_STR_LENGTH);
+  elem_type.resize(libmesh_max_str_length);
   init_element_equivalence_map();
   init_conversion_map();
 }
@@ -354,6 +460,14 @@ void ExodusII_IO_Helper::init_conversion_map()
   convert_type(QUAD4, "QUAD4");
   convert_type(QUAD8, "QUAD8");
   convert_type(QUAD9, "QUAD9");
+  convert_type(C0POLYGON, "NSIDED");
+  {
+    auto & conv = conversion_map[3][C0POLYHEDRON];
+    conv.libmesh_type = C0POLYHEDRON;
+    conv.exodus_type = "NFACED";
+    conv.dim = 3;
+    conv.n_nodes = 0;
+  }
   convert_type(QUADSHELL4, "SHELL4", nullptr, nullptr, nullptr,
                /* inverse_side_map = */ &quadshell4_inverse_edge_map,
                nullptr, nullptr, /* shellface_index_offset = */ 2);
@@ -469,6 +583,10 @@ void ExodusII_IO_Helper::init_element_equivalence_map()
 
   // QUADSHELL9 equivalences
   element_equivalence_map["SHELL9"] = QUADSHELL9;
+
+  // Runtime-topology polytope equivalences
+  element_equivalence_map["NSIDED"] = C0POLYGON;
+  element_equivalence_map["NFACED"] = C0POLYHEDRON;
 
   // TRI3 equivalences
   element_equivalence_map["TRI"]       = TRI3;
@@ -692,10 +810,36 @@ void ExodusII_IO_Helper::open(const char * filename, bool read_only)
   EX_CHECK_ERR(ex_id, err_msg);
   if (verbose) libMesh::out << "File opened successfully." << std::endl;
 
+  // If we're writing then we'll want to use the specified length;
+  // if we're reading then we'll override this by what's in the file.
+  int max_name_length_to_set = _max_name_length;
+
   if (read_only)
+  {
     opened_for_reading = true;
+    elem_node_counts.clear();
+    elem_face_counts.clear();
+    c0polyhedron_face_connect.clear();
+
+    // ExodusII reads truncate to 32-char strings by default; we'd
+    // like to support whatever's in the file, so as early as possible
+    // let's find out what that is.
+    int max_name_length = exII::ex_inquire_int(ex_id, exII::EX_INQ_DB_MAX_USED_NAME_LENGTH);
+
+    libmesh_error_msg_if(max_name_length > MAX_LINE_LENGTH,
+                         "Unexpected maximum name length of " <<
+                         max_name_length << " in file " << filename <<
+                         " exceeds expected " << MAX_LINE_LENGTH);
+
+    // I don't think the 32 here should be necessary, but let's make
+    // sure we don't accidentally make things *worse* for anyone.
+    max_name_length_to_set = std::max(max_name_length, 32);
+  }
   else
     opened_for_writing = true;
+
+  ex_err = exII::ex_set_max_name_length(ex_id, max_name_length_to_set);
+  EX_CHECK_ERR(ex_err, "Error setting max ExodusII name length.");
 
   current_filename = std::string(filename);
 }
@@ -726,6 +870,8 @@ ExodusII_IO_Helper::read_header() const
   h.num_elem_sets = params.num_elem_sets;
   h.num_edge_blk = params.num_edge_blk;
   h.num_edge = params.num_edge;
+  h.num_face_blk = params.num_face_blk;
+  h.num_face = params.num_face;
 
   // And return it
   return h;
@@ -790,7 +936,7 @@ void ExodusII_IO_Helper::read_qa_records()
         {
           qa_storage[i].resize(4);
           for (auto j : make_range(4))
-            qa_storage[i][j].resize(MAX_STR_LENGTH+1);
+            qa_storage[i][j].resize(libmesh_max_str_length+1);
         }
 
       // inner_array_t is a fixed-size array of 4 strings
@@ -872,7 +1018,7 @@ void ExodusII_IO_Helper::read_nodes()
   if (n_nodal_attr > 0)
     {
       std::vector<std::vector<char>> attr_name_data
-        (n_nodal_attr, std::vector<char>(MAX_STR_LENGTH + 1));
+        (n_nodal_attr, std::vector<char>(libmesh_max_str_length + 1));
       std::vector<char *> attr_names(n_nodal_attr);
       for (auto i : index_range(attr_names))
         attr_names[i] = attr_name_data[i].data();
@@ -933,7 +1079,7 @@ void ExodusII_IO_Helper::read_bex_cv_blocks()
       std::vector<std::vector<char>> blob_names(n_blobs);
       for (auto i : make_range(n_blobs))
         {
-          blob_names[i].resize(MAX_STR_LENGTH+1);
+          blob_names[i].resize(libmesh_max_str_length+1);
           blobs[i].name = blob_names[i].data();
         }
 
@@ -990,7 +1136,7 @@ void ExodusII_IO_Helper::read_bex_cv_blocks()
 
       int n_blob_vars;
       exII::ex_get_variable_param(ex_id, exII::EX_BLOB, &n_blob_vars);
-      std::vector<char> var_name (MAX_STR_LENGTH + 1);
+      std::vector<char> var_name (libmesh_max_str_length + 1);
       for (auto v_id : make_range(1,n_blob_vars+1))
         {
           ex_err = exII::ex_get_variable_name(ex_id, exII::EX_BLOB, v_id, var_name.data());
@@ -1051,7 +1197,7 @@ void ExodusII_IO_Helper::read_block_info()
       EX_CHECK_ERR(ex_err, "Error getting block IDs.");
       message("All block IDs retrieved successfully.");
 
-      char name_buffer[MAX_STR_LENGTH+1];
+      char name_buffer[libmesh_max_str_length+1];
       for (int i=0; i<num_elem_blk; ++i)
         {
           ex_err = exII::ex_get_name(ex_id, exII::EX_ELEM_BLOCK,
@@ -1074,7 +1220,7 @@ void ExodusII_IO_Helper::read_block_info()
       message("All edge block IDs retrieved successfully.");
 
       // Read in edge block names
-      char name_buffer[MAX_STR_LENGTH+1];
+      char name_buffer[libmesh_max_str_length+1];
       for (int i=0; i<num_edge_blk; ++i)
         {
           ex_err = exII::ex_get_name(ex_id, exII::EX_EDGE_BLOCK,
@@ -1141,6 +1287,124 @@ std::string ExodusII_IO_Helper::get_node_set_name(int index)
 }
 
 
+void ExodusII_IO_Helper::read_face_blocks()
+{
+  LOG_SCOPE("read_face_blocks()", "ExodusII_IO_Helper");
+
+  if (!c0polyhedron_face_connect.empty())
+    return;
+
+  libmesh_error_msg_if(num_face_blk == 0,
+                       "Error: Exodus NFACED element block found, "
+                       "but the file has no face blocks.");
+
+  std::vector<int> face_block_ids(num_face_blk);
+  ex_err = exII::ex_get_ids(ex_id,
+                            exII::EX_FACE_BLOCK,
+                            face_block_ids.data());
+  EX_CHECK_ERR(ex_err, "Error getting face block IDs.");
+
+  c0polyhedron_face_connect.clear();
+  c0polyhedron_face_connect.reserve(num_face);
+
+  for (auto block : index_range(face_block_ids))
+    {
+      std::vector<char> face_type(libmesh_max_str_length+1);
+      int num_face_this_blk = 0;
+      int num_node_data_this_blk = 0;
+      int num_edges_per_face = 0;
+      int num_faces_per_face = 0;
+      int num_attr_face = 0;
+
+      ex_err = exII::ex_get_block(ex_id,
+                                  exII::EX_FACE_BLOCK,
+                                  face_block_ids[block],
+                                  face_type.data(),
+                                  &num_face_this_blk,
+                                  &num_node_data_this_blk,
+                                  &num_edges_per_face,
+                                  &num_faces_per_face,
+                                  &num_attr_face);
+      EX_CHECK_ERR(ex_err, "Error getting face block info.");
+
+      const auto & conv = get_conversion(std::string(face_type.data()));
+      libmesh_error_msg_if(conv.libmesh_elem_type() != C0POLYGON,
+                           "Error: NFACED polyhedron input currently expects "
+                           "NSIDED face blocks, but face block "
+                           << face_block_ids[block] << " has Exodus type "
+                           << face_type.data() << ".");
+
+      libmesh_error_msg_if
+        (!(num_edges_per_face == 0) && !(num_edges_per_face == -1),
+         "Error: Exodus NSIDED face block "
+         << face_block_ids[block]
+         << " has edge connectivity, which NFACED polyhedron input "
+         << "does not currently support.");
+      libmesh_error_msg_if
+        (!(num_faces_per_face == 0) && !(num_faces_per_face == -1),
+         "Error: Exodus NSIDED face block "
+         << face_block_ids[block]
+         << " has face-in-face connectivity, which NFACED polyhedron "
+         << "input does not currently support.");
+
+      std::vector<int> face_node_counts(num_face_this_blk);
+      if (!face_node_counts.empty())
+        {
+          ex_err = exII::ex_get_entity_count_per_polyhedra
+            (ex_id,
+             exII::EX_FACE_BLOCK,
+             face_block_ids[block],
+             face_node_counts.data());
+          EX_CHECK_ERR(ex_err, "Error reading polyhedron face node counts");
+        }
+
+      int counted_nodes = 0;
+      for (const auto count : face_node_counts)
+        counted_nodes += count;
+
+      libmesh_error_msg_if(counted_nodes != num_node_data_this_blk,
+                           "Error: Exodus NSIDED face block "
+                           << face_block_ids[block]
+                           << " says it has " << num_node_data_this_blk
+                           << " total node entries, but its per-face "
+                           << "node counts sum to " << counted_nodes << ".");
+
+      std::vector<int> face_connect(num_node_data_this_blk);
+      if (!face_connect.empty())
+        {
+          ex_err = exII::ex_get_conn(ex_id,
+                                     exII::EX_FACE_BLOCK,
+                                     face_block_ids[block],
+                                     face_connect.data(),
+                                     nullptr,
+                                     nullptr);
+          EX_CHECK_ERR(ex_err, "Error reading polyhedron face connectivity.");
+        }
+
+      std::size_t offset = 0;
+      for (const auto count : face_node_counts)
+        {
+          libmesh_error_msg_if(count < 3,
+                               "Error: Exodus NSIDED face block "
+                               << face_block_ids[block]
+                               << " has a face with only "
+                               << count << " nodes.");
+
+          c0polyhedron_face_connect.emplace_back
+            (face_connect.begin() + offset,
+             face_connect.begin() + offset + count);
+          offset += count;
+        }
+    }
+
+  libmesh_error_msg_if(c0polyhedron_face_connect.size() !=
+                       cast_int<std::size_t>(num_face),
+                       "Error: Exodus file says it has "
+                       << num_face << " faces, but its face blocks contain "
+                       << c0polyhedron_face_connect.size() << " faces.");
+}
+
+
 
 
 void ExodusII_IO_Helper::read_elem_in_block(int block)
@@ -1148,6 +1412,8 @@ void ExodusII_IO_Helper::read_elem_in_block(int block)
   LOG_SCOPE("read_elem_in_block()", "ExodusII_IO_Helper");
 
   libmesh_assert_less (block, block_ids.size());
+  elem_node_counts.clear();
+  elem_face_counts.clear();
 
   // Unlike the other "extended" APIs, this one does not use a parameter struct.
   int num_edges_per_elem = 0;
@@ -1166,45 +1432,131 @@ void ExodusII_IO_Helper::read_elem_in_block(int block)
   EX_CHECK_ERR(ex_err, "Error getting block info.");
   message("Info retrieved successfully for block: ", block);
 
-  // Warn that we don't currently support reading blocks with extended info.
+  // Nemesis uses "Empty" as the element type for blocks with no
+  // elements on the current processor.  There is no element conversion
+  // for that sentinel type, nor is one needed for an empty block.
+  const bool is_bezier = is_bezier_elem(elem_type.data());
+  const Conversion * conversion = nullptr;
+  if (num_elem_this_blk || is_bezier)
+    conversion = &get_conversion(std::string(elem_type.data()));
+
+  const bool is_c0polygon =
+    conversion && conversion->libmesh_elem_type() == C0POLYGON;
+  const bool is_c0polyhedron =
+    conversion && conversion->libmesh_elem_type() == C0POLYHEDRON;
+
+  // Warn or error when we don't currently support reading blocks with extended info.
   // Note: the docs say -1 will be returned for this but I found that it was
   // actually 0, so not sure which it will be in general.
-  if (!(num_edges_per_elem == 0) && !(num_edges_per_elem == -1))
+  if (is_c0polyhedron && !(num_edges_per_elem == 0) && !(num_edges_per_elem == -1))
+    libmesh_error_msg("Error: Exodus NFACED element blocks with edge "
+                      "connectivity are not currently supported.");
+  else if (!(num_edges_per_elem == 0) && !(num_edges_per_elem == -1))
     libmesh_warning("Exodus files with extended edge connectivity not currently supported.");
-  if (!(num_faces_per_elem == 0) && !(num_faces_per_elem == -1))
+  if (!is_c0polyhedron && !(num_faces_per_elem == 0) && !(num_faces_per_elem == -1))
     libmesh_warning("Exodus files with extended face connectivity not currently supported.");
 
   // If we have a Bezier element here, then we've packed constraint
   // vector connectivity at the end of the nodal connectivity, and
   // num_nodes_per_elem reflected both.
-  const bool is_bezier = is_bezier_elem(elem_type.data());
   if (is_bezier)
     {
-      const auto & conv = get_conversion(std::string(elem_type.data()));
-      num_nodes_per_elem = conv.n_nodes;
+      libmesh_assert(conversion);
+      num_nodes_per_elem = conversion->n_nodes;
+    }
+  else if (is_c0polygon)
+    {
+      elem_node_counts.resize(num_elem_this_blk);
+
+      if (!elem_node_counts.empty())
+        {
+          ex_err = exII::ex_get_entity_count_per_polyhedra
+            (ex_id,
+             exII::EX_ELEM_BLOCK,
+             block_ids[block],
+             elem_node_counts.data());
+          EX_CHECK_ERR(ex_err, "Error reading polygon node counts");
+        }
+
+      int counted_nodes = 0;
+      for (const auto count : elem_node_counts)
+        counted_nodes += count;
+
+      libmesh_error_msg_if(counted_nodes != num_node_data_per_elem,
+                           "Error: Exodus NSIDED block "
+                           << block_ids[block]
+                           << " says it has " << num_node_data_per_elem
+                           << " total node entries, but its per-element "
+                           << "node counts sum to " << counted_nodes << ".");
+
+      num_nodes_per_elem = 0;
+    }
+  else if (is_c0polyhedron)
+    {
+      if (c0polyhedron_face_connect.empty())
+        this->read_face_blocks();
+
+      elem_face_counts.resize(num_elem_this_blk);
+
+      if (!elem_face_counts.empty())
+        {
+          ex_err = exII::ex_get_entity_count_per_polyhedra
+            (ex_id,
+             exII::EX_ELEM_BLOCK,
+             block_ids[block],
+             elem_face_counts.data());
+          EX_CHECK_ERR(ex_err, "Error reading polyhedron face counts");
+        }
+
+      int counted_faces = 0;
+      for (const auto count : elem_face_counts)
+        counted_faces += count;
+
+      libmesh_error_msg_if(counted_faces != num_faces_per_elem,
+                           "Error: Exodus NFACED block "
+                           << block_ids[block]
+                           << " says it has " << num_faces_per_elem
+                           << " total face entries, but its per-element "
+                           << "face counts sum to " << counted_faces << ".");
+
+      num_nodes_per_elem = 0;
     }
   else
     num_nodes_per_elem = num_node_data_per_elem;
 
   if (verbose)
-    libMesh::out << "Read a block of " << num_elem_this_blk
-                 << " " << elem_type.data() << "(s)"
-                 << " having " << num_nodes_per_elem
-                 << " nodes per element." << std::endl;
+    {
+      libMesh::out << "Read a block of " << num_elem_this_blk
+                   << " " << elem_type.data() << "(s)";
+      if (is_c0polygon)
+        libMesh::out << " having " << num_node_data_per_elem
+                     << " total node entries.";
+      else if (is_c0polyhedron)
+        libMesh::out << " having " << num_faces_per_elem
+                     << " total face entries.";
+      else
+        libMesh::out << " having " << num_nodes_per_elem
+                     << " nodes per element.";
+      libMesh::out << std::endl;
+    }
 
   // Read in the connectivity of the elements of this block,
   // watching out for the case where we actually have no
   // elements in this block (possible with parallel files)
-  connect.resize(num_node_data_per_elem*num_elem_this_blk);
+  connect.resize(is_c0polygon ?
+                 num_node_data_per_elem :
+                 is_c0polyhedron ?
+                 num_faces_per_elem :
+                 num_node_data_per_elem*num_elem_this_blk);
 
   if (!connect.empty())
     {
       ex_err = exII::ex_get_conn(ex_id,
                                  exII::EX_ELEM_BLOCK,
                                  block_ids[block],
-                                 connect.data(), // node_conn
-                                 nullptr,        // elem_edge_conn (unused)
-                                 nullptr);       // elem_face_conn (unused)
+                                 is_c0polyhedron ? nullptr : connect.data(),
+                                 nullptr, // elem_edge_conn (unused)
+                                 is_c0polyhedron ? connect.data() : nullptr);
 
       EX_CHECK_ERR(ex_err, "Error reading block connectivity.");
       message("Connectivity retrieved successfully for block: ", block);
@@ -1251,9 +1603,8 @@ void ExodusII_IO_Helper::read_elem_in_block(int block)
               // for p>2 and aren't useful for p<2, and we don't
               // support anisotropic p...
 #ifndef NDEBUG
-              const auto & conv = get_conversion(std::string(elem_type.data()));
-
-              for (auto d : IntRange<int>(0, conv.dim))
+              libmesh_assert(conversion);
+              for (auto d : IntRange<int>(0, conversion->dim))
                 libmesh_assert_equal_to(bex_elem_degrees[d], 2);
 #endif
             }
@@ -1408,15 +1759,13 @@ void ExodusII_IO_Helper::read_edge_blocks(MeshBase & mesh)
 
           // Loop over indices in connectivity array, build edge elements,
           // look them up in the edge_map.
-          for (unsigned int i=0, sz=connect.size(); i<sz; i+=num_nodes_per_edge)
+          for (auto [i, sz] = std::make_tuple(0u, connect.size()); i<sz; i+=num_nodes_per_edge)
             {
               auto edge = Elem::build(conv.libmesh_elem_type());
               for (int n=0; n<num_nodes_per_edge; ++n)
                 {
-                  int exodus_node_id = connect[i+n];
-                  int exodus_node_id_zero_based = exodus_node_id - 1;
-                  int libmesh_node_id = node_num_map[exodus_node_id_zero_based] - 1;
-
+                  auto exodus_node_id = this->connect[i+n];
+                  dof_id_type libmesh_node_id = this->get_libmesh_node_id(exodus_node_id);
                   edge->set_node(n, mesh.node_ptr(libmesh_node_id));
                 }
 
@@ -1487,6 +1836,12 @@ void ExodusII_IO_Helper::read_elem_num_map ()
 
   if (num_elem)
     {
+      // The elem_num_map may contain ids larger than num_elem.  In
+      // other words, the elem_num_map is not necessarily just a
+      // permutation of the "trivial" 1,2,3,...  mapping, it can
+      // contain effectively "any" numbers. Therefore, to get
+      // "_end_elem_id", we need to check what the max entry in the
+      // elem_num_map is.
       auto it = std::max_element(elem_num_map.begin(), elem_num_map.end());
       _end_elem_id = *it;
     }
@@ -1527,7 +1882,7 @@ void ExodusII_IO_Helper::read_sideset_info()
       id_list.resize   (num_elem_all_sidesets);
     }
 
-  char name_buffer[MAX_STR_LENGTH+1];
+  char name_buffer[libmesh_max_str_length+1];
   for (int i=0; i<num_side_sets; ++i)
     {
       ex_err = exII::ex_get_name(ex_id, exII::EX_SIDE_SET,
@@ -1555,7 +1910,7 @@ void ExodusII_IO_Helper::read_nodeset_info()
       num_node_df_per_set.resize(num_node_sets);
     }
 
-  char name_buffer[MAX_STR_LENGTH+1];
+  char name_buffer[libmesh_max_str_length+1];
   for (int i=0; i<num_node_sets; ++i)
     {
       ex_err = exII::ex_get_name(ex_id, exII::EX_NODE_SET,
@@ -1595,7 +1950,7 @@ void ExodusII_IO_Helper::read_elemset_info()
       // libMesh::out << "num_elem_all_elemsets = " << num_elem_all_elemsets << std::endl;
     }
 
-  char name_buffer[MAX_STR_LENGTH+1];
+  char name_buffer[libmesh_max_str_length+1];
   for (int i=0; i<num_elem_sets; ++i)
     {
       ex_err = exII::ex_get_name(ex_id, exII::EX_ELEM_SET,
@@ -1755,7 +2110,7 @@ void ExodusII_IO_Helper::read_all_nodesets()
   EX_CHECK_ERR(ex_err, "Error reading concatenated nodesets");
 
   // Read the nodeset names from file!
-  char name_buffer[MAX_STR_LENGTH+1];
+  char name_buffer[libmesh_max_str_length+1];
   for (int i=0; i<num_node_sets; ++i)
     {
       ex_err = exII::ex_get_name
@@ -1863,7 +2218,7 @@ void ExodusII_IO_Helper::read_nodal_var_values(std::string nodal_var_name, int t
     }
 
   // Clear out any previously read nodal variable values
-  nodal_var_values.clear();
+  this->nodal_var_values.clear();
 
   std::vector<Real> unmapped_nodal_var_values(num_nodes);
 
@@ -1878,18 +2233,21 @@ void ExodusII_IO_Helper::read_nodal_var_values(std::string nodal_var_name, int t
      MappedInputVector(unmapped_nodal_var_values, _single_precision).data());
   EX_CHECK_ERR(ex_err, "Error reading nodal variable values!");
 
-  for (unsigned i=0; i<static_cast<unsigned>(num_nodes); i++)
+  for (auto i : make_range(num_nodes))
     {
-      libmesh_assert_less(i, this->node_num_map.size());
-
-      // Use the node_num_map to obtain the ID of this node in the Exodus file,
-      // and remember to subtract 1 since libmesh is zero-based and Exodus is 1-based.
-      const unsigned mapped_node_id = this->node_num_map[i] - 1;
-
-      libmesh_assert_less(i, unmapped_nodal_var_values.size());
+      // Determine the libmesh node id implied by "i". The
+      // get_libmesh_node_id() helper function expects a 1-based
+      // Exodus node id, so we construct the "implied" Exodus node id
+      // from "i" by adding 1.
+      //
+      // If the user has set the "set_unique_ids_from_maps" flag to
+      // true, then calling get_libmesh_node_id(i+1) will just return
+      // i, otherwise it will determine the value (with error
+      // checking) using this->node_num_map.
+      auto libmesh_node_id = this->get_libmesh_node_id(/*exodus_node_id=*/i+1);
 
       // Store the nodal value in the map.
-      nodal_var_values[mapped_node_id] = unmapped_nodal_var_values[i];
+      this->nodal_var_values[libmesh_node_id] = unmapped_nodal_var_values[i];
     }
 }
 
@@ -1937,7 +2295,7 @@ void ExodusII_IO_Helper::read_var_names_impl(const char * var_type,
     return;
 
   // Second read the actual names and convert them into a format we can use
-  NamesData names_table(count, MAX_STR_LENGTH);
+  NamesData names_table(count, libmesh_max_str_length);
 
   ex_err = exII::ex_get_var_names(ex_id,
                                   var_type,
@@ -2023,16 +2381,17 @@ ExodusII_IO_Helper::write_var_names_impl(const char * var_type,
 
   if (count > 0)
     {
-      NamesData names_table(count, MAX_STR_LENGTH);
+      NamesData names_table(count, _max_name_length);
 
       // Store the input names in the format required by Exodus.
       for (int i=0; i != count; ++i)
         {
-          if(names[i].length() > MAX_STR_LENGTH)
+          if(names[i].length() > _max_name_length)
             libmesh_warning(
-              "*** Warning, Exodus variable name \""
-              << names[i] << "\" too long (max " << MAX_STR_LENGTH
-              << " characters). Name will be truncated. ");
+              "*** Warning, Exodus variable name \"" <<
+              names[i] << "\" too long (current max " <<
+              _max_name_length << "/" << libmesh_max_str_length <<
+              " characters). Name will be truncated. ");
           names_table.push_back_entry(names[i]);
         }
 
@@ -2127,17 +2486,113 @@ void ExodusII_IO_Helper::read_elemental_var_values(std::string elemental_var_nam
 
       for (unsigned j=0; j<static_cast<unsigned>(num_elem_this_blk); j++)
         {
-          // Use the elem_num_map to obtain the ID of this element in the Exodus file,
-          // and remember to subtract 1 since libmesh is zero-based and Exodus is 1-based.
-          unsigned mapped_elem_id = this->elem_num_map[ex_el_num] - 1;
+          // Determine the libmesh id of the element with zero-based
+          // index "ex_el_num".  This function expects a one-based
+          // index, so we add 1 to ex_el_num when we pass it in.
+          auto libmesh_elem_id =
+            this->get_libmesh_elem_id(ex_el_num + 1);
 
           // Store the elemental value in the map.
-          elem_var_value_map[mapped_elem_id] = block_elem_var_values[j];
+          elem_var_value_map[libmesh_elem_id] = block_elem_var_values[j];
 
           // Go to the next sequential element ID.
           ex_el_num++;
         }
     }
+}
+
+
+
+dof_id_type ExodusII_IO_Helper::get_libmesh_node_id(int exodus_node_id)
+{
+  return this->get_libmesh_id(exodus_node_id, this->node_num_map);
+}
+
+dof_id_type ExodusII_IO_Helper::get_libmesh_elem_id(int exodus_elem_id)
+{
+  return this->get_libmesh_id(exodus_elem_id, this->elem_num_map);
+}
+
+dof_id_type
+ExodusII_IO_Helper::get_libmesh_id(int exodus_id,
+                                   const std::vector<int> & num_map)
+{
+  // The input exodus_id is assumed to be a (1-based) index into
+  // the {node,elem}_num_map, so in order to use exodus_id as an index
+  // in C++, we need to first make it zero-based.
+  auto exodus_id_zero_based =
+    cast_int<dof_id_type>(exodus_id - 1);
+
+  // Throw an informative error message rather than accessing past the
+  // end of the provided num_map. If we are setting Elem unique_ids
+  // based on the num_map, we don't need to do this check.
+  if (!this->set_unique_ids_from_maps)
+    libmesh_error_msg_if(exodus_id_zero_based >= num_map.size(),
+                         "Cannot get LibMesh id for Exodus id: " << exodus_id);
+
+  // If the user set the flag which stores Exodus node/elem ids as
+  // unique_ids instead of regular ids, then the libmesh id we are
+  // looking for is actually just "exodus_id_zero_based". Otherwise,
+  // we need to look up the Node/Elem's id in the provided num_map,
+  // *and* then subtract 1 from that because the entries in the
+  // num_map are also 1-based.
+  dof_id_type libmesh_id =
+    this->set_unique_ids_from_maps ?
+    cast_int<dof_id_type>(exodus_id_zero_based) :
+    cast_int<dof_id_type>(num_map[exodus_id_zero_based] - 1);
+
+  return libmesh_id;
+}
+
+
+
+void
+ExodusII_IO_Helper::
+conditionally_set_node_unique_id(MeshBase & mesh, Node * node, int zero_based_node_num_map_index)
+{
+  this->set_dof_object_unique_id(mesh, node, libmesh_vector_at(this->node_num_map, zero_based_node_num_map_index));
+}
+
+void
+ExodusII_IO_Helper::
+conditionally_set_elem_unique_id(MeshBase & mesh, Elem * elem, int zero_based_elem_num_map_index)
+{
+  this->set_dof_object_unique_id(mesh, elem, libmesh_vector_at(this->elem_num_map, zero_based_elem_num_map_index));
+}
+
+void
+ExodusII_IO_Helper::set_dof_object_unique_id(
+  MeshBase & mesh,
+  DofObject * dof_object,
+  int exodus_mapped_id)
+{
+  if (this->set_unique_ids_from_maps)
+  {
+    // Exodus ids are always 1-based while libmesh ids are always
+    // 0-based, so to make a libmesh unique_id here, we subtract 1
+    // from the exodus_mapped_id to make it 0-based.
+    auto exodus_mapped_id_zero_based =
+      cast_int<dof_id_type>(exodus_mapped_id - 1);
+
+    // Set added_node's unique_id to "exodus_mapped_id_zero_based".
+    dof_object->set_unique_id(cast_int<unique_id_type>(exodus_mapped_id_zero_based));
+
+    // Normally the Mesh is responsible for setting the unique_ids
+    // of Nodes/Elems in a consistent manner, so when we set the unique_id
+    // of a Node/Elem manually based on the {node,elem}_num_map, we need to
+    // make sure that the "next" unique id assigned by the Mesh
+    // will still be valid. We do this by making sure that the
+    // next_unique_id is greater than the one we set manually. The
+    // APIs for doing this are only defined when unique ids are
+    // enabled.
+#ifdef LIBMESH_ENABLE_UNIQUE_ID
+    unique_id_type next_unique_id = mesh.next_unique_id();
+    mesh.set_next_unique_id(std::max(next_unique_id, static_cast<unique_id_type>(exodus_mapped_id_zero_based + 1)));
+#else
+    // Avoid compiler warnings about the unused variable
+    libmesh_ignore(mesh);
+#endif
+  }
 }
 
 
@@ -2192,6 +2647,13 @@ void ExodusII_IO_Helper::create(std::string filename)
 
       EX_CHECK_ERR(ex_id, "Error creating ExodusII/Nemesis mesh file.");
 
+      // We don't have access to the names we might be writing until we
+      // write them, so we can't set a guaranteed max name length here.
+      // But it looks like the most ExodusII can support is 80, so we'll
+      // just waste 48 bytes here and there.
+      ex_err = exII::ex_set_max_name_length(ex_id, _max_name_length);
+      EX_CHECK_ERR(ex_err, "Error setting max ExodusII name length.");
+
       if (verbose)
         libMesh::out << "File created successfully." << std::endl;
     }
@@ -2214,12 +2676,27 @@ void ExodusII_IO_Helper::initialize(std::string str_title, const MeshBase & mesh
   const BoundaryInfo & bi = mesh.get_boundary_info();
   num_edge = bi.n_edge_conds();
 
-  // We need to know about all processors' subdomains
-  subdomain_id_type subdomain_id_end = 0;
-  auto subdomain_map = build_subdomain_map(mesh, _add_sides, subdomain_id_end);
-
   num_elem = n_active_elem;
   num_nodes = 0;
+  num_face = 0;
+  num_face_blk = 0;
+
+  dof_id_type local_num_c0polyhedron_faces = 0;
+  bool has_c0polyhedron = false;
+  for (const auto & elem : mesh.active_local_element_ptr_range())
+    if (elem->type() == C0POLYHEDRON)
+      {
+        has_c0polyhedron = true;
+        local_num_c0polyhedron_faces += elem->n_sides();
+      }
+
+  mesh.comm().sum(local_num_c0polyhedron_faces);
+  mesh.comm().max(has_c0polyhedron);
+  if (has_c0polyhedron)
+    {
+      num_face = cast_int<int>(local_num_c0polyhedron_faces);
+      num_face_blk = 1;
+    }
 
   // If we're adding face elements they'll need copies of their nodes.
   // We also have to count of how many nodes (and gaps between nodes!)
@@ -2286,6 +2763,13 @@ void ExodusII_IO_Helper::initialize(std::string str_title, const MeshBase & mesh
 
   if ((_run_only_on_proc0) && (this->processor_id() != 0))
     return;
+
+  // We need to know about all processors' subdomains
+  subdomain_id_type subdomain_id_end = 0;
+  auto subdomain_map = build_subdomain_map(mesh,
+                                           _add_sides,
+                                           /*reduce=*/!_run_only_on_proc0,
+                                           subdomain_id_end);
 
   if (!use_discontinuous)
     {
@@ -2393,6 +2877,8 @@ void ExodusII_IO_Helper::initialize(std::string str_title, const MeshBase & mesh
   params.num_elem_sets = num_elem_sets;
   params.num_edge_blk = num_edge_blk;
   params.num_edge = num_edge;
+  params.num_face_blk = num_face_blk;
+  params.num_face = num_face;
 
   ex_err = exII::ex_put_init_ext(ex_id, &params);
   EX_CHECK_ERR(ex_err, "Error initializing new Exodus file.");
@@ -2433,12 +2919,22 @@ void ExodusII_IO_Helper::write_nodal_coordinates(const MeshBase & mesh, bool use
 #endif
   };
 
-  // And in the node_num_map - since the nodes aren't organized in
-  // blocks, libmesh will always write out the identity map
-  // here... unless there has been some refinement and coarsening, or
-  // node deletion without a corresponding call to contract(). You
-  // need to write this any time there could be 'holes' in the node
-  // numbering, so we write it every time.
+  // And in the node_num_map. If the user has set the
+  // _set_unique_ids_from_maps flag, then we will write the Node
+  // unique_ids to the node_num_map, otherwise we will just write a
+  // trivial node_num_map, since in that we don't write the unique_id
+  // information to the Exodus file. In other words, set the
+  // _set_unique_ids_from_maps flag to true on both the reading and
+  // writing ExodusII_IO objects if you want to preserve the
+  // node_num_map information without actually renumbering the Nodes
+  // in libmesh according to the node_num_map.
+  //
+  // One reason why you might not want to actually renumber the Nodes
+  // in libmesh according to the node_num_map is that it can introduce
+  // undesirable large "gaps" in the numbering, e.g. Nodes numbered
+  // [0, 1, 1000, 10001] which is not ideal for the ReplicatedMesh
+  // _nodes data structure, which stores the Nodes in a contiguous
+  // array based on Node id.
 
   // Let's skip the node_num_map in the discontinuous and add_sides
   // cases, since we're effectively duplicating nodes for the sake of
@@ -2462,17 +2958,27 @@ void ExodusII_IO_Helper::write_nodal_coordinates(const MeshBase & mesh, bool use
 
           // Fill in node_num_map entry with the proper (1-based) node
           // id, unless we're not going to be able to keep the map up
-          // later.
+          // later. If the user has chosen to _set_unique_ids_from_maps,
+          // then we fill up the node_num_map with (1-based) unique
+          // ids rather than node ids.
           if (!_add_sides)
-            node_num_map.push_back(node.id() + 1);
+            {
+              if (this->set_unique_ids_from_maps)
+                node_num_map.push_back(node.unique_id() + 1);
+              else
+                node_num_map.push_back(node.id() + 1);
+            }
 
-          // Also map the zero-based libmesh node id to the 1-based
-          // Exodus ID it will be assigned (this is equivalent to the
-          // current size of the x vector).
+          // Also map the zero-based libmesh node id to the (1-based)
+          // index in the node_num_map it corresponds to
+          // (this is equivalent to the current size of the "x" vector,
+          // so we just use x.size()). This map is used to look up
+          // an Exodus Node id given a libMesh Node id, so it does
+          // involve unique_ids.
           libmesh_node_num_to_exodus[ cast_int<int>(node.id()) ] = cast_int<int>(x.size());
-        }
+        } // end for (node_ptr)
     }
-  else
+  else // use_discontinuous
     {
       for (const auto & elem : mesh.active_element_ptr_range())
         for (const Node & node : elem->node_ref_range())
@@ -2541,13 +3047,21 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
 {
   LOG_SCOPE("write_elements()", "ExodusII_IO_Helper");
 
+  if ((_run_only_on_proc0) && (this->processor_id() != 0))
+    return;
+
   // Map from block ID to a vector of element IDs in that block.  Element
   // IDs are now of type dof_id_type, subdomain IDs are of type subdomain_id_type.
   subdomain_id_type subdomain_id_end = 0;
-  auto subdomain_map = build_subdomain_map(mesh, _add_sides, subdomain_id_end);
+  auto subdomain_map = build_subdomain_map(mesh,
+                                           _add_sides,
+                                           /*reduce=*/!_run_only_on_proc0,
+                                           subdomain_id_end);
 
-  if ((_run_only_on_proc0) && (this->processor_id() != 0))
-    return;
+  // Allocate the polyhedron face block ID after both mesh subdomains and
+  // any blocks synthesized for visualization sides.
+  const int c0polyhedron_face_block_id = subdomain_map.empty() ? 0 :
+    cast_int<int>(subdomain_map.rbegin()->first) + 1;
 
   // element map vector
   num_elem_blk = cast_int<int>(subdomain_map.size());
@@ -2559,15 +3073,19 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
   std::vector<int> num_edges_per_elem_vec;
   std::vector<int> num_faces_per_elem_vec;
   std::vector<int> num_attr_vec;
-  NamesData elem_type_table(num_elem_blk, MAX_STR_LENGTH);
+  NamesData elem_type_table(num_elem_blk, _max_name_length);
 
   // Note: It appears that there is a bug in exodusII::ex_put_name where
   // the index returned from the ex_id_lkup is erroneously used.  For now
   // the work around is to use the alternative function ex_put_names, but
   // this function requires a char ** data structure.
-  NamesData names_table(num_elem_blk, MAX_STR_LENGTH);
+  NamesData names_table(num_elem_blk, _max_name_length);
 
   num_elem = 0;
+  bool has_c0polygon_blocks = false;
+  bool has_c0polyhedron_blocks = false;
+  int c0polyhedron_total_faces = 0;
+  int c0polyhedron_total_face_nodes = 0;
 
   // counter indexes into the block_ids vector
   unsigned int counter = 0;
@@ -2593,8 +3111,49 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
           libmesh_assert(!element_id_vec.empty());
           num_elem_this_blk_vec.push_back
             (cast_int<int>(element_id_vec.size()));
-          names_table.push_back_entry
-            (mesh.subdomain_name(subdomain_id));
+
+          // A block id normally *is* a subdomain id, but a subdomain that
+          // contains more than one element type is split across several
+          // blocks by build_subdomain_map(): only its first element type
+          // keeps the subdomain id, while every other type gets a
+          // synthesized block id allocated above all subdomain ids.  We
+          // detect such synthesized blocks from the mismatch between the
+          // block id and the actual subdomain of the elements it holds.
+          const subdomain_id_type elem_subdomain_id =
+            mesh.elem_ref(element_id_vec[0]).subdomain_id();
+          const bool is_synthesized_block = (subdomain_id != elem_subdomain_id);
+
+          std::string block_name = mesh.subdomain_name(elem_subdomain_id);
+
+          if (is_synthesized_block)
+            {
+              // Suffix the (original) subdomain's name with the element
+              // type, so the synthesized block is identifiable and its
+              // name stays distinct from the block that kept the
+              // subdomain id.  This block becomes its own subdomain when
+              // the file is read back in.
+              const std::string type_suffix = Utility::enum_to_string<ElemType>(elem_t);
+              block_name = block_name.empty()
+                ? (std::to_string(elem_subdomain_id) + "_" + type_suffix)
+                : (block_name + "_" + type_suffix);
+
+              // Informational: keep it to one rank so parallel (Nemesis)
+              // writes will not repeat it once per processor.
+              // NOTE this might miss logs if only occurs on other ranks
+              if (this->processor_id() == 0)
+                libMesh::out << "ExodusII_IO: subdomain " << elem_subdomain_id
+                             << " contains more than one element type; writing its "
+                             << type_suffix << " elements to a new block \"" << block_name
+                             << "\" (block id " << subdomain_id
+                             << ")"
+                             << std::endl;
+            }
+
+          if (block_name.empty() && elem_t == C0POLYGON)
+            block_name = "NSIDED_" + std::to_string(counter + 1);
+          if (block_name.empty() && elem_t == C0POLYHEDRON)
+            block_name = "NFACED_" + std::to_string(counter + 1);
+          names_table.push_back_entry(block_name);
         }
 
       num_elem += num_elem_this_blk_vec.back();
@@ -2603,21 +3162,82 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
       // Note that Exodus assumes all elements in a block are of the same type!
       // We are using that same assumption here!
       const auto & conv = get_conversion(elem_t);
-      num_nodes_per_elem = Elem::type_to_n_nodes_map[elem_t];
-      if (Elem::type_to_n_nodes_map[elem_t] == invalid_uint)
-        libmesh_not_implemented_msg("Support for Polygons/Polyhedra not yet implemented");
+      int num_edges_per_elem = 0;
+      int num_faces_per_elem = 0;
+      if (elem_t == C0POLYGON)
+        {
+          if (subdomain_id >= subdomain_id_end)
+            libmesh_not_implemented_msg("Support for C0POLYGON side blocks not yet implemented");
+
+          has_c0polygon_blocks = true;
+          num_nodes_per_elem = 0;
+
+          for (auto elem_id : element_id_vec)
+            {
+              const Elem & elem = mesh.elem_ref(elem_id);
+
+              libmesh_error_msg_if(elem.type() != C0POLYGON,
+                                   "Error: Exodus requires all elements with a given subdomain ID "
+                                   "to be the same type.\n"
+                                   << "Can't write both "
+                                   << Utility::enum_to_string(elem.type())
+                                   << " and C0POLYGON in the same block!");
+
+              num_nodes_per_elem += cast_int<int>(elem.n_nodes());
+            }
+        }
+      else if (elem_t == C0POLYHEDRON)
+        {
+          if (subdomain_id >= subdomain_id_end)
+            libmesh_not_implemented_msg("Support for C0POLYHEDRON side blocks not yet implemented");
+
+          has_c0polyhedron_blocks = true;
+          num_nodes_per_elem = 0;
+
+          for (auto elem_id : element_id_vec)
+            {
+              const Elem & elem = mesh.elem_ref(elem_id);
+
+              libmesh_error_msg_if(elem.type() != C0POLYHEDRON,
+                                   "Error: Exodus requires all elements with a given subdomain ID "
+                                   "to be the same type.\n"
+                                   << "Can't write both "
+                                   << Utility::enum_to_string(elem.type())
+                                   << " and C0POLYHEDRON in the same block!");
+
+              const int elem_n_sides = cast_int<int>(elem.n_sides());
+              num_faces_per_elem += elem_n_sides;
+              c0polyhedron_total_faces += elem_n_sides;
+
+              for (auto s : elem.side_index_range())
+                c0polyhedron_total_face_nodes += cast_int<int>(elem.nodes_on_side(s).size());
+            }
+        }
+      else
+        {
+          num_nodes_per_elem = Elem::type_to_n_nodes_map[elem_t];
+          if (Elem::type_to_n_nodes_map[elem_t] == invalid_uint)
+            libmesh_not_implemented_msg("Support for Polygons/Polyhedra not yet implemented");
+        }
 
       elem_blk_id.push_back(subdomain_id);
       elem_type_table.push_back_entry(conv.exodus_elem_type().c_str());
       num_nodes_per_elem_vec.push_back(num_nodes_per_elem);
       num_attr_vec.push_back(0); // we don't currently use elem block attributes.
-      num_edges_per_elem_vec.push_back(0); // We don't currently store any edge blocks
-      num_faces_per_elem_vec.push_back(0); // We don't currently store any face blocks
+      num_edges_per_elem_vec.push_back(num_edges_per_elem); // We don't currently store any edge blocks
+      num_faces_per_elem_vec.push_back(num_faces_per_elem);
       ++counter;
     }
 
-  elem_num_map.resize(num_elem);
-  std::vector<int>::iterator curr_elem_map_end = elem_num_map.begin();
+  if (has_c0polyhedron_blocks)
+    {
+      libmesh_assert_equal_to(num_face_blk, 1);
+      libmesh_assert_equal_to(num_face, c0polyhedron_total_faces);
+    }
+
+  // Here we reserve() space so that we can push_back() onto the
+  // elem_num_map in the loops below.
+  this->elem_num_map.reserve(num_elem);
 
   // In the case of discontinuous plotting we initialize a map from
   // (element, node) pairs to the corresponding discontinuous node index.
@@ -2745,14 +3365,17 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
   // be passed to exII::ex_put_concat_all_blocks() at the same time as the
   // information about elem blocks.
   std::vector<int> edge_blk_id;
-  NamesData edge_type_table(num_edge_blk, MAX_STR_LENGTH);
+  NamesData edge_type_table(num_edge_blk, _max_name_length);
   std::vector<int> num_edge_this_blk_vec;
   std::vector<int> num_nodes_per_edge_vec;
   std::vector<int> num_attr_edge_vec;
 
   // We also build a data structure of edge block names which can
   // later be passed to exII::ex_put_names().
-  NamesData edge_block_names_table(num_edge_blk, MAX_STR_LENGTH);
+  NamesData edge_block_names_table(num_edge_blk, _max_name_length);
+  NamesData face_block_names_table(num_face_blk, _max_name_length);
+  if (has_c0polyhedron_blocks)
+    face_block_names_table.push_back_entry("NSIDED_FACES");
 
   // Note: We are going to use the edge **boundary** ids as **block** ids.
   for (const auto & pr : edge_id_to_conn)
@@ -2778,41 +3401,91 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
       edge_block_names_table.push_back_entry(bi.get_edgeset_name(id));
     }
 
-  // Zero-initialize and then fill in an exII::ex_block_params struct
-  // with the data we have collected. This new API replaces the old
-  // exII::ex_put_concat_elem_block() API, and will eventually allow
-  // us to also allocate space for edge/face blocks if desired.
-  //
-  // TODO: It seems like we should be able to take advantage of the
-  // optimization where you set define_maps==1, but when I tried this
-  // I got the error: "failed to find node map size". I think the
-  // problem is that we need to first specify a nonzero number of
-  // node/elem maps during the call to ex_put_init_ext() in order for
-  // this to work correctly.
-  exII::ex_block_params params = {};
-
-  // Set pointers for information about elem blocks.
-  params.elem_blk_id = elem_blk_id.data();
-  params.elem_type = elem_type_table.get_char_star_star();
-  params.num_elem_this_blk = num_elem_this_blk_vec.data();
-  params.num_nodes_per_elem = num_nodes_per_elem_vec.data();
-  params.num_edges_per_elem = num_edges_per_elem_vec.data();
-  params.num_faces_per_elem = num_faces_per_elem_vec.data();
-  params.num_attr_elem = num_attr_vec.data();
-  params.define_maps = 0;
-
-  // Set pointers to edge block information only if we actually have some.
-  if (num_edge_blk)
+  if (has_c0polygon_blocks || has_c0polyhedron_blocks)
     {
-      params.edge_blk_id = edge_blk_id.data();
-      params.edge_type = edge_type_table.get_char_star_star();
-      params.num_edge_this_blk = num_edge_this_blk_vec.data();
-      params.num_nodes_per_edge = num_nodes_per_edge_vec.data();
-      params.num_attr_edge = num_attr_edge_vec.data();
-    }
+      // ex_put_concat_all_blocks() does not define the per-polytope
+      // entity count arrays required by NSIDED/NFACED blocks in all supported
+      // Exodus versions. Define blocks individually through ex_put_block().
+      if (has_c0polyhedron_blocks)
+        {
+          ex_err = exII::ex_put_block(ex_id,
+                                      exII::EX_FACE_BLOCK,
+                                      c0polyhedron_face_block_id,
+                                      "NSIDED",
+                                      c0polyhedron_total_faces,
+                                      c0polyhedron_total_face_nodes,
+                                      0,
+                                      0,
+                                      0);
+          EX_CHECK_ERR(ex_err, "Error writing polyhedron face block.");
+        }
 
-  ex_err = exII::ex_put_concat_all_blocks(ex_id, &params);
-  EX_CHECK_ERR(ex_err, "Error writing element blocks.");
+      for (auto i : index_range(elem_blk_id))
+        {
+          ex_err = exII::ex_put_block(ex_id,
+                                      exII::EX_ELEM_BLOCK,
+                                      elem_blk_id[i],
+                                      elem_type_table.get_char_star(cast_int<int>(i)),
+                                      num_elem_this_blk_vec[i],
+                                      num_nodes_per_elem_vec[i],
+                                      num_edges_per_elem_vec[i],
+                                      num_faces_per_elem_vec[i],
+                                      num_attr_vec[i]);
+          EX_CHECK_ERR(ex_err, "Error writing element block.");
+        }
+
+      for (auto i : index_range(edge_blk_id))
+        {
+          ex_err = exII::ex_put_block(ex_id,
+                                      exII::EX_EDGE_BLOCK,
+                                      edge_blk_id[i],
+                                      edge_type_table.get_char_star(cast_int<int>(i)),
+                                      num_edge_this_blk_vec[i],
+                                      num_nodes_per_edge_vec[i],
+                                      0,
+                                      0,
+                                      num_attr_edge_vec[i]);
+          EX_CHECK_ERR(ex_err, "Error writing edge block.");
+        }
+    }
+  else
+    {
+      // Zero-initialize and then fill in an exII::ex_block_params struct
+      // with the data we have collected. This new API replaces the old
+      // exII::ex_put_concat_elem_block() API, and will eventually allow
+      // us to also allocate space for edge/face blocks if desired.
+      //
+      // TODO: It seems like we should be able to take advantage of the
+      // optimization where you set define_maps==1, but when I tried this
+      // I got the error: "failed to find node map size". I think the
+      // problem is that we need to first specify a nonzero number of
+      // node/elem maps during the call to ex_put_init_ext() in order for
+      // this to work correctly.
+      exII::ex_block_params params = {};
+
+      // Set pointers for information about elem blocks.
+      params.elem_blk_id = elem_blk_id.data();
+      params.elem_type = elem_type_table.get_char_star_star();
+      params.num_elem_this_blk = num_elem_this_blk_vec.data();
+      params.num_nodes_per_elem = num_nodes_per_elem_vec.data();
+      params.num_edges_per_elem = num_edges_per_elem_vec.data();
+      params.num_faces_per_elem = num_faces_per_elem_vec.data();
+      params.num_attr_elem = num_attr_vec.data();
+      params.define_maps = 0;
+
+      // Set pointers to edge block information only if we actually have some.
+      if (num_edge_blk)
+        {
+          params.edge_blk_id = edge_blk_id.data();
+          params.edge_type = edge_type_table.get_char_star_star();
+          params.num_edge_this_blk = num_edge_this_blk_vec.data();
+          params.num_nodes_per_edge = num_nodes_per_edge_vec.data();
+          params.num_attr_edge = num_attr_edge_vec.data();
+        }
+
+      ex_err = exII::ex_put_concat_all_blocks(ex_id, &params);
+      EX_CHECK_ERR(ex_err, "Error writing element blocks.");
+    }
 
   // This counter is used to fill up the libmesh_elem_num_to_exodus map in the loop below.
   unsigned libmesh_elem_num_to_exodus_counter = 0;
@@ -2820,7 +3493,35 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
   // We need these later if we're adding fake sides, but we don't need
   // to recalculate it.
   auto num_elem_this_blk_it = num_elem_this_blk_vec.begin();
+
+  // We write "fake" ids to the elem_num_map when adding fake sides.
+  // I don't think it's too important exactly what fake ids are used,
+  // as long as they don't conflict with any other ids that are
+  // already in the elem_num_map.
   auto next_fake_id = mesh.max_elem_id() + 1; // 1-based numbering in Exodus
+#ifdef LIBMESH_ENABLE_UNIQUE_ID
+  if (this->set_unique_ids_from_maps)
+    next_fake_id = mesh.next_unique_id();
+#endif
+
+  std::vector<int> face_connect;
+  std::vector<int> c0polyhedron_face_node_counts;
+  face_connect.reserve(c0polyhedron_total_face_nodes);
+  c0polyhedron_face_node_counts.reserve(c0polyhedron_total_faces);
+  int next_c0polyhedron_face_id = 1;
+
+  const auto get_exodus_node_id = [&](const Elem &elem,
+                                  dof_id_type elem_id,
+                                  unsigned int elem_node_index)
+                                   -> int
+  {
+    if (!use_discontinuous)
+    return libmesh_map_find(libmesh_node_num_to_exodus,
+                            cast_int<int>(elem.node_id(elem_node_index)));
+
+    return cast_int<int>(libmesh_map_find(discontinuous_node_indices,
+                                          std::make_pair(elem_id, elem_node_index)));
+  };
 
   for (auto & [subdomain_id, element_id_vec] : subdomain_map)
     {
@@ -2833,17 +3534,81 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
         mesh.elem_ref(element_id_vec[0]).type();
 
       const auto & conv = get_conversion(elem_t);
-      num_nodes_per_elem = Elem::type_to_n_nodes_map[elem_t];
-      if (Elem::type_to_n_nodes_map[elem_t] == invalid_uint)
-        libmesh_not_implemented_msg("Support for Polygons/Polyhedra not yet implemented");
+      const bool is_c0polygon_block = (elem_t == C0POLYGON);
+      const bool is_c0polyhedron_block = (elem_t == C0POLYHEDRON);
+      const bool is_variable_connectivity_block =
+        is_c0polygon_block || is_c0polyhedron_block;
+      std::vector<int> c0polygon_node_counts;
+      std::vector<int> c0polyhedron_face_counts;
+
+      if (is_variable_connectivity_block && subdomain_id >= subdomain_id_end)
+        libmesh_not_implemented_msg("Support for " <<
+                                    Utility::enum_to_string(elem_t) <<
+                                    " side blocks not yet implemented");
+
+      if (!is_variable_connectivity_block)
+        {
+          num_nodes_per_elem = Elem::type_to_n_nodes_map[elem_t];
+          if (Elem::type_to_n_nodes_map[elem_t] == invalid_uint)
+            libmesh_not_implemented_msg("Support for Polygons/Polyhedra not yet implemented");
+        }
 
       // If this is a *real* block, we just loop over vectors of
       // element ids to add.
       if (subdomain_id < subdomain_id_end)
       {
-      connect.resize(element_id_vec.size()*num_nodes_per_elem);
+        if (is_variable_connectivity_block)
+            connect.clear();
+        if (is_c0polygon_block)
+            c0polygon_node_counts.reserve(element_id_vec.size());
+        else if (is_c0polyhedron_block)
+            c0polyhedron_face_counts.reserve(element_id_vec.size());
+        else
+          connect.resize(element_id_vec.size()*num_nodes_per_elem);
 
-      for (auto i : index_range(element_id_vec))
+        const auto add_c0polygon_connectivity =
+            [&](const Elem &elem, dof_id_type elem_id)
+        {
+          c0polygon_node_counts.push_back(cast_int<int>(elem.n_nodes()));
+          for (auto elem_node_index : elem.node_index_range())
+            connect.push_back(get_exodus_node_id(elem, elem_id, elem_node_index));
+
+        };
+
+        const auto add_c0polyhedron_connectivity =
+            [&](const Elem &elem, dof_id_type elem_id)
+        {
+          c0polyhedron_face_counts.push_back(cast_int<int>(elem.n_sides()));
+
+          for (auto s: elem.side_index_range())
+          {
+            connect.push_back(next_c0polyhedron_face_id++);
+
+            const std::vector<unsigned int> side_nodes = elem.nodes_on_side(s);
+            c0polyhedron_face_node_counts.push_back(cast_int<int>(side_nodes.size()));
+
+            for (const auto elem_node_index : side_nodes)
+            face_connect.push_back(
+              get_exodus_node_id(elem, elem_id, elem_node_index));
+          }
+        };
+
+        const auto add_fixed_connectivity =
+          [&](const Elem &elem, dof_id_type elem_id, std::size_t elem_index)
+        {
+          for (unsigned int j = 0;
+              j < static_cast<unsigned int>(num_nodes_per_elem);
+              ++j)
+          {
+            const auto connect_index =
+              cast_int<unsigned int>((elem_index * num_nodes_per_elem) + j);
+            const auto elem_node_index = conv.get_inverse_node_map(j);
+            connect[connect_index] =
+              get_exodus_node_id(elem, elem_id, elem_node_index);
+          }
+        };
+
+        for (auto i : index_range(element_id_vec))
         {
           unsigned int elem_id = element_id_vec[i];
           libmesh_elem_num_to_exodus[elem_id] = ++libmesh_elem_num_to_exodus_counter; // 1-based indexing for Exodus
@@ -2868,47 +3633,27 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
                                << Utility::enum_to_string(conv.libmesh_elem_type())
                                << " in the same block!");
 
-          for (unsigned int j=0; j<static_cast<unsigned int>(num_nodes_per_elem); ++j)
-            {
-              unsigned int connect_index   = cast_int<unsigned int>((i*num_nodes_per_elem)+j);
-              unsigned elem_node_index = conv.get_inverse_node_map(j); // inverse node map is for writing.
-              if (!use_discontinuous)
-                {
-                  // The global id for the current node in libmesh.
-                  dof_id_type libmesh_node_id = elem.node_id(elem_node_index);
+          if (is_c0polygon_block)
+            add_c0polygon_connectivity(elem, elem_id);
+          else if (is_c0polyhedron_block)
+            add_c0polyhedron_connectivity(elem, elem_id);
+          else
+            add_fixed_connectivity(elem, elem_id, i);
 
-                  // Write the Exodus global node id associated with
-                  // this libmesh node number to the connectivity
-                  // array, or throw an error if it's not found.
-                  connect[connect_index] =
-                    libmesh_map_find(libmesh_node_num_to_exodus,
-                                     cast_int<int>(libmesh_node_id));
-                }
-              else
-                {
-                  // Look up the (elem_id, elem_node_index) pair in the map.
-                  connect[connect_index] =
-                    libmesh_map_find(discontinuous_node_indices,
-                                     std::make_pair(elem_id, elem_node_index));
-                }
-            }
-        }
+          // push_back() either elem_id+1 or the current Elem's
+          // unique_id+1 into the elem_num_map, depending on the value
+          // of the set_unique_ids_from_maps flag.
+          if (this->set_unique_ids_from_maps)
+            this->elem_num_map.push_back(elem.unique_id() + 1);
+          else
+            this->elem_num_map.push_back(elem_id + 1);
 
-        // This transform command stores its result in a range that
-        // begins at the third argument, so this command is adding
-        // values to the elem_num_map vector starting from
-        // curr_elem_map_end.  Here we add 1 to each id to make a
-        // 1-based exodus file.
-        curr_elem_map_end = std::transform
-          (element_id_vec.begin(),
-           element_id_vec.end(),
-           curr_elem_map_end,
-           [](dof_id_type id){return id+1;});
+        } // end for(i)
       }
-      // If this is a "fake" block of added sides, we build those as
-      // we go.
-      else
+      else // subdomain_id >= subdomain_id_end
       {
+        // If this is a "fake" block of added sides, we build those as
+        // we go.
         libmesh_assert(_add_sides);
 
         libmesh_assert(num_elem_this_blk_it != num_elem_this_blk_vec.end());
@@ -2944,12 +3689,11 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
               }
           }
 
-        auto old_curr_map_end = curr_elem_map_end;
-        curr_elem_map_end += num_elem_this_blk;
-
-        std::generate
-          (old_curr_map_end, curr_elem_map_end,
-           [&next_fake_id](){return next_fake_id++;});
+        // Store num_elem_this_blk "fake" ids into the
+        // elem_num_map. Use a traditional for-loop to avoid unused
+        // variable warnings about the loop counter.
+        for (int i=0; i<num_elem_this_blk; ++i)
+          this->elem_num_map.push_back(next_fake_id++);
       }
 
       ++num_elem_this_blk_it;
@@ -2958,10 +3702,52 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
         (ex_id,
          exII::EX_ELEM_BLOCK,
          subdomain_id,
-         connect.data(), // node_conn
-         nullptr,        // elem_edge_conn (unused)
-         nullptr);       // elem_face_conn (unused)
+         is_c0polyhedron_block ? nullptr : connect.data(), // node_conn
+         nullptr,                                          // elem_edge_conn (unused)
+         is_c0polyhedron_block ? connect.data() : nullptr);
       EX_CHECK_ERR(ex_err, "Error writing element connectivities");
+
+      if (is_c0polygon_block)
+        {
+          ex_err = exII::ex_put_entity_count_per_polyhedra
+            (ex_id,
+             exII::EX_ELEM_BLOCK,
+             subdomain_id,
+             c0polygon_node_counts.data());
+          EX_CHECK_ERR(ex_err, "Error writing polygon node counts");
+        }
+      if (is_c0polyhedron_block)
+        {
+          ex_err = exII::ex_put_entity_count_per_polyhedra
+            (ex_id,
+             exII::EX_ELEM_BLOCK,
+             subdomain_id,
+             c0polyhedron_face_counts.data());
+          EX_CHECK_ERR(ex_err, "Error writing polyhedron face counts");
+        }
+    } // end for (auto & [subdomain_id, element_id_vec] : subdomain_map)
+
+  if (has_c0polyhedron_blocks)
+    {
+      libmesh_assert_equal_to(c0polyhedron_face_node_counts.size(),
+                              cast_int<std::size_t>(num_face));
+      libmesh_assert_equal_to(next_c0polyhedron_face_id, num_face + 1);
+
+      ex_err = exII::ex_put_conn
+        (ex_id,
+         exII::EX_FACE_BLOCK,
+         c0polyhedron_face_block_id,
+         face_connect.data(), // node_conn
+         nullptr,             // elem_edge_conn (unused)
+         nullptr);            // elem_face_conn (unused)
+      EX_CHECK_ERR(ex_err, "Error writing polyhedron face connectivities");
+
+      ex_err = exII::ex_put_entity_count_per_polyhedra
+        (ex_id,
+         exII::EX_FACE_BLOCK,
+         c0polyhedron_face_block_id,
+         c0polyhedron_face_node_counts.data());
+      EX_CHECK_ERR(ex_err, "Error writing polyhedron face node counts");
     }
 
   // write out the element number map that we created
@@ -2973,6 +3759,15 @@ void ExodusII_IO_Helper::write_elements(const MeshBase & mesh, bool use_disconti
     {
       ex_err = exII::ex_put_names(ex_id, exII::EX_ELEM_BLOCK, names_table.get_char_star_star());
       EX_CHECK_ERR(ex_err, "Error writing element block names");
+    }
+
+  if (num_face_blk > 0)
+    {
+      ex_err = exII::ex_put_names
+        (ex_id,
+         exII::EX_FACE_BLOCK,
+         face_block_names_table.get_char_star_star());
+      EX_CHECK_ERR(ex_err, "Error writing face block names");
     }
 
   // Write out edge blocks if we have any
@@ -3086,7 +3881,7 @@ void ExodusII_IO_Helper::write_sidesets(const MeshBase & mesh)
   // Write out the sideset names, but only if there is something to write
   if (side_boundary_ids.size() > 0)
     {
-      NamesData names_table(side_boundary_ids.size(), MAX_STR_LENGTH);
+      NamesData names_table(side_boundary_ids.size(), _max_name_length);
 
       std::vector<exII::ex_set> sets(side_boundary_ids.size());
 
@@ -3167,7 +3962,7 @@ void ExodusII_IO_Helper::write_nodesets(const MeshBase & mesh)
   // Write out the nodeset names, but only if there is something to write
   if (node_boundary_ids.size() > 0)
     {
-      NamesData names_table(node_boundary_ids.size(), MAX_STR_LENGTH);
+      NamesData names_table(node_boundary_ids.size(), _max_name_length);
 
       // Vectors to be filled and passed to exII::ex_put_concat_sets()
       // Use existing class members and avoid variable shadowing.
@@ -3267,7 +4062,7 @@ void ExodusII_IO_Helper::initialize_element_variables(std::vector<std::string> n
       std::set<subdomain_id_type> current_set;
       if (vars_active_subdomains[var_num].empty())
         for (auto block_id : block_ids)
-          current_set.insert(cast_int<subdomain_id_type>(block_id));
+          current_set.insert(restrict_int<subdomain_id_type>(block_id));
       else
         current_set = vars_active_subdomains[var_num];
 
@@ -3369,10 +4164,10 @@ void ExodusII_IO_Helper::check_existing_vars(ExodusVarType type,
   bool match =
     std::equal(names.begin(), names.end(),
                names_from_file.begin(),
-               [](const std::string & a,
-                  const std::string & b) -> bool
+               [this](const std::string & a,
+                      const std::string & b) -> bool
                {
-                 return a.compare(/*pos=*/0, /*len=*/MAX_STR_LENGTH, b) == 0;
+                 return a.compare(/*pos=*/0, /*len=*/_max_name_length, b) == 0;
                });
 
   if (!match)
@@ -3422,7 +4217,7 @@ ExodusII_IO_Helper::write_elemsets(const MeshBase & mesh)
     return;
 
   // TODO: Add support for named elemsets
-  // NamesData names_table(elemsets.size(), MAX_STR_LENGTH);
+  // NamesData names_table(elemsets.size(), _max_name_length);
 
   // We only need to write elemsets if the Mesh has an extra elem
   // integer called "elemset_code" defined on it.
@@ -4680,6 +5475,18 @@ void ExodusII_IO_Helper::set_hdf5_writing(bool write_hdf5)
 }
 
 
+void ExodusII_IO_Helper::set_max_name_length(unsigned int max_length)
+{
+  // Opt mode error, because this may be exposed to users
+  libmesh_error_msg_if (max_length > libmesh_max_str_length,
+                        "Exodus maximum name length is limited to " <<
+                        libmesh_max_str_length << " characters");
+
+  // Devel+dbg mode assertion, because developers should do better
+  libmesh_assert(!opened_for_writing);
+
+  _max_name_length = max_length;
+}
 
 
 void ExodusII_IO_Helper::write_as_dimension(unsigned dim)

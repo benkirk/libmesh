@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -213,7 +213,7 @@ void FEXYZ<Dim>::compute_shape_functions (const Elem * elem,
   // have already been computed via init_shape_functions
 
   // Start logging the shape function computation
-  LOG_SCOPE("compute_shape_functions()", "FE");
+  LOG_ONE_ENTITY_SCOPE("compute_shape_functions()", "FE");
 
   const std::vector<Point> & xyz_qp = this->get_xyz();
 

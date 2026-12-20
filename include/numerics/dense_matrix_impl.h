@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -630,6 +630,8 @@ void DenseMatrix<T>::_lu_back_substitute (const DenseVector<T> & b,
 template<typename T>
 void DenseMatrix<T>::_lu_decompose ()
 {
+  using std::abs;
+
   // If this function was called, there better not be any
   // previous decomposition of the matrix.
   libmesh_assert_equal_to (this->_decomposition_type, NONE);
@@ -648,11 +650,11 @@ void DenseMatrix<T>::_lu_decompose ()
       // Find the pivot row by searching down the i'th column
       _pivots[i] = i;
 
-      // std::abs(complex) must return a Real!
-      auto the_max = std::abs( A(i,i) );
+      // abs(complex) must return a Real!
+      auto the_max = abs( A(i,i) );
       for (unsigned int j=i+1; j<n_rows; ++j)
         {
-          auto candidate_max = std::abs( A(j,i) );
+          auto candidate_max = abs( A(j,i) );
           if (the_max < candidate_max)
             {
               the_max = candidate_max;
@@ -672,7 +674,8 @@ void DenseMatrix<T>::_lu_decompose ()
         }
 
       // If the max abs entry found is zero, the matrix is singular
-      libmesh_error_msg_if(A(i,i) == libMesh::zero, "Matrix A is singular!");
+      if (A(i,i) == libMesh::zero)
+        libmesh_degenerate_mapping_msg ("Matrix A is singular!");
 
       // Scale upper triangle entries of row i by the diagonal entry
       // Note: don't scale the diagonal entry itself!
@@ -872,6 +875,8 @@ void DenseMatrix<T>::cholesky_solve (const DenseVector<T2> & b,
 template<typename T>
 void DenseMatrix<T>::_cholesky_decompose ()
 {
+  using std::sqrt;
+
   // If we called this function, there better not be any
   // previous decomposition of the matrix.
   libmesh_assert_equal_to (this->_decomposition_type, NONE);
@@ -901,7 +906,7 @@ void DenseMatrix<T>::_cholesky_decompose ()
                                    "Error! Can only use Cholesky decomposition with symmetric positive definite matrices.");
 #endif
 
-              A(i,i) = std::sqrt(A(i,j));
+              A(i,i) = sqrt(A(i,j));
             }
           else
             A(j,i) = A(i,j) / A(i,i);

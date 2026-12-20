@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -31,6 +31,7 @@
 #include "libmesh/type_n_tensor.h"
 #include "libmesh/vector_value.h"
 #include "libmesh/dense_matrix.h"
+#include "libmesh/dense_vector.h"
 
 // C++ includes
 #include <cstddef>
@@ -208,6 +209,28 @@ public:
   { libmesh_assert(!calculations_started || calculate_phi);
     calculate_phi = true; return phi; }
 
+  /**
+   * \returns The dual (biorthogonal) shape function values at the quadrature
+   * points on the element.
+   *
+   * The dual basis is constructed to satisfy
+   * \f$ \int \Phi_j N_k \, d\gamma = \delta_{jk} \int N_k \, d\gamma \f$
+   * against the primal basis \f$ N \f$. That biorthogonality is what makes a
+   * mortar coupling matrix diagonal, so a Lagrange multiplier can be condensed
+   * with a diagonal inverse.
+   *
+   * \note For SECOND order LAGRANGE and L2_LAGRANGE on QUAD8, TRI6 and TRI7
+   * these functions are biorthogonal to a locally
+   * transformed primal basis rather than to \f$ N \f$ itself: \f$ \int N_k \f$
+   * is not positive on those faces (exactly 0 at a TRI6 vertex, -1/3 at a QUAD8
+   * corner), so the usual construction degenerates. For those element types
+   * \f$ \int \Phi_j N_k \f$ is therefore not diagonal; it factors as
+   * \f$ D = \tilde{D} T^{-1} \f$ with \f$ \tilde{D} \f$ diagonal, leaving
+   * \f$ D^{-1} = T \tilde{D}^{-1} \f$ sparse and cheap to apply. The functions
+   * returned here are still expressed in the primal basis, so the type and
+   * meaning of this return value are unchanged. See Popp, Wohlmuth, Gee and
+   * Wall, SIAM J. Sci. Comput. 34(4):B421-B446, 2012, Sec. 4.4.1 and Eq. (4.12).
+   */
   const std::vector<std::vector<OutputShape>> & get_dual_phi() const
   {
     libmesh_assert(!calculations_started || calculate_dual);
@@ -231,6 +254,11 @@ public:
   { libmesh_assert(!calculations_started || calculate_dphi);
     calculate_dphi = calculate_dphiref = true; return dphi; }
 
+  /**
+   * \returns The dual shape function derivatives at the quadrature points.
+   *
+   * \note See get_dual_phi() for the QUAD8/TRI6 caveat.
+   */
   const std::vector<std::vector<OutputGradient>> & get_dual_dphi() const
   { libmesh_assert(!calculations_started || calculate_dphi);
     calculate_dphi = calculate_dual = calculate_dphiref = true; return dual_dphi; }
@@ -241,6 +269,11 @@ public:
   virtual void request_dual_dphi() const override
   { get_dual_dphi(); }
 
+  /**
+   * \returns The coefficients expressing the dual basis in the primal basis.
+   *
+   * \note See get_dual_phi() for the QUAD8/TRI6 caveat.
+   */
   const DenseMatrix<Real> & get_dual_coeff() const
   { return dual_coeff; }
 
@@ -320,6 +353,12 @@ public:
   { libmesh_assert(!calculations_started || calculate_d2phi);
     calculate_d2phi = calculate_dphiref = true; return d2phi; }
 
+  /**
+   * \returns The dual shape function second derivatives at the quadrature
+   * points.
+   *
+   * \note See get_dual_phi() for the QUAD8/TRI6 caveat.
+   */
   const std::vector<std::vector<OutputTensor>> & get_dual_d2phi() const
   { libmesh_assert(!calculations_started || calculate_d2phi);
     calculate_d2phi = calculate_dual = calculate_dphiref = true; return dual_d2phi; }
@@ -870,6 +909,79 @@ template <typename OutputType>
 inline
 FEGenericBase<OutputType>::~FEGenericBase()
 {
+}
+
+
+
+/**
+ * \returns The adjacent vertices of each mid-edge shape function of \p elem for the transformed
+ * dual basis of compute_dual_shape_coefficients(), or an empty vector for the standard basis
+ */
+std::vector<std::vector<unsigned int>>
+dual_shape_transformed_vertices (const Elem * elem,
+                                 const FEType & fe_type,
+                                 const unsigned int n_shapes);
+
+/**
+ * Computes the dual basis coefficients \p coeff, psi_j = sum_i coeff(i,j) N_i, from the shape
+ * values \p phi and weights \p JxW of a quadrature rule. \p vertices comes from
+ * dual_shape_transformed_vertices(). \p T may be any type for which DenseMatrix<T> is
+ * instantiated, such as a dual number type.
+ */
+template <typename T>
+void compute_dual_shape_coefficients (const std::vector<T> & JxW,
+                                      const std::vector<std::vector<T>> & phi,
+                                      const std::vector<std::vector<unsigned int>> & vertices,
+                                      DenseMatrix<T> & coeff)
+{
+  const unsigned int sz = phi.size();
+  libmesh_error_msg_if(!sz, "ERROR: cannot compute dual shape coefficients with empty phi values");
+  libmesh_assert_less_equal(vertices.size(), sz);
+
+  //compute dual basis coefficient (coeff)
+  coeff.resize(sz, sz);
+  DenseMatrix<T> A(sz, sz), D(sz, sz);
+
+  for (const auto i : index_range(phi))
+    for (const auto qp : index_range(phi[i]))
+    {
+      D(i,i) += JxW[qp]*phi[i][qp];
+      for (const auto j : index_range(phi))
+        A(i,j) += JxW[qp]*phi[i][qp]*phi[j][qp];
+    }
+
+  // The integral positivity condition on the dual basis (Popp, Wohlmuth, Gee and Wall, SIAM J. Sci.
+  // Comput. 34(4):B421-B446, 2012, Eq. (4.2)) fails on QUAD8 and TRI6: D(k,k) = \int N_k is -1/3 at a
+  // QUAD8 corner and exactly 0 at a TRI6 vertex (their Eqs. (4.3) and (4.4)), the latter leaving those
+  // dual shape functions identically zero. Biorthogonalize instead against the locally quadratic
+  // transformed basis Ntilde = T N of their Sec. 4.4.1, in which each vertex absorbs a fraction alpha
+  // of its adjacent mid-edge shapes. That replaces D by T^-1 diag(T d), which for this T is the sparse
+  // update below. alpha = 1/5 is recommended there, and makes the weights strictly positive (QUAD8
+  // 1/5 and 4/5, TRI6 1/15 and 1/10) while preserving the partition of unity. T = I elsewhere.
+  const Real alpha = Real(1)/5;
+  // Mid-edge nodes are the trailing indices, and only vertex entries are written, so D(m,m) here
+  // is never a value an earlier iteration modified.
+  for (const auto k : index_range(vertices))
+    {
+      const auto m = sz - vertices.size() + k;
+      for (const auto vertex : vertices[k])
+        {
+          D(vertex, vertex) += alpha*D(m,m);
+          D(vertex, m)      -= alpha*D(m,m);
+        }
+    }
+
+  // coeff = A^-1*D
+  for (const auto j : index_range(phi))
+  {
+    DenseVector<T> Dcol(sz), coeffcol(sz);
+    for (const auto i : index_range(phi))
+      Dcol(i) = D(i, j);
+    A.cholesky_solve(Dcol, coeffcol);
+
+    for (const auto row : index_range(phi))
+      coeff(row, j)=coeffcol(row);
+  }
 }
 
 } // namespace libMesh

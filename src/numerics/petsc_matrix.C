@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -154,7 +154,7 @@ PetscMatrix<T>::init_without_preallocation (const numeric_index_type m_in,
   LibmeshPetscCall(MatSetSizes(this->_mat, m_local, n_local, m_global, n_global));
   PetscInt blocksize  = static_cast<PetscInt>(blocksize_in);
   LibmeshPetscCall(MatSetBlockSize(this->_mat,blocksize));
-  LibmeshPetscCall(MatSetOptionsPrefix(this->_mat, ""));
+  LibmeshPetscCall(MatSetOptionsPrefix(this->_mat, this->options_prefix().c_str()));
 
 #ifdef LIBMESH_ENABLE_BLOCKED_STORAGE
   if (blocksize > 1)
@@ -404,12 +404,10 @@ void PetscMatrix<T>::zero ()
 
   semiparallel_only();
 
-  PetscInt m_l, n_l;
-
-  LibmeshPetscCall(MatGetLocalSize(this->_mat,&m_l,&n_l));
-
-  if (n_l)
-    LibmeshPetscCall(MatZeroEntries(this->_mat));
+  // MatZeroEntries() must be called on every rank, including ranks with no
+  // local entries: on a matrix that is not yet preallocated it calls
+  // MatSetUp(), which communicates for some types (e.g. MATHYPRE).
+  LibmeshPetscCall(MatZeroEntries(this->_mat));
 }
 
 template <typename T>
@@ -521,14 +519,12 @@ void PetscMatrix<T>::print_matlab (const std::string & name) const
       const_cast<PetscMatrix<T> *>(this)->close();
     }
 
-  WrappedPetsc<PetscViewer> petsc_viewer;
-  LibmeshPetscCall(PetscViewerCreate (this->comm().get(),
-                                      petsc_viewer.get()));
-
   // Create an ASCII file containing the matrix
   // if a filename was provided.
   if (name != "")
     {
+      WrappedPetsc<PetscViewer> petsc_viewer;
+
       LibmeshPetscCall(PetscViewerASCIIOpen( this->comm().get(),
                                              name.c_str(),
                                              petsc_viewer.get()));
@@ -690,21 +686,25 @@ void PetscMatrix<T>::_petsc_viewer(const std::string & filename,
 
 
 template <typename T>
-void PetscMatrix<T>::print_petsc_binary(const std::string & filename)
+void PetscMatrix<T>::print_petsc_binary(const std::string & filename) const
 {
   libmesh_assert (this->initialized());
 
-  this->_petsc_viewer(filename, PETSCVIEWERBINARY, FILE_MODE_WRITE);
+  // Our helper here isn't const-correct for writes
+  PetscMatrix<T> * nonconst_this = const_cast<PetscMatrix<T>*>(this);
+  nonconst_this->_petsc_viewer(filename, PETSCVIEWERBINARY, FILE_MODE_WRITE);
 }
 
 
 
 template <typename T>
-void PetscMatrix<T>::print_petsc_hdf5(const std::string & filename)
+void PetscMatrix<T>::print_petsc_hdf5(const std::string & filename) const
 {
   libmesh_assert (this->initialized());
 
-  this->_petsc_viewer(filename, PETSCVIEWERHDF5, FILE_MODE_WRITE);
+  // Our helper here isn't const-correct for writes
+  PetscMatrix<T> * nonconst_this = const_cast<PetscMatrix<T>*>(this);
+  nonconst_this->_petsc_viewer(filename, PETSCVIEWERHDF5, FILE_MODE_WRITE);
 }
 
 
@@ -1123,15 +1123,10 @@ T PetscMatrix<T>::operator () (const numeric_index_type i_in,
 {
   libmesh_assert (this->initialized());
 
-  // PETSc 2.2.1 & newer
-  const PetscScalar * petsc_row;
-  const PetscInt    * petsc_cols;
-
   // If the entry is not in the sparse matrix, it is 0.
   T value=0.;
 
   PetscInt
-    ncols=0,
     i_val=static_cast<PetscInt>(i_in),
     j_val=static_cast<PetscInt>(j_in);
 
@@ -1142,30 +1137,7 @@ T PetscMatrix<T>::operator () (const numeric_index_type i_in,
   // to run on one processor.
   libmesh_assert(this->closed());
 
-  LibmeshPetscCall(MatGetRow(this->_mat, i_val, &ncols, &petsc_cols, &petsc_row));
-
-  // Perform a binary search to find the contiguous index in
-  // petsc_cols (resp. petsc_row) corresponding to global index j_val
-  std::pair<const PetscInt *, const PetscInt *> p =
-    std::equal_range (petsc_cols, petsc_cols + ncols, j_val);
-
-  // Found an entry for j_val
-  if (p.first != p.second)
-    {
-      // The entry in the contiguous row corresponding
-      // to the j_val column of interest
-      const std::size_t j =
-        std::distance (const_cast<PetscInt *>(petsc_cols),
-                       const_cast<PetscInt *>(p.first));
-
-      libmesh_assert_less (j, ncols);
-      libmesh_assert_equal_to (petsc_cols[j], j_val);
-
-      value = static_cast<T> (petsc_row[j]);
-    }
-
-  LibmeshPetscCall(MatRestoreRow(this->_mat, i_val,
-                                 &ncols, &petsc_cols, &petsc_row));
+  LibmeshPetscCall(MatGetValue(this->_mat, i_val, j_val, &value));
 
   return value;
 }

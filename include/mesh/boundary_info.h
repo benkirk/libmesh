@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -103,13 +103,22 @@ public:
 
   /**
    * Clears and regenerates the cached sets of ids.
-   * This is necessary after use of remove_*() functions, which remove
-   * individual id associations (an O(1) process) without checking to
-   * see whether that is the last association with the id (an O(N)
-   * process.
+   * This is in general necessary after use of remove_*() functions,
+   * which remove individual id associations (an O(1) process) without
+   * checking to see whether that is the last association with the id
+   * (an O(N) process).
    */
   void regenerate_id_sets ();
 
+  /**
+   * Synchronizes the boundary_ids set on each processor to determine
+   * global_boundary_ids.
+   *
+   * This may be necessary after use of renumber_*() functions, which
+   * perform only local operations, if \p get_global_boundary_ids() is
+   * to be used without a full regenerate_id_sets() call first.
+   */
+  void synchronize_global_id_set ();
 
   /**
    * Generates \p boundary_mesh data structures corresponding to the
@@ -172,11 +181,20 @@ public:
    * The \p boundary_mesh may be the *same* as the interior mesh; this
    * generates a mesh with elements of mixed dimension.
    *
-   * Only boundary elements with the specified ids are created.
+   * Only boundary element sides with boundary ids in the
+   * \p requested_boundary_ids set are considered for addition.
+   *
+   * If \p new_subdomain_ids is empty, newly created elements retain the
+   * default subdomain id.  If it contains a single entry, all new elements
+   * are assigned that subdomain id.  If its size equals
+   * \p requested_boundary_ids.size(), new elements are assigned subdomain
+   * ids in one-to-one correspondence with the boundary ids (iterated in
+   * sorted order).
    */
   void add_elements (const std::set<boundary_id_type> & requested_boundary_ids,
                      UnstructuredMesh & boundary_mesh,
-                     bool store_parent_side_ids = false);
+                     bool store_parent_side_ids = false,
+                     const std::vector<subdomain_id_type> & new_subdomain_ids = {});
 
   /**
    * Same as the add_elements() function above, but takes a set of
@@ -187,7 +205,8 @@ public:
   void add_elements(const std::set<boundary_id_type> & requested_boundary_ids,
                     UnstructuredMesh & boundary_mesh,
                     const std::set<subdomain_id_type> & subdomains_relative_to,
-                    bool store_parent_side_ids = false);
+                    bool store_parent_side_ids = false,
+                    const std::vector<subdomain_id_type> & new_subdomain_ids = {});
 
   /**
    * Add \p Node \p node with boundary id \p id to the boundary
@@ -373,18 +392,88 @@ public:
    * \p id's existence from the BoundaryInfo object.  That is, after
    * calling remove_id(), \p id will no longer be in the sets returned by
    * get_boundary_ids(), get_side_boundary_ids(), etc., and will not
-   * be in the bc_id_list vector returned by build_side_list(), etc. Set
-   * the \p global parameter to true if this is being called for all processes
-   * in the object's communicator, in which case we will remove the id from
-   * the global boundary ID container
+   * be in the bc_id_list vector returned by build_side_list(), etc.
+   *
+   * Set the \p global parameter to true if this is being called for
+   * all processes in the object's communicator, in which case we will
+   * remove the id from the global boundary ID container
    */
   void remove_id (boundary_id_type id, bool global = false);
+
+  /**
+   * Removes all sides with boundary id \p id from the BoundaryInfo
+   * object, removes it from the set of side boundary ids, and removes
+   * it from the set of boundary ids if no other boundary type uses it.
+   *
+   * Set the \p global parameter to true if this is being called for
+   * all processes in the object's communicator, in which case we will
+   * remove the id from the global boundary ID container
+   */
+  void remove_side_id (boundary_id_type id, bool global = false);
+
+  /**
+   * Removes all edges with boundary id \p id from the BoundaryInfo
+   * object, removes it from the set of edge boundary ids, and removes
+   * it from the set of boundary ids if no other boundary type uses it.
+   *
+   * Set the \p global parameter to true if this is being called for
+   * all processes in the object's communicator, in which case we will
+   * remove the id from the global boundary ID container
+   */
+  void remove_edge_id (boundary_id_type id, bool global = false);
+
+  /**
+   * Removes all shellfaces with boundary id \p id from the
+   * BoundaryInfo object, removes it from the set of shellface
+   * boundary ids, and removes it from the set of boundary ids if no
+   * other boundary type uses it.
+   *
+   * Set the \p global parameter to true if this is being called for
+   * all processes in the object's communicator, in which case we will
+   * remove the id from the global boundary ID container
+   */
+  void remove_shellface_id (boundary_id_type id, bool global = false);
+
+  /**
+   * Removes all nodes with boundary id \p id from the BoundaryInfo
+   * object, removes it from the set of node boundary ids, and removes
+   * it from the set of boundary ids if no other boundary type uses it.
+   *
+   * Set the \p global parameter to true if this is being called for
+   * all processes in the object's communicator, in which case we will
+   * remove the id from the global boundary ID container
+   */
+  void remove_node_id (boundary_id_type id, bool global = false);
 
   /**
    * Changes all entities (nodes, sides, edges, shellfaces) with boundary
    * id \p old_id to instead be labeled by boundary id \p new_id.
    */
   void renumber_id (boundary_id_type old_id, boundary_id_type new_id);
+
+  /**
+   * Changes all sides with boundary id \p old_id to instead be
+   * labeled by boundary id \p new_id.
+   */
+  void renumber_side_id (boundary_id_type old_id, boundary_id_type new_id);
+
+  /**
+   * Changes all edges with boundary id \p old_id to instead be
+   * labeled by boundary id \p new_id.
+   */
+  void renumber_edge_id (boundary_id_type old_id, boundary_id_type new_id);
+
+  /**
+   * Changes all shellfaces with boundary id \p old_id to instead be
+   * labeled by boundary id \p new_id.
+   */
+  void renumber_shellface_id (boundary_id_type old_id, boundary_id_type new_id);
+
+  /**
+   * Changes all nodes with boundary id \p old_id to instead be
+   * labeled by boundary id \p new_id.
+   */
+  void renumber_node_id (boundary_id_type old_id, boundary_id_type new_id);
 
   /**
    * \returns The number of user-specified boundary ids on the
@@ -498,6 +587,13 @@ public:
    */
   unsigned int n_raw_boundary_ids (const Elem * const elem,
                                    const unsigned short int side) const;
+
+  /**
+   * \returns The list of boundary ids associated with any of the sides of
+   * element \p elem. Indexed by sides.
+   */
+  void side_boundary_ids (const Elem * const elem,
+                          std::vector<std::vector<boundary_id_type>> & vec_to_fill) const;
 
   /**
    * \returns The list of boundary ids associated with the \p side side of
@@ -615,25 +711,11 @@ public:
   std::size_t n_nodeset_conds () const;
 
   /**
-   * Creates a list of nodes and ids for those nodes.
-   *
-   * On a ReplicatedMesh this will include all nodes; on a
-   * DistributedMesh only semilocal nodes will be included.
-   *
-   * \deprecated Use the version of build_node_list() below that
-   * returns a std::vector of tuples instead.
-   */
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  void build_node_list (std::vector<dof_id_type> &      node_id_list,
-                        std::vector<boundary_id_type> & bc_id_list) const;
-#endif
-
-  /**
-   * As above, but the library creates and fills in a vector of
-   * (node-id, bc-id) pairs and returns it to the user, taking
-   * advantage of guaranteed RVO. Note: we could use std::pairs for
-   * this, but for consistency with the other build_XYZ_list
-   * functions, we're using tuples.
+   * Create a list of (node_id, boundary_id) tuples for all relevant
+   * nodes.  On a ReplicatedMesh this will include all nodes; on a
+   * DistributedMesh only semilocal nodes will be included.  Note: we
+   * could use std::pairs for this, but for consistency with the other
+   * build_XYZ_list functions, we're using tuples.
    *
    * The "sort_by" parameter controls how the resulting list of tuples
    * is sorted.  It is possible (but not recommended) to choose
@@ -647,35 +729,54 @@ public:
   /**
    * Adds nodes with boundary ids based on the side's boundary
    * ids they are connected to.
-   */
-  void build_node_list_from_side_list();
-
-  /**
-   * Adds sides to a sideset if every node on that side are in the same
-   * sideset
-   */
-  void build_side_list_from_node_list();
-
-  /**
-   * Creates a list of element numbers, sides, and ids for those sides.
    *
-   * On a ReplicatedMesh this will include all sides; on a
-   * DistributedMesh only sides of semilocal elements will be
+   * @param sideset_list sidesets to build nodesets from.
+   *                     If empty (default), builds from all existing
+   *                     sidesets
+   */
+  void build_node_list_from_side_list(const std::set<boundary_id_type> & sideset_list = {});
+
+  /**
+   * Adds sides to a sideset if every node on that side is in the same
+   * nodeset.
+   *
+   * If \p skip_interior_sides is true, sides that are interior to a
+   * single subdomain (i.e. whose neighbor, if any, has the same
+   * subdomain id) are never added, even if all of their nodes happen
+   * to be in the nodeset. This avoids spurious "interior" sides being
+   * added on meshes that are only one element deep in some direction,
+   * where a nodeset spanning both exterior faces normal to that
+   * direction would otherwise cause the sides between layers to be
+   * pulled in as well. The default, \p skip_interior_sides = false,
+   * preserves the old, unconditional behavior.
+   *
+   * On a distributed mesh, a side whose neighbor is an unresolved
+   * RemoteElem has its neighbor's subdomain id resolved via parallel
+   * communication with the processor that owns that neighbor, so
+   * such sides are subject to \p skip_interior_sides just like any
+   * other side.
+   *
+   * \note That communication makes this a collective operation when \p
+   * skip_interior_sides is true on a distributed mesh: in that case it
+   * must be called on every processor, with the same arguments.  With
+   * \p skip_interior_sides = false, or on a replicated mesh, nothing
+   * is communicated and this remains a purely local operation.
+   *
+   * @param nodeset_list nodesets to build sidesets from.
+   *                     If empty (default), builds from all existing sidesets
+   * @param skip_interior_sides If true, skip any side whose neighbor
+   *                     exists and is in the same subdomain, even if
+   *                     all of the side's nodes are in the nodeset.
+   *                     Defaults to false, for backwards compatibility.
+   */
+  void build_side_list_from_node_list(const std::set<boundary_id_type> & nodeset_list = {},
+                                      bool skip_interior_sides = false);
+
+  /**
+   * Create a list of (element_id, side_id, boundary_id) tuples for
+   * relevant sides. On a ReplicatedMesh this will include all sides;
+   * on a DistributedMesh only sides of semilocal elements will be
    * included.
-   *
-   * \deprecated Use the version of build_side_list() below that
-   * returns a std::vector of tuples instead.
-   */
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  void build_side_list (std::vector<dof_id_type> &        element_id_list,
-                        std::vector<unsigned short int> & side_list,
-                        std::vector<boundary_id_type> &   bc_id_list) const;
-#endif
-
-  /**
-   * As above, but the library creates and fills in a vector of
-   * (elem-id, side-id, bc-id) triplets and returns it to the user,
-   * taking advantage of guaranteed RVO.
    *
    * The returned vector is sorted by element id by default, but this
    * can be changed by passing SIDE_ID, BOUNDARY_ID, or UNSORTED to
@@ -688,71 +789,26 @@ public:
   std::vector<BCTuple> build_side_list(BCTupleSortBy sort_by = BCTupleSortBy::ELEM_ID) const;
 
   /**
-   * Creates a list of active element numbers, sides, and ids for those sides.
-   *
-   * On a ReplicatedMesh this will include all sides; on a
-   * DistributedMesh only sides of semilocal elements will be
-   * included.
-   *
-   * \deprecated Use the version of build_active_side_list() below
-   * that returns a std::vector of tuples instead.
-   */
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  void build_active_side_list (std::vector<dof_id_type> &        element_id_list,
-                               std::vector<unsigned short int> & side_list,
-                               std::vector<boundary_id_type> &   bc_id_list) const;
-#endif
-
-  /**
-   * As above, but the library creates and fills in a vector of
-   * (elem-id, side-id, bc-id) triplets and returns it to the user,
-   * taking advantage of guaranteed RVO.
+   * Create a list of (element_id, side_id, boundary_id) tuples for
+   * all relevant active sides.  On a ReplicatedMesh this will include
+   * all sides; on a DistributedMesh only sides of semilocal elements
+   * will be included.
    */
   std::vector<BCTuple> build_active_side_list () const;
 
   /**
-   * Creates a list of element numbers, edges, and boundary ids for those edges.
-   *
-   * On a ReplicatedMesh this will include all edges; on a
-   * DistributedMesh only edges of semilocal elements will be
-   * included.
-   *
-   * \deprecated Use the version of build_edge_list() below
-   * that returns a std::vector of tuples instead.
-   */
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  void build_edge_list (std::vector<dof_id_type> &        element_id_list,
-                        std::vector<unsigned short int> & edge_list,
-                        std::vector<boundary_id_type> &   bc_id_list) const;
-#endif
-
-  /**
-   * As above, but the library creates and fills in a vector of
-   * (elem-id, side-id, bc-id) triplets and returns it to the user,
-   * taking advantage of guaranteed RVO.
+   * Create a list of (element_id, edge_id, boundary_id) tuples for
+   * all relevant edges.  On a ReplicatedMesh this will include all
+   * edges; on a DistributedMesh only edges of semilocal elements will
+   * be included.
    */
   std::vector<BCTuple> build_edge_list() const;
 
   /**
-   * Creates a list of element numbers, shellfaces, and boundary ids for those shellfaces.
-   *
-   * On a ReplicatedMesh this will include all shellfaces; on a
-   * DistributedMesh only shellfaces of semilocal elements will be
-   * included.
-   *
-   * \deprecated Use the version of build_shellface_list() below
-   * that returns a std::vector of tuples instead.
-   */
-#ifdef LIBMESH_ENABLE_DEPRECATED
-  void build_shellface_list (std::vector<dof_id_type> &        element_id_list,
-                             std::vector<unsigned short int> & shellface_list,
-                             std::vector<boundary_id_type> &   bc_id_list) const;
-#endif
-
-  /**
-   * As above, but the library creates and fills in a vector of
-   * (elem-id, side-id, bc-id) triplets and returns it to the user,
-   * taking advantage of guaranteed RVO.
+   * Create a list of (element_id, shellface_id, boundary_id) tuples
+   * for all relevant shellfaces.  On a ReplicatedMesh this will
+   * include all shellfaces; on a DistributedMesh only shellfaces of
+   * semilocal elements will be included.
    */
   std::vector<BCTuple> build_shellface_list() const;
 

@@ -1,5 +1,6 @@
 # Do not edit - automatically generated from ./rebuild_libmesh_SOURCES.sh
 libmesh_SOURCES =  \
+        src/base/constraint_elimination_dof_map.C \
         src/base/dirichlet_boundary.C \
         src/base/dof_map.C \
         src/base/dof_map_base.C \
@@ -7,12 +8,14 @@ libmesh_SOURCES =  \
         src/base/dof_object.C \
         src/base/libmesh.C \
         src/base/libmesh_common.C \
+        src/base/libmesh_exceptions.C \
         src/base/libmesh_singleton.C \
         src/base/libmesh_version.C \
         src/base/periodic_boundaries.C \
         src/base/periodic_boundary.C \
         src/base/periodic_boundary_base.C \
         src/base/print_trace.C \
+        src/base/reduced_dof_map.C \
         src/base/reference_counted_object.C \
         src/base/reference_counter.C \
         src/base/single_predicates.C \
@@ -30,8 +33,8 @@ libmesh_SOURCES =  \
         src/error_estimation/hp_singular.C \
         src/error_estimation/jump_error_estimator.C \
         src/error_estimation/kelly_error_estimator.C \
-        src/error_estimation/smoothness_estimator.C \
         src/error_estimation/patch_recovery_error_estimator.C \
+        src/error_estimation/smoothness_estimator.C \
         src/error_estimation/uniform_refinement_estimator.C \
         src/error_estimation/weighted_patch_recovery_error_estimator.C \
         src/fe/fe.C \
@@ -64,7 +67,13 @@ libmesh_SOURCES =  \
         src/fe/fe_interface_inf_fe.C \
         src/fe/fe_l2_hierarchic.C \
         src/fe/fe_l2_lagrange.C \
+        src/fe/fe_l2_lagrange_gll.C \
         src/fe/fe_lagrange.C \
+        src/fe/fe_lagrange_gll.C \
+        src/fe/fe_lagrange_gll_shape_0D.C \
+        src/fe/fe_lagrange_gll_shape_1D.C \
+        src/fe/fe_lagrange_gll_shape_2D.C \
+        src/fe/fe_lagrange_gll_shape_3D.C \
         src/fe/fe_lagrange_shape_0D.C \
         src/fe/fe_lagrange_shape_1D.C \
         src/fe/fe_lagrange_shape_2D.C \
@@ -176,6 +185,7 @@ libmesh_SOURCES =  \
         src/geom/face_quad8_shell.C \
         src/geom/face_quad9.C \
         src/geom/face_quad9_shell.C \
+        src/geom/face_quad16.C \
         src/geom/face_tri.C \
         src/geom/face_tri3.C \
         src/geom/face_tri3_shell.C \
@@ -280,6 +290,8 @@ libmesh_SOURCES =  \
         src/numerics/petsc_shell_matrix.C \
         src/numerics/petsc_vector.C \
         src/numerics/preconditioner.C \
+        src/numerics/reduced_sparse_matrix.C \
+        src/numerics/reduced_vector.C \
         src/numerics/shell_matrix.C \
         src/numerics/sparse_matrix.C \
         src/numerics/sparse_shell_matrix.C \
@@ -410,10 +422,14 @@ libmesh_SOURCES =  \
         src/solvers/nonlinear_solver.C \
         src/solvers/optimization_solver.C \
         src/solvers/petsc_auto_fieldsplit.C \
+        src/solvers/petsc_constraint_elimination_reduction.C \
         src/solvers/petsc_diff_solver.C \
         src/solvers/petsc_dm_wrapper.C \
+        src/solvers/petsc_identity_reduction.C \
         src/solvers/petsc_linear_solver.C \
         src/solvers/petsc_nonlinear_solver.C \
+        src/solvers/petsc_null_space.C \
+        src/solvers/petsc_solve_reduction.C \
         src/solvers/petscdmlibmesh.C \
         src/solvers/petscdmlibmeshimpl.C \
         src/solvers/second_order_unsteady_solver.C \
@@ -469,9 +485,10 @@ libmesh_SOURCES =  \
         src/utils/point_locator_tree.C \
         src/utils/statistics.C \
         src/utils/string_to_enum.C \
+        src/utils/thread_buffered_syncbuf.C \
         src/utils/timestamp.C \
         src/utils/topology_map.C \
         src/utils/tree.C \
         src/utils/tree_node.C \
         src/utils/utility.C \
-        src/utils/xdr_cxx.C
+        src/utils/xdr_cxx.C 

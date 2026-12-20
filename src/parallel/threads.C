@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -29,6 +29,7 @@ namespace Threads
 // object instantiation
 spin_mutex spin_mtx;
 recursive_mutex recursive_mtx;
+int active_threads = 1;
 bool in_threads = false;
 
 void lock_singleton_spin_mutex() { spin_mtx.lock(); }

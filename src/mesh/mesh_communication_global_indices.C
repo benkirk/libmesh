@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -121,7 +121,8 @@ get_dofobject_key (const Elem & e,
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
   return std::make_pair(index, e.unique_id());
 #else
-  return index;
+  // A parent and a child can share a vertex average; their levels differ
+  return std::make_pair(index, unique_id_type(e.level()));
 #endif
 }
 
@@ -145,7 +146,7 @@ get_dofobject_key (const Node & n,
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
   return std::make_pair(index, n.unique_id());
 #else
-  return index;
+  return std::make_pair(index, unique_id_type(0));
 #endif
 }
 
@@ -239,8 +240,7 @@ void MeshCommunication::assign_global_indices (MeshBase & mesh) const
   {
     // Nodes first
     {
-      ConstNodeRange nr (mesh.local_nodes_begin(),
-                         mesh.local_nodes_end());
+      const ConstNodeRange & nr = mesh.const_local_node_stored_range();
       node_keys.resize (nr.size());
       Threads::parallel_for (nr, ComputeHilbertKeys (bbox, bboxinv, node_keys));
 
@@ -268,8 +268,7 @@ void MeshCommunication::assign_global_indices (MeshBase & mesh) const
 
     // Elements next
     {
-      ConstElemRange er (mesh.local_elements_begin(),
-                         mesh.local_elements_end());
+      const ConstElemRange & er = mesh.const_local_element_stored_range();
       elem_keys.resize (er.size());
       Threads::parallel_for (er, ComputeHilbertKeys (bbox, bboxinv, elem_keys));
 
@@ -627,9 +626,7 @@ void MeshCommunication::check_for_duplicate_global_indices (MeshBase & mesh) con
   {
     // Nodes first
     {
-      ConstNodeRange nr (mesh.local_nodes_begin(),
-                         mesh.local_nodes_end());
-      node_keys.resize (nr.size());
+      const ConstNodeRange & nr = mesh.const_local_node_stored_range();
       Threads::parallel_for (nr, ComputeHilbertKeys (bbox, bboxinv, node_keys));
 
       // It's O(N^2) to check that these keys don't duplicate before the
@@ -661,8 +658,7 @@ void MeshCommunication::check_for_duplicate_global_indices (MeshBase & mesh) con
 
     // Elements next
     {
-      ConstElemRange er (mesh.local_elements_begin(),
-                         mesh.local_elements_end());
+      const ConstElemRange & er = mesh.const_local_element_stored_range();
       elem_keys.resize (er.size());
       Threads::parallel_for (er, ComputeHilbertKeys (bbox, bboxinv, elem_keys));
 
@@ -913,11 +909,7 @@ void MeshCommunication::find_global_indices (const Parallel::Communicator & comm
               // to BitVecType using the operator= provided by the
               // BitVecType class. BitVecType is a CBigBitVec!
               Hilbert::BitVecType input;
-#ifdef LIBMESH_ENABLE_UNIQUE_ID
               input = hilbert_indices.first;
-#else
-              input = hilbert_indices;
-#endif
 
               // Get output in a vector of CBigBitVec
               std::vector<CBigBitVec> output(3);

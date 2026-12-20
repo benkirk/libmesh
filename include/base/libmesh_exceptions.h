@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -22,11 +22,42 @@
 
 #include "libmesh/libmesh_config.h"
 
+#include "libmesh/libmesh_abort.h"
+#include "libmesh/libmesh_device.h"
+
 #include <stdexcept>
 #include <string>
 #include <sstream>
 
 namespace libMesh {
+
+/**
+ * A terminate handler.  libMesh sets this to handle uncaught
+ * exceptions; it can also be called manually to cleanup, print
+ * any diagnostics, do cleanup, and abort.
+ *
+ * If an uncaught exception is a TerminationException, as thrown by
+ * libmesh_terminate(), the handler avoids any diagnostic output.
+ *
+ * If an uncaught exception is a std::exception, its message is
+ * printed, followed by stack trace and performance log output.
+ */
+void libmesh_terminate_handler();
+
+/**
+ * Toggle hardware trap floating point exceptions
+ */
+void enableFPE(bool on);
+
+/**
+ * Toggle libMesh reporting of segmentation faults
+ */
+void enableSEGV(bool on);
+
+/**
+ * Toggle libMesh handling of SIGINT (Ctrl+C) interrupts
+ */
+void enableSIGINT(bool on);
 
 /**
  * A class to represent the internal "this should never happen"
@@ -68,6 +99,30 @@ public:
 
 
 /**
+ * A class representing the detection of an unexpected degeneracy,
+ * e.g. a negative-determinant Jacobian in a map expected to be
+ * positive, or a non-trivial kernel in a map expected to be a
+ * bijection (such as a singular matrix).
+ *
+ * libMesh::FEMap throws this if it encounters a point xi in an
+ * element's "master space" at which the mapping to physical space has
+ * a too-small (negative, or zero, or nearly zero) Jacobian
+ * determinant, where "too-small" is determined by a particular
+ * library method's assigned tolerance.
+ *
+ * libMesh::DenseMatrix throws this if it is asked to solve a system
+ * with a singular matrix and a method (such as lu_solve()) that
+ * cannot handle singularities.
+ */
+class DegenerateMap : public std::runtime_error
+{
+public:
+  DegenerateMap(std::string msg="") :
+    std::runtime_error( "Degenerate map, e.g. negative Jacobian or singular matrix.\n" + msg ) {}
+};
+
+
+/**
  * A class representing a solver's failure to converge, to be thrown
  * by "libmesh_convergence_failure();"  This should be a last
  * resort; more often, a solve which has failed should be
@@ -77,7 +132,7 @@ public:
 class ConvergenceFailure : public std::runtime_error
 {
 public:
-  ConvergenceFailure() : std::runtime_error( "Unrecoverable failure to converge" ) {}
+  ConvergenceFailure(const std::string & err_msg="Unrecoverable failure to converge") : std::runtime_error( err_msg ) {}
 };
 
 
@@ -140,19 +195,49 @@ public:
   std::string what_message;
 };
 
+/**
+ * A class representing an exception used only to send a program to
+ * the terminate handler for abort after cleanup, while bypassing the
+ * usual debugging output (performance logs, stack traces,
+ * "terminating" messages) that the handler does to ease debugging of
+ * uncaught error exceptions.
+ *
+ * We don't even inherit from std::exception here, to avoid being
+ * caught as that type.
+ */
+class TerminationException
+{
+public:
+  TerminationException() {}
+
+  const char * what() const noexcept { return "libMesh termination requested"; }
+};
+
 }
 
 #ifdef LIBMESH_ENABLE_EXCEPTIONS
 #define libmesh_noexcept noexcept
 
+#if LIBMESH_IN_DEVICE_CODE
+// Kokkos device code does not support C++ exceptions. The exception
+// expression is reported as text rather than constructed, since the
+// exception classes are host-only.
+#define LIBMESH_THROW(e) do { LIBMESH_DEVICE_ERROR_MSG(e); } while (0)
+#else
 #define LIBMESH_THROW(e) do { throw e; } while (0)
+#endif
+
 #define libmesh_rethrow throw
 #define libmesh_try try
 #define libmesh_catch(e) catch(e)
 
 #else
 
-#define LIBMESH_THROW(e) do { libMesh::err << e.what(); std::abort(); } while (0)
+#if LIBMESH_IN_DEVICE_CODE
+#define LIBMESH_THROW(e) do { LIBMESH_DEVICE_ERROR_MSG(e); } while (0)
+#else
+#define LIBMESH_THROW(e) do { libMesh::err << e.what(); libMesh::libmesh_abort(); } while (0)
+#endif
 #define libmesh_rethrow
 #define libmesh_try
 #define libmesh_catch(e) if (0)

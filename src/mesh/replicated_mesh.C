@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -59,23 +59,27 @@ ReplicatedMesh::ReplicatedMesh (const Parallel::Communicator & comm_in,
 }
 
 
-bool ReplicatedMesh::subclass_locally_equals(const MeshBase & other_mesh_base) const
+std::string_view ReplicatedMesh::subclass_first_difference_from (const MeshBase & other_mesh_base) const
 {
   const ReplicatedMesh * rep_mesh_ptr =
     dynamic_cast<const ReplicatedMesh *>(&other_mesh_base);
   if (!rep_mesh_ptr)
-    return false;
+    return "ReplicatedMesh class";
   const ReplicatedMesh & other_mesh = *rep_mesh_ptr;
 
-  if (_n_nodes != other_mesh._n_nodes ||
-      _n_elem != other_mesh._n_elem ||
-#ifdef LIBMESH_ENABLE_UNIQUE_ID
-      _next_unique_id != other_mesh._next_unique_id ||
-#endif
-      !this->nodes_and_elements_equal(other_mesh))
-    return false;
+#define CHECK_MEMBER(member_name) \
+  if (member_name != other_mesh.member_name) \
+    return #member_name;
 
-  return true;
+  CHECK_MEMBER(_n_nodes);
+  CHECK_MEMBER(_n_elem);
+#ifdef LIBMESH_ENABLE_UNIQUE_ID
+  CHECK_MEMBER(_next_unique_id);
+#endif
+  if (!this->nodes_and_elements_equal(other_mesh))
+    return "nodes and/or elements";
+
+  return "";
 }
 
 
@@ -101,21 +105,16 @@ ReplicatedMesh::ReplicatedMesh (const MeshBase & other_mesh) :
   UnstructuredMesh (other_mesh),
   _n_nodes(0), _n_elem(0) // copy_* will increment this
 {
-  this->copy_nodes_and_elements(other_mesh, true);
+  // Just copy, skipping preparation
+  this->copy_nodes_and_elements(other_mesh, true, 0, 0, 0, nullptr, true);
 
   this->allow_find_neighbors(other_mesh.allow_find_neighbors());
+  this->allow_detect_interior_parents(other_mesh.allow_detect_interior_parents());
   this->allow_renumbering(other_mesh.allow_renumbering());
   this->allow_remote_element_removal(other_mesh.allow_remote_element_removal());
   this->skip_partitioning(other_mesh.skip_partitioning());
 
-  // The prepare_for_use() in copy_nodes_and_elements() is going to be
-  // tricky to remove without breaking backwards compatibility, but it
-  // updates some things we want to just copy.
-  this->copy_cached_data(other_mesh);
-
   this->copy_constraint_rows(other_mesh);
-
-  this->_is_prepared = other_mesh.is_prepared();
 
   auto & this_boundary_info = this->get_boundary_info();
   const auto & other_boundary_info = other_mesh.get_boundary_info();
@@ -123,6 +122,8 @@ ReplicatedMesh::ReplicatedMesh (const MeshBase & other_mesh) :
   this_boundary_info = other_boundary_info;
 
   this->set_subdomain_name_map() = other_mesh.get_subdomain_name_map();
+
+  this->_preparation = other_mesh.preparation();
 
   // If other_mesh is distributed, then we've got parts of it on each
   // processor but we're not replicated yet; fix that.
@@ -315,6 +316,11 @@ Elem * ReplicatedMesh::add_elem (Elem * e)
   ++_n_elem;
   _elements[id] = e;
 
+  // We actually added a new element.  Some of our caches might still
+  // be valid, but we should clear the ones which definitely are not.
+  this->clear_point_locator();
+  this->clear_stored_ranges();
+
   // Make sure any new element is given space for any extra integers
   // we've requested
   e->add_extra_integers(_elem_integer_names.size(),
@@ -358,6 +364,11 @@ Elem * ReplicatedMesh::insert_elem (Elem * e)
 
   ++_n_elem;
   _elements[eid] = e;
+
+  // We actually added a new element.  Some of our caches might still
+  // be valid, but we should clear the ones which definitely are not.
+  this->clear_point_locator();
+  this->clear_stored_ranges();
 
   // Make sure any new element is given space for any extra integers
   // we've requested
@@ -420,6 +431,11 @@ void ReplicatedMesh::delete_elem(Elem * e)
 
   // explicitly zero the pointer
   *pos = nullptr;
+
+  // Some of our caches might still be valid, but we should clear the
+  // ones which definitely are not.
+  this->clear_point_locator();
+  this->clear_stored_ranges();
 }
 
 
@@ -442,6 +458,12 @@ void ReplicatedMesh::renumber_elem(const dof_id_type old_id,
   libmesh_assert (!_elements[new_id]);
   _elements[new_id] = el;
   _elements[old_id] = nullptr;
+
+  // Should we delete any caches here?  Our point locator indexes by
+  // element pointer and should be fine with an id change.  Our stored
+  // ranges are no longer sorted, which is *probably* fine, but let's
+  // just be safe.
+  this->clear_stored_ranges();
 }
 
 
@@ -473,6 +495,9 @@ Node * ReplicatedMesh::add_point (const Point & p,
       n = Node::build(p, (id == DofObject::invalid_id) ?
                       cast_int<dof_id_type>(_nodes.size()-1) : id).release();
       n->processor_id() = proc_id;
+
+      // A new node invalidates any cached node ranges
+      this->clear_stored_ranges();
 
       n->add_extra_integers(_node_integer_names.size(),
                             _node_integer_default_values);
@@ -530,6 +555,9 @@ Node * ReplicatedMesh::add_node (Node * n)
    _next_unique_id = std::max(_next_unique_id, n->unique_id()+1);
 #endif
 
+  // A new node invalidates any cached node ranges
+  this->clear_stored_ranges();
+
   n->add_extra_integers(_node_integer_names.size(),
                         _node_integer_default_values);
 
@@ -543,66 +571,6 @@ Node * ReplicatedMesh::add_node (std::unique_ptr<Node> n)
   // calling add_node() directly will be deprecated.
   return add_node(n.release());
 }
-
-#ifdef LIBMESH_ENABLE_DEPRECATED
-
-Node * ReplicatedMesh::insert_node(Node * n)
-{
-  libmesh_deprecated();
-  libmesh_error_msg_if(!n, "Error, attempting to insert nullptr node.");
-  libmesh_error_msg_if(n->id() == DofObject::invalid_id, "Error, cannot insert node with invalid id.");
-
-  if (n->id() < _nodes.size())
-    {
-      // Trying to add an existing node is a no-op.  This lets us use
-      // a straightforward MeshCommunication::allgather() to fix a
-      // not-actually-replicated-yet ReplicatedMesh, as occurs when
-      // reading Nemesis files.
-      if (n->valid_id() && _nodes[n->id()] == n)
-        return n;
-
-      // Don't allow anything else to replace an existing Node.
-      libmesh_error_msg_if(_nodes[ n->id() ] != nullptr,
-                           "Error, cannot insert new node on top of existing node.");
-    }
-  else
-    {
-      // Allocate just enough space to store the new node.  This will
-      // cause highly non-ideal memory allocation behavior if called
-      // repeatedly...
-      _nodes.resize(n->id() + 1);
-    }
-
-#ifdef LIBMESH_ENABLE_UNIQUE_ID
-  if (!n->valid_unique_id())
-    n->set_unique_id(_next_unique_id++);
-  else
-   _next_unique_id = std::max(_next_unique_id, n->unique_id()+1);
-#endif
-
-  n->add_extra_integers(_node_integer_names.size(),
-                        _node_integer_default_values);
-
-  // We have enough space and this spot isn't already occupied by
-  // another node, so go ahead and add it.
-  ++_n_nodes;
-  _nodes[ n->id() ] = n;
-
-  // If we made it this far, we just inserted the node the user handed
-  // us, so we can give it right back.
-  return n;
-}
-
-Node * ReplicatedMesh::insert_node(std::unique_ptr<Node> n)
-{
-  libmesh_deprecated();
-  // The mesh now takes ownership of the Node. Eventually the guts of
-  // insert_node(Node*) will get moved to a private helper function, and
-  // calling insert_node(Node*) directly will be deprecated.
-  return insert_node(n.release());
-}
-
-#endif
 
 void ReplicatedMesh::delete_node(Node * n)
 {
@@ -641,6 +609,9 @@ void ReplicatedMesh::delete_node(Node * n)
 
   // explicitly zero the pointer
   *pos = nullptr;
+
+  // We've invalidated any ranges that contained this node
+  this->clear_stored_ranges();
 }
 
 
@@ -703,6 +674,19 @@ void ReplicatedMesh::update_parallel_id_counts()
 #ifdef LIBMESH_ENABLE_UNIQUE_ID
   _next_unique_id = this->parallel_max_unique_id();
 #endif
+
+  // Implicitly get max_elem_id/max_node_id by trimming the vectors
+  auto trim_vec = [](auto & dof_vec) {
+    auto last_non_null = std::find_if(dof_vec.rbegin(), dof_vec.rend(), [](DofObject * d) { return (d != nullptr); });
+    dof_vec.resize(last_non_null.base()-dof_vec.begin());
+  };
+
+  trim_vec(this->_nodes);
+  trim_vec(this->_elements);
+
+  _n_constraint_rows = this->count_constraint_rows();
+
+  this->_preparation.has_synched_id_counts = true;
 }
 
 
@@ -879,6 +863,12 @@ void ReplicatedMesh::renumber_nodes_and_elements ()
         _nodes.erase (nd, end);
       }
     }
+
+  // We've probably done *some* node removal and/or renumbering; let's
+  // clear caches to be safe.
+  this->clear_stored_ranges();
+
+  this->_preparation.has_removed_orphaned_nodes = true;
 
   libmesh_assert_equal_to (next_free_elem, _elements.size());
   libmesh_assert_equal_to (next_free_node, _nodes.size());

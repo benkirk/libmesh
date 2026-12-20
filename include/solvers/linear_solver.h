@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -85,9 +85,9 @@ public:
   bool initialized () const { return _is_initialized; }
 
   /**
-   * Release all memory and clear data structures.
+   * Reset data
    */
-  virtual void clear () {}
+  virtual void clear ();
 
   /**
    * Initialize data structures if not done so already.
@@ -96,14 +96,16 @@ public:
   virtual void init (const char * name = nullptr) = 0;
 
   /**
-   * Apply names to the system to be solved.  For most packages this
-   * is a no-op; for PETSc this sets an option prefix from the system
-   * name and sets field names from the system's variable names.
+   * Apply names to the system to be solved and set auxiliary preconditioner
+   * data. For most packages this is a no-op; for PETSc this a) sets an option
+   * prefix from the system name and sets field names from the system's
+   * variable names and b) sets auxiliary data needed by preconditioners such
+   * as hypre ams/ads.
    *
    * Since field names are applied to DoF numberings, this method must
    * be called again after any System reinit.
    */
-  virtual void init_names (const System &) {}
+  virtual void init_systems (const System &) {}
 
   /**
    * \returns The type of solver to use.
@@ -125,6 +127,13 @@ public:
    * Sets the type of preconditioner to use.
    */
   void set_preconditioner_type (const PreconditionerType pct);
+
+  /**
+   * \returns a default PreconditionerType suitable for
+   * \p n_procs processors, overrideable with a
+   * --preconditioner pctype command line argument
+   */
+  static PreconditionerType default_preconditioner_type (processor_id_type n_procs);
 
   /**
    * Attaches a Preconditioner object to be used

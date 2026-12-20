@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -79,7 +79,6 @@ void NonlinearNeoHookeCurrentConfig::calculate_stress()
   RealTensor Ft = F.transpose();
 
   RealTensor C = Ft * F;
-  RealTensor b = F * Ft;
   RealTensor identity;
   identity(0, 0) = 1.0; identity(1, 1) = 1.0; identity(2, 2) = 1.0;
   RealTensor invC = C.inverse();

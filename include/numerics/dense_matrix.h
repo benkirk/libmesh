@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -24,6 +24,7 @@
 #include "libmesh/libmesh_common.h"
 #include "libmesh/dense_matrix_base.h"
 #include "libmesh/int_range.h"
+#include "libmesh/parallel_algorithms.h"
 
 // For the definition of PetscBLASInt.
 #if (LIBMESH_HAVE_PETSC)
@@ -42,9 +43,9 @@
 #endif
 
 // C++ includes
-#include <vector>
 #include <algorithm>
 #include <initializer_list>
+#include <vector>
 
 #ifdef LIBMESH_HAVE_METAPHYSICL
 #include "metaphysicl/dualnumber_decl.h"
@@ -276,7 +277,7 @@ public:
    * \returns A reference to *this.
    */
   template<typename T2, typename T3>
-  typename boostcopy::enable_if_c<
+  typename std::enable_if<
     ScalarTraits<T2>::value, void >::type add (const T2 factor,
                                                const DenseMatrix<T3> & mat);
 
@@ -324,7 +325,7 @@ public:
    * This is the natural matrix norm that is compatible to the l1-norm
    * for vectors, i.e. \f$ |Mv|_1 \leq |M|_1 |v|_1 \f$.
    */
-  auto l1_norm () const -> decltype(std::abs(T(0)));
+  auto l1_norm () const;
 
   /**
    * \returns The linfty-norm of the matrix, that is, the max row sum:
@@ -334,7 +335,7 @@ public:
    * This is the natural matrix norm that is compatible to the
    * linfty-norm of vectors, i.e. \f$ |Mv|_\infty \leq |M|_\infty |v|_\infty \f$.
    */
-  auto linfty_norm () const -> decltype(std::abs(T(0)));
+  auto linfty_norm () const;
 
   /**
    * Left multiplies by the transpose of the matrix \p A.
@@ -563,6 +564,62 @@ public:
    * non-const method which modifies the entries of the matrix.
    */
   T det();
+
+  /**
+   * Returns true iff every entry is finite.
+   */
+  friend bool isfinite (const DenseMatrix<T> & var)
+  {
+    using std::isfinite;
+    using libMesh::isfinite; // for T==complex
+    for (const T & v : var._val)
+      if (!isfinite(v))
+        return false;
+    return true;
+  }
+
+  /**
+   * Returns true iff no entry is NaN and any entry is infinite.
+   *
+   * This is arguably inconsistent with our std::complex overload (and
+   * the C99 Annex G recommendations for _Complex, and C++
+   * std::complex arithmetic), which treats mixed (inf,NaN) pairs as
+   * infinite, but this is probably safer for users.
+   */
+  friend bool isinf (const DenseMatrix<T> & var)
+  {
+    using std::isinf;
+    using libMesh::isinf; // for T==complex
+    using std::isnan;
+    using libMesh::isnan;
+    bool has_inf = false;
+    for (const T & v : var._val)
+      {
+        // NaN anywhere makes us NaN, not inf
+        if (isnan(v))
+          return false;
+        has_inf = has_inf || isinf(v);
+      }
+    return has_inf;
+  }
+
+  /**
+   * Returns true iff any entry is NaN.
+   *
+   * This is arguably inconsistent with our std::complex overload (and
+   * the C99 Annex G recommendations for _Complex, and C++
+   * std::complex arithmetic), which treats mixed (inf,NaN) pairs as
+   * infinite, but this is probably safer for users.
+   */
+  friend bool isnan (const DenseMatrix<T> & var)
+  {
+    using std::isnan;
+    using libMesh::isnan; // for T==complex
+    for (const T & v : var._val)
+      if (isnan(v))
+        return true;
+    return false;
+  }
 
   /**
    * Computes the inverse of the dense matrix (assuming it is invertible)
@@ -864,8 +921,9 @@ template<typename T>
 inline
 void DenseMatrix<T>::swap(DenseMatrix<T> & other_matrix)
 {
-  std::swap(this->_m, other_matrix._m);
-  std::swap(this->_n, other_matrix._n);
+  using std::swap;
+  swap(this->_m, other_matrix._m);
+  swap(this->_n, other_matrix._n);
   _val.swap(other_matrix._val);
   DecompositionType _temp = _decomposition_type;
   _decomposition_type = other_matrix._decomposition_type;
@@ -1013,7 +1071,7 @@ DenseMatrix<T> & DenseMatrix<T>::operator *= (const T factor)
 template<typename T>
 template<typename T2, typename T3>
 inline
-typename boostcopy::enable_if_c<
+typename std::enable_if<
   ScalarTraits<T2>::value, void >::type
 DenseMatrix<T>::add (const T2 factor,
                      const DenseMatrix<T3> & mat)
@@ -1084,17 +1142,11 @@ auto DenseMatrix<T>::min () const -> decltype(libmesh_real(T(0)))
 {
   libmesh_assert (this->_m);
   libmesh_assert (this->_n);
-  auto my_min = libmesh_real((*this)(0,0));
-
-  for (unsigned int i=0; i!=this->_m; i++)
-    {
-      for (unsigned int j=0; j!=this->_n; j++)
-        {
-          auto current = libmesh_real((*this)(i,j));
-          my_min = (my_min < current? my_min : current);
-        }
-    }
-  return my_min;
+  typedef decltype(libmesh_real(T(0))) realfromT;
+  return libmesh_transform_reduce
+    (_val.begin(), _val.end(), std::numeric_limits<realfromT>::max(),
+     [](const auto & a, const auto & b){using std::min; return min(a,b);},
+     [](const T & v){return libmesh_real(v);});
 }
 
 
@@ -1105,32 +1157,27 @@ auto DenseMatrix<T>::max () const -> decltype(libmesh_real(T(0)))
 {
   libmesh_assert (this->_m);
   libmesh_assert (this->_n);
-  auto my_max = libmesh_real((*this)(0,0));
-
-  for (unsigned int i=0; i!=this->_m; i++)
-    {
-      for (unsigned int j=0; j!=this->_n; j++)
-        {
-          auto current = libmesh_real((*this)(i,j));
-          my_max = (my_max > current? my_max : current);
-        }
-    }
-  return my_max;
+  typedef decltype(libmesh_real(T(0))) realfromT;
+  return libmesh_transform_reduce
+    (_val.begin(), _val.end(), std::numeric_limits<realfromT>::lowest(),
+     [](const auto & a, const auto & b){using std::max; return max(a,b);},
+     [](const T & v){return libmesh_real(v);});
 }
 
 
 
 template<typename T>
 inline
-auto DenseMatrix<T>::l1_norm () const -> decltype(std::abs(T(0)))
+auto DenseMatrix<T>::l1_norm () const
 {
   libmesh_assert (this->_m);
   libmesh_assert (this->_n);
 
-  auto columnsum = std::abs(T(0));
+  using std::abs;
+  auto columnsum = abs(T(0));
   for (unsigned int i=0; i!=this->_m; i++)
     {
-      columnsum += std::abs((*this)(i,0));
+      columnsum += abs((*this)(i,0));
     }
   auto my_max = columnsum;
   for (unsigned int j=1; j!=this->_n; j++)
@@ -1138,7 +1185,7 @@ auto DenseMatrix<T>::l1_norm () const -> decltype(std::abs(T(0)))
       columnsum = 0.;
       for (unsigned int i=0; i!=this->_m; i++)
         {
-          columnsum += std::abs((*this)(i,j));
+          columnsum += abs((*this)(i,j));
         }
       my_max = (my_max > columnsum? my_max : columnsum);
     }
@@ -1149,15 +1196,16 @@ auto DenseMatrix<T>::l1_norm () const -> decltype(std::abs(T(0)))
 
 template<typename T>
 inline
-auto DenseMatrix<T>::linfty_norm () const -> decltype(std::abs(T(0)))
+auto DenseMatrix<T>::linfty_norm () const
 {
   libmesh_assert (this->_m);
   libmesh_assert (this->_n);
+  using std::abs;
 
-  auto rowsum = std::abs(T(0));
+  auto rowsum = abs(T(0));
   for (unsigned int j=0; j!=this->_n; j++)
     {
-      rowsum += std::abs((*this)(0,j));
+      rowsum += abs((*this)(0,j));
     }
   auto my_max = rowsum;
   for (unsigned int i=1; i!=this->_m; i++)
@@ -1165,7 +1213,7 @@ auto DenseMatrix<T>::linfty_norm () const -> decltype(std::abs(T(0)))
       rowsum = 0.;
       for (unsigned int j=0; j!=this->_n; j++)
         {
-          rowsum += std::abs((*this)(i,j));
+          rowsum += abs((*this)(i,j));
         }
       my_max = (my_max > rowsum? my_max : rowsum);
     }
@@ -1214,8 +1262,6 @@ T DenseMatrix<T>::transpose (const unsigned int i,
 //   rhs(iv) = val;
 
 // }
-
-
 
 
 } // namespace libMesh

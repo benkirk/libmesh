@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -67,7 +67,7 @@ FEAbstract::FEAbstract(const unsigned int d,
   qrule(nullptr),
   shapes_on_quadrature(false),
   _n_total_qp(0),
-  _add_p_level_in_reinit(true)
+  _add_p_level_in_reinit(fet.p_refinement)
 {
 }
 
@@ -99,6 +99,12 @@ std::unique_ptr<FEAbstract> FEAbstract::build(const unsigned int dim,
 
           case L2_LAGRANGE:
             return std::make_unique<FE<0,L2_LAGRANGE>>(fet);
+
+          case L2_LAGRANGE_GLL:
+            return std::make_unique<FE<0,L2_LAGRANGE_GLL>>(fet);
+
+          case LAGRANGE_GLL:
+            return std::make_unique<FE<0,LAGRANGE_GLL>>(fet);
 
           case L2_LAGRANGE_VEC:
             return std::make_unique<FE<0,L2_LAGRANGE_VEC>>(fet);
@@ -176,6 +182,12 @@ std::unique_ptr<FEAbstract> FEAbstract::build(const unsigned int dim,
 
           case L2_LAGRANGE:
             return std::make_unique<FE<1,L2_LAGRANGE>>(fet);
+
+          case L2_LAGRANGE_GLL:
+            return std::make_unique<FE<1,L2_LAGRANGE_GLL>>(fet);
+
+          case LAGRANGE_GLL:
+            return std::make_unique<FE<1,LAGRANGE_GLL>>(fet);
 
           case L2_LAGRANGE_VEC:
             return std::make_unique<FE<1,L2_LAGRANGE_VEC>>(fet);
@@ -256,6 +268,12 @@ std::unique_ptr<FEAbstract> FEAbstract::build(const unsigned int dim,
           case L2_LAGRANGE:
             return std::make_unique<FE<2,L2_LAGRANGE>>(fet);
 
+          case L2_LAGRANGE_GLL:
+            return std::make_unique<FE<2,L2_LAGRANGE_GLL>>(fet);
+
+          case LAGRANGE_GLL:
+            return std::make_unique<FE<2,LAGRANGE_GLL>>(fet);
+
           case L2_LAGRANGE_VEC:
             return std::make_unique<FE<2,L2_LAGRANGE_VEC>>(fet);
 
@@ -334,6 +352,12 @@ std::unique_ptr<FEAbstract> FEAbstract::build(const unsigned int dim,
 
           case L2_LAGRANGE:
             return std::make_unique<FE<3,L2_LAGRANGE>>(fet);
+
+          case L2_LAGRANGE_GLL:
+            return std::make_unique<FE<3,L2_LAGRANGE_GLL>>(fet);
+
+          case LAGRANGE_GLL:
+            return std::make_unique<FE<3,LAGRANGE_GLL>>(fet);
 
           case L2_LAGRANGE_VEC:
             return std::make_unique<FE<3,L2_LAGRANGE_VEC>>(fet);
@@ -428,7 +452,7 @@ void FEAbstract::get_refspace_nodes(const ElemType itemType, std::vector<Point> 
         nodes[0] = Point (-1.,0.,0.);
         nodes[1] = Point (1.,0.,0.);
         nodes[2] = Point (-1./3.,0.,0.);
-        nodes[3] - Point (1./3.,0.,0.);
+        nodes[3] = Point (1./3.,0.,0.);
         return;
       }
     case TRI7:
@@ -449,6 +473,28 @@ void FEAbstract::get_refspace_nodes(const ElemType itemType, std::vector<Point> 
         nodes[0] = Point (0.,0.,0.);
         nodes[1] = Point (1.,0.,0.);
         nodes[2] = Point (0.,1.,0.);
+        return;
+      }
+    case QUAD16:
+      {
+        const Real third = Real(1)/3;
+        nodes[0]  = Point (-1.,-1.,0.);
+        nodes[1]  = Point ( 1.,-1.,0.);
+        nodes[2]  = Point ( 1., 1.,0.);
+        nodes[3]  = Point (-1., 1.,0.);
+
+        nodes[4]  = Point (-third,-1.,0.);
+        nodes[5]  = Point ( third,-1.,0.);
+        nodes[6]  = Point ( 1.,-third,0.);
+        nodes[7]  = Point ( 1., third,0.);
+        nodes[8]  = Point ( third, 1.,0.);
+        nodes[9]  = Point (-third, 1.,0.);
+        nodes[10] = Point (-1., third,0.);
+        nodes[11] = Point (-1.,-third,0.);
+        nodes[12] = Point (-third,-third,0.);
+        nodes[13] = Point ( third,-third,0.);
+        nodes[14] = Point ( third, third,0.);
+        nodes[15] = Point (-third, third,0.);
         return;
       }
     case QUAD9:
@@ -584,10 +630,10 @@ void FEAbstract::get_refspace_nodes(const ElemType itemType, std::vector<Point> 
     case PYRAMID18:
       {
         // triangle centers
-        nodes[14] = Point (-2/Real(3),0.,1/Real(3));
-        nodes[15] = Point (0.,2/Real(3),1/Real(3));
-        nodes[16] = Point (2/Real(3),0.,1/Real(3));
-        nodes[17] = Point (0.,-2/Real(3),1/Real(3));
+        nodes[14] = Point (0., -2/Real(3),1/Real(3));
+        nodes[15] = Point (2/Real(3),0.,1/Real(3));
+        nodes[16] = Point (0.,2/Real(3),1/Real(3));
+        nodes[17] = Point (-2/Real(3),0.,1/Real(3));
 
         libmesh_fallthrough();
       }

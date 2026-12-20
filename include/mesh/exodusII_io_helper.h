@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -61,6 +61,7 @@ namespace libMesh
 
 // Forward declarations
 class MeshBase;
+class DofObject;
 
 /**
  * This is the \p ExodusII_IO_Helper class.  This class hides the
@@ -225,6 +226,11 @@ public:
   void read_elem_in_block(int block);
 
   /**
+   * Reads NSIDED face blocks used by NFACED element blocks.
+   */
+  void read_face_blocks();
+
+  /**
    * Read in edge blocks, storing information in the BoundaryInfo object.
    */
   void read_edge_blocks(MeshBase & mesh);
@@ -304,6 +310,44 @@ public:
   void read_elemental_var_values(std::string elemental_var_name,
                                  int time_step,
                                  std::map<dof_id_type, Real> & elem_var_value_map);
+
+  /**
+   * Helper function that takes a (1-based) Exodus node/elem id and
+   * determines the corresponding libMesh Node/Elem id. Takes into account
+   * whether the user has chosen to set the Node/Elem unique ids based on
+   * the {node,elem}_num_map or to let libMesh set them.
+   */
+  dof_id_type get_libmesh_node_id(int exodus_node_id);
+  dof_id_type get_libmesh_elem_id(int exodus_elem_id);
+
+  /**
+   * Helper function that conditionally sets the unique_id of the
+   * passed-in Node/Elem.  Calling this function does nothing if
+   * _set_unique_ids_from_maps == false, otherwise it sets the
+   * unique_id based on the entries of the {node,elem_num_map}.  The
+   * input index is assumed to be a zero-based index into the
+   * {node,elem}_num_map array.
+   */
+  void conditionally_set_node_unique_id(
+    MeshBase & mesh, Node * node, int zero_based_node_num_map_index);
+  void conditionally_set_elem_unique_id(
+    MeshBase & mesh, Elem * elem, int zero_based_elem_num_map_index);
+
+private:
+
+  /**
+   * Internal implementation for the two sets of functions above.
+   */
+  dof_id_type get_libmesh_id(
+    int exodus_id,
+    const std::vector<int> & num_map);
+
+  void set_dof_object_unique_id(
+    MeshBase & mesh,
+    DofObject * dof_object,
+    int exodus_mapped_id);
+
+public:
 
   /**
    * Opens an \p ExodusII mesh file named \p filename for writing.
@@ -566,6 +610,12 @@ public:
   void set_coordinate_offset(Point p);
 
   /**
+   * Set how many characters to use in names when opening a file for
+   * writing.
+   */
+  void set_max_name_length(unsigned int max_length);
+
+  /**
    * \returns A vector with three copies of each element in the provided name vector,
    * starting with r_, i_ and a_ respectively. If the "write_complex_abs" parameter
    * is true (default), the complex modulus is written, otherwise only the real and
@@ -658,6 +708,13 @@ public:
   // each block must equal num_edge.
   int & num_edge_blk;
 
+  // Total number of faces
+  int & num_face;
+
+  // Total number of face blocks. The sum of the number of faces in
+  // each block must equal num_face.
+  int & num_face_blk;
+
   // Total number of node sets
   int & num_node_sets;
 
@@ -702,6 +759,15 @@ public:
 
   // Vector of nodes in an element
   std::vector<int> connect;
+
+  // For NSIDED element blocks, the number of nodes in each element
+  std::vector<int> elem_node_counts;
+
+  // For NFACED element blocks, the number of faces in each element
+  std::vector<int> elem_face_counts;
+
+  // For NFACED element blocks, the nodes in each Exodus face
+  std::vector<std::vector<int>> c0polyhedron_face_connect;
 
   // Vector of the sideset IDs
   std::vector<int> ss_ids;
@@ -850,6 +916,10 @@ public:
   // On/Off message flag
   bool verbose;
 
+  // Same as the ExodusII_IO flag by the same name. This flag is
+  // also set whenever ExodusII_IO::set_unique_ids_from_maps() is called.
+  bool set_unique_ids_from_maps;
+
   // This flag gets set after the Exodus file has been successfully opened for writing.
   // Both the create() and open() (if called with EX_WRITE) functions may set this flag.
   bool opened_for_writing;
@@ -959,6 +1029,9 @@ protected:
   // If true, write an HDF5 file when available.  If false, write the
   // old format.
   bool _write_hdf5;
+
+  // The maximum name length to use when writing
+  unsigned int _max_name_length;
 
   // Set once the elem num map has been read
   int _end_elem_id;

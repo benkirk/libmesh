@@ -1,5 +1,5 @@
 // The libMesh Finite Element Library.
-// Copyright (C) 2002-2025 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
+// Copyright (C) 2002-2026 Benjamin S. Kirk, John W. Peterson, Roy H. Stogner
 
 // This library is free software; you can redistribute it and/or
 // modify it under the terms of the GNU Lesser General Public
@@ -20,7 +20,11 @@
 #include "libmesh/int_range.h"
 #include "libmesh/point.h"
 
-// C++ includes
+
+// We'd like reproduceability in our quasi-circumcenter calculations,
+// because different FP rounding can lead to different triangle
+// splitting decisions
+#include "libmesh/enforce_ieee754.h"
 
 
 namespace libMesh
@@ -59,3 +63,8 @@ Point Face::quasicircumcenter () const
 }
 
 } // namespace libMesh
+  //
+
+// Unnecessary at end of file, *except* maybe we'll do a unity build
+// someday, and in the meantime test coverage is nice.
+#include "libmesh/restore_ieee754.h"
