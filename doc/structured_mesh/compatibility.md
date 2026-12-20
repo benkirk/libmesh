@@ -6,7 +6,10 @@ contract. These rules apply to every PR in the stack.
 
 ## The gate
 
-1. `make check` passes: all unit tests and all examples.
+1. `make check` has no new failures: every unit test and example that passes
+   on the integration branch passes on the PR, and every test the PR adds
+   passes. The integration branch's own results are recorded once per commit
+   as the baseline.
 2. No existing test or example is edited to make it pass.
 3. It passes in both mesh configurations, the replicated default and
    `--enable-parmesh`, and in the `opt`, `devel` and `dbg` methods.
@@ -17,10 +20,17 @@ contract. These rules apply to every PR in the stack.
 
 ## Existing files each PR may touch
 
-New files are unrestricted. Every PR that adds files updates the generated
-lists by running `include/rebuild_include_HEADERS.sh` and
-`src/rebuild_libmesh_SOURCES.sh`, and adds its tests and examples to the
-`tests/` and `examples/` build files.
+New files are unrestricted. Two classes of existing file are open to every PR:
+
+- **Generated files**, which libMesh keeps in git: `configure`, `aclocal.m4`,
+  every `Makefile.in`, `include/include_HEADERS`,
+  `include/libmesh/Makefile.am` and `src/libmesh_SOURCES`. A PR that adds
+  files regenerates them with the `rebuild_*.sh` scripts and `./bootstrap`,
+  using the autotools versions that wrote the ones in the tree.
+- **Build lists**: `configure.ac`, `tests/Makefile.am` and
+  `examples/Makefile.am`. These may only gain lines.
+
+Any other existing file must be in the table.
 
 | PR | Existing files | Change |
 |---|---|---|
