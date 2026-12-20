@@ -14,11 +14,13 @@ functions evaluated at the receptor's location:
 
     u(receptor) = sum_j phi_j(xi) u_j        (j over the donor's nodes)
 
-This is stored as a mesh constraint row. The type exists:
-`MeshBase::constraint_rows_type` (`include/mesh/mesh_base.h:1994`) maps a
-node to a list of (donor element, local node, weight).
-`DofMap::process_mesh_constraint_rows` (`include/base/dof_map.h:2157`) turns
-the rows into dof constraints for every Lagrange variable.
+This is a mesh constraint row. `MeshBase::constraint_rows_type`
+(`include/mesh/mesh_base.h:1994`) maps a node to a list of (donor element,
+local node, weight). Rows are written through `set_constraint_rows()`
+(`include/mesh/mesh_base.h:2007`), which marks the cached row count stale
+for `complete_preparation()`. `DofMap::process_mesh_constraint_rows`
+(`include/base/dof_map.h:2157`) turns them into dof constraints for every
+nodal variable.
 
 Consequences:
 
@@ -37,25 +39,23 @@ Consequences:
   (`include/fe/fe_map.h:189`) for the reference coordinates.
 - The receptor's own block tree is excluded. When several regions contain
   the receptor, the one with the smallest donor cell wins.
-- `update_overset()` repeats the search. It must be called after refinement
-  or redistribution, since rows hold pointers, and it is the hook for moving
-  grids.
+- `update_overset()` repeats the search, then `complete_preparation()`. Call
+  it after refinement or redistribution, since rows hold pointers; it is
+  also the hook for moving grids.
 
 ## Parallel
 
-`OversetCoupling` derives from `GhostingFunctor`. For each receptor it ghosts
-the donor element and couples the receptor's dofs to the donor's dofs in the
-sparsity pattern. The precedents are periodic constraints
-(`src/fe/fe_base.C:1864`) and `PointNeighborCoupling`
+`OversetCoupling` derives from `GhostingFunctor` and implements `clone()`.
+For each receptor it ghosts the donor element and couples the receptor's
+dofs to the donor's in the sparsity pattern. The precedents are periodic
+constraints (`src/fe/fe_base.C:1864`) and `PointNeighborCoupling`
 (`include/ghosting/point_neighbor_coupling.h:44`).
 
 ## Hole cutting
 
-Where one region lies over another, the covered elements of the lower region
-must not be solved twice beyond the overlap that donors need.
-
-- Covered elements beyond the required overlap move to a reserved "hole"
-  subdomain on which no variable is active.
+- Where one region lies over another, covered elements beyond the overlap
+  that donors need move to a reserved "hole" subdomain on which no variable
+  is active.
 - The nodes on the edge of the hole become receptors whose donors are in the
   covering region. Coupling is therefore two-way: the covering region's
   overset patch receives from the background, and the background's hole edge
@@ -84,7 +84,7 @@ must not be solved twice beyond the overlap that donors need.
 
 - Interpolation-based overset is not discretely conservative. A conservative
   interface (mortar or Nitsche) is out of scope.
-- Constraint rows apply to Lagrange variables only.
+- Constraint rows apply to nodal variables: Lagrange and rational Bernstein.
 
 ## Verification
 

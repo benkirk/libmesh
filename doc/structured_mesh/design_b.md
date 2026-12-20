@@ -2,8 +2,8 @@
 
 In deliverable B a block may be **implicit**: it has no stored `Elem` or
 `Node` per cell, and everything about a cell is computed from its indices.
-The pointer API of [design_a.md](design_a.md) keeps working for clients that
-do not adopt the new one. This page fixes the direction and the invariants;
+The pointer API of [design_a.md](design_a.md) works for clients that do not
+adopt the new one. This page fixes the direction and the invariants;
 detailed design happens at the start of each B PR.
 
 ## One class, two storage states
@@ -16,7 +16,7 @@ Each block of a structured mesh is in one of two states:
 A block materializes when something needs stored objects:
 
 - a pointer-API call reaches it (`elem_ptr`, an `Elem *` iterator, a
-  `BoundaryInfo` call taking a pointer);
+  `*_stored_range()` accessor, a `BoundaryInfo` call taking a pointer);
 - it is mutated (`add_elem`, `delete_elem`, moving a node);
 - one of its elements is refined individually.
 
@@ -48,12 +48,11 @@ through the mesh:
         dof_map.dof_indices(e, di);
       }
 
-- `MeshBase` gains these queries as virtuals whose default is written over
-  `elem_ptr` and `node_ptr`. Every existing mesh supports handles without
-  change.
+- `MeshBase` declares these queries as virtuals whose default is written
+  over `elem_ptr` and `node_ptr`, so every mesh class supports handles.
 - Structured classes override them with formulas on implicit blocks.
-- A handle range is an id interval. It splits for threads directly, without
-  the pointer copy that `StoredRange` makes.
+- A handle range is an id interval. It splits for threads directly, with no
+  vector of pointers to build or cache as `StoredRange` requires.
 
 ### Cursors: a real element on demand
 
@@ -83,10 +82,10 @@ the tier for matrix-free and GPU work.
 
 ## Library internals
 
-Internals move to handles one at a time. Each move is additive: the pointer
-overloads remain.
+Internals move to handles one at a time. Each move is additive, beside the
+pointer overloads.
 
-- **Dof numbering.** `DofMapBase` already declares virtual `dof_indices`
+- **Dof numbering.** `DofMapBase` declares virtual `dof_indices`
   (`include/base/dof_map_base.h:90`). `DofMap` gains handle overloads that
   compute numbers by formula on implicit blocks.
 - **Processor ids.** From the structured partitioner's (i,j,k) boxes.
@@ -112,7 +111,8 @@ overloads remain.
   invariant holds.
 - Where materialization may be triggered. `elem_ptr` is const and may be
   called inside a threaded loop; materialization must happen at a
-  non-threaded point or be guarded.
+  non-threaded point or be guarded, and it must leave the mesh's
+  `Preparation` flags true.
 - How much per-object state a cursor must fill (dof numbers on the scratch
   objects, neighbor links) and what is left to handle queries.
 
