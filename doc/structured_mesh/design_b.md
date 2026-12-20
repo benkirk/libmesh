@@ -73,7 +73,7 @@ behind it, valid until the next `reinit`:
   space.
 - `FE`, `FEMap` and quadrature are untouched, because they receive a real
   `Elem`. The precedent is `Elem::build_side_ptr` filling caller-owned
-  scratch (`include/geom/elem.h:948`).
+  scratch (`include/geom/elem.h:1048`).
 
 ### Views: no objects
 

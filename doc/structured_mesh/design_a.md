@@ -9,13 +9,13 @@ mesh iterators changes.
 The library assumes stored objects in ways a proxy cannot satisfy today:
 
 - element iterators return a reference to a stored pointer
-  (`Elem * const &`, `include/mesh/mesh_base.h:2164`);
-- `StoredRange` copies every pointer (`include/geom/stored_range.h:224`);
+  (`Elem * const &`, `include/mesh/mesh_base.h:2717`);
+- `StoredRange` copies every pointer (`include/geom/stored_range.h:254`);
 - `Elem` reaches its nodes through `Node ** _nodes`
-  (`include/geom/elem.h:2245`), inline and non-virtual;
+  (`include/geom/elem.h:2394`), inline and non-virtual;
 - `DofMap` and the partitioner write dof numbers and processor ids onto each
   object;
-- `BoundaryInfo` is keyed by pointer (`include/mesh/boundary_info.h:957`).
+- `BoundaryInfo` is keyed by pointer (`include/mesh/boundary_info.h:1013`).
 
 The consumers that matter (`MeshRefinement`, `Partitioner`,
 `EquationSystems`, `BoundaryInfo`, `GhostingFunctor`) take `MeshBase &`, so a
@@ -34,7 +34,7 @@ subclass of an existing mesh class works with all of them at once.
 - its place in the block tree: parent block, level, and nested block if any.
 
 The node numbering generalizes the private helper
-`MeshTools::Generation::Private::idx()` (`src/mesh/mesh_generation.C:78`).
+`MeshTools::Generation::Private::idx()` (`src/mesh/mesh_generation.C:82`).
 
 Geometry is one of:
 
@@ -97,8 +97,8 @@ to pointers are private. Both rules keep deliverable B open.
 
 - Each element carries two extra integers, its block and its linear cell
   index in that block, through `MeshBase::add_elem_integers`
-  (`include/mesh/mesh_base.h:925`). Nodes carry the same through
-  `add_node_integers` (`include/mesh/mesh_base.h:1047`).
+  (`include/mesh/mesh_base.h:1073`). Nodes carry the same through
+  `add_node_integers` (`include/mesh/mesh_base.h:1195`).
 - Extra integers travel with objects in parallel communication, survive
   renumbering, and are copied to children on refinement
   (`src/geom/elem_refinement.C:124`).
@@ -134,7 +134,7 @@ formula, and the structured partitioner. Nesting repeats to any depth.
 - Where adjacent blocks sit at different levels, the interface has hanging
   nodes, constrained by the existing AMR constraints. Abutting patches record
   the level ratio. `MeshRefinement::face_level_mismatch_limit()`
-  (`include/mesh/mesh_refinement.h:423`) applies as for any mesh; with a limit
+  (`include/mesh/mesh_refinement.h:429`) applies as for any mesh; with a limit
   of one, block refinement propagates to neighbors as needed.
 - To refine part of a block, split it first: `split_block(b, direction,
   index)` replaces one block by two that abut on a full face.
@@ -158,7 +158,7 @@ coarsen the elements first.
   of uniform blocks, within a block and across abutting patches. Element
   children and unstructured regions use the existing
   `UnstructuredMesh::find_neighbors` logic
-  (`include/mesh/unstructured_mesh.h:275`), which is split so its
+  (`include/mesh/unstructured_mesh.h:296`), which is split so its
   child-neighbor pass can be called on its own.
 - **Partitioning.** `StructuredPartitioner` derives from `Partitioner` and
   bisects recursively in index space, so each processor owns (i,j,k) boxes
@@ -188,7 +188,7 @@ trees and unstructured regions.
 
 - Regions that meet conformingly share `Node`s. They are joined with the
   existing stitching code (`UnstructuredMesh::stitch_meshes`,
-  `include/mesh/unstructured_mesh.h:221`).
+  `include/mesh/unstructured_mesh.h:229`).
 - Elements of unstructured regions carry an invalid block number, and
   `ijk()` reports that they have none.
 - Regions that overlap are coupled by overset patches.

@@ -15,9 +15,9 @@ functions evaluated at the receptor's location:
     u(receptor) = sum_j phi_j(xi) u_j        (j over the donor's nodes)
 
 This is stored as a mesh constraint row. The type exists:
-`MeshBase::constraint_rows_type` (`include/mesh/mesh_base.h:1704`) maps a
+`MeshBase::constraint_rows_type` (`include/mesh/mesh_base.h:1994`) maps a
 node to a list of (donor element, local node, weight).
-`DofMap::process_mesh_constraint_rows` (`include/base/dof_map.h:1932`) turns
+`DofMap::process_mesh_constraint_rows` (`include/base/dof_map.h:2157`) turns
 the rows into dof constraints for every Lagrange variable.
 
 Consequences:
@@ -46,7 +46,7 @@ Consequences:
 `OversetCoupling` derives from `GhostingFunctor`. For each receptor it ghosts
 the donor element and couples the receptor's dofs to the donor's dofs in the
 sparsity pattern. The precedents are periodic constraints
-(`src/fe/fe_base.C:1878`) and `PointNeighborCoupling`
+(`src/fe/fe_base.C:1864`) and `PointNeighborCoupling`
 (`include/ghosting/point_neighbor_coupling.h:44`).
 
 ## Hole cutting
