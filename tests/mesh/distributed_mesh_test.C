@@ -1,6 +1,7 @@
 // libmesh includes
 #include <libmesh/distributed_mesh.h>
 #include <libmesh/elem.h>
+#include <libmesh/mapvector.h>
 #include <libmesh/mesh_generation.h>
 #include <libmesh/utility.h>
 
@@ -9,6 +10,7 @@
 #include "libmesh_cppunit.h"
 
 // C++ includes
+#include <map>
 #include <regex>
 
 using namespace libMesh;
@@ -20,10 +22,29 @@ public:
 
   CPPUNIT_TEST( testRemoteElemError );
   CPPUNIT_TEST( testCopyConstructorUnsynchedIdCounts );
+  CPPUNIT_TEST( testMapvectorCompact );
 
   CPPUNIT_TEST_SUITE_END();
 
 private:
+
+  typedef mapvector<const int *, dof_id_type> MapVector;
+  typedef std::map<dof_id_type, const int *> Reference;
+
+  void assertSame(const MapVector & mv, const Reference & reference)
+  {
+    CPPUNIT_ASSERT_EQUAL(reference.size(), mv.size());
+
+    auto it = mv.begin();
+    for (const auto & [index, value] : reference)
+      {
+        CPPUNIT_ASSERT_EQUAL(index, it.index());
+        CPPUNIT_ASSERT(value == *it);
+        CPPUNIT_ASSERT(value == mv[index]);
+        ++it;
+      }
+    CPPUNIT_ASSERT(it == mv.end());
+  }
 
 public:
   void setUp()
@@ -84,6 +105,56 @@ public:
 
     DistributedMesh mesh_copy(mesh);
     CPPUNIT_ASSERT(!mesh_copy.preparation().has_synched_id_counts);
+  }
+
+  void testMapvectorCompact()
+  {
+    LOG_UNIT_TEST;
+
+    const int values[2] = {};
+    MapVector mv;
+    Reference reference;
+
+    // Fill out of order, across several blocks of memory
+    const dof_id_type n = 1009;
+    for (dof_id_type i = 0; i != n; ++i)
+      {
+        const dof_id_type index = (i * 611) % n;
+        mv[index] = reference[index] = &values[i % 2];
+      }
+    assertSame(mv, reference);
+
+    mv.compact();
+    assertSame(mv, reference);
+
+    // Reuse what we erase
+    for (dof_id_type i = 0; i < n; i += 3)
+      {
+        mv.erase(i);
+        reference.erase(i);
+      }
+    for (dof_id_type i = 0; i < n; i += 2)
+      mv[n+i] = reference[n+i] = &values[1];
+    assertSame(mv, reference);
+
+    // A copy is independent of the original
+    MapVector copy(mv);
+    mv.clear();
+    mv.compact();
+    CPPUNIT_ASSERT(mv.empty());
+    assertSame(copy, reference);
+
+    mv[7] = &values[0];
+    CPPUNIT_ASSERT_EQUAL(std::size_t(1), mv.size());
+
+    // Both sides of a move are usable
+    MapVector moved(std::move(copy));
+    copy.clear();
+    copy[3] = &values[0];
+    assertSame(moved, reference);
+    mv = std::move(moved);
+    mv.compact();
+    assertSame(mv, reference);
   }
 };
 
