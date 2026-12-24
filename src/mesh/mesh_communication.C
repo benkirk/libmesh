@@ -501,6 +501,20 @@ void MeshCommunication::redistribute (DistributedMesh & mesh,
     if (elem->processor_id() != mesh.processor_id())
       send_to_pid[elem->processor_id()].push_back(elem);
 
+  // The inactive elements we need to send should have their immediate
+  // children present.  Such parents may not be in the range we sorted
+  // above, so sort their children by the parent's pid in one more pass.
+  std::unordered_map<processor_id_type, std::vector<const Elem *>> children_to_send;
+
+#ifdef LIBMESH_ENABLE_AMR
+  if (!send_to_pid.empty())
+    for (const Elem * elem : mesh.element_ptr_range())
+      if (elem->has_children() && send_to_pid.count(elem->processor_id()))
+        for (const Elem & child : elem->child_ref_range())
+          if (&child != remote_elem)
+            children_to_send[elem->processor_id()].push_back(&child);
+#endif
+
   std::map<processor_id_type, std::vector<const Node *>> all_nodes_to_send;
   std::map<processor_id_type, std::vector<const Elem *>> all_elems_to_send;
 
@@ -564,11 +578,8 @@ void MeshCommunication::redistribute (DistributedMesh & mesh,
       query_ghosting_functors (mesh, pid, elem_it, elem_end,
                                elements_to_send);
 
-      // The inactive elements we need to send should have their
-      // immediate children present.
-      connect_children(mesh, mesh.pid_elements_begin(pid),
-                       mesh.pid_elements_end(pid),
-                       elements_to_send);
+      const auto & children = children_to_send[pid];
+      elements_to_send.insert(children.begin(), children.end());
 
       // Now see which other elements and nodes they depend on
       connected_node_set_type connected_nodes;
