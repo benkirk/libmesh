@@ -438,6 +438,15 @@ find_point_neighbors(T this_elem,
   neighbor_set.clear();
   neighbor_set.insert(start_elem);
 
+  // Between elements of one level, containing a vertex means sharing
+  // it, so testing one way is enough.
+  auto touches_us = [this_elem](T other)
+    {
+      return this_elem->contains_vertex_of(other, true) ||
+        (other->level() != this_elem->level() &&
+         other->contains_vertex_of(this_elem, true));
+    };
+
   std::set<T> untested_set, next_untested_set;
   untested_set.insert(start_elem);
 
@@ -453,15 +462,13 @@ find_point_neighbors(T this_elem,
                 {
                   if (current_neighbor->active())                // ... if it is active
                     {
-                      if (this_elem->contains_vertex_of(current_neighbor, true) // ... and touches us
-                          || current_neighbor->contains_vertex_of(this_elem, true))
+                      auto it = neighbor_set.lower_bound(current_neighbor);
+                      if ((it == neighbor_set.end() || *it != current_neighbor) &&
+                          touches_us(current_neighbor))          // ... don't have and touches us
                         {
-                          // Make sure we'll test it
-                          if (!neighbor_set.count(current_neighbor))
-                            next_untested_set.insert (current_neighbor);
-
-                          // And add it
-                          neighbor_set.insert (current_neighbor);
+                          // Add it and test it
+                          next_untested_set.insert(current_neighbor);
+                          neighbor_set.emplace_hint(it, current_neighbor);
                         }
                     }
 #ifdef LIBMESH_ENABLE_AMR
@@ -475,14 +482,13 @@ find_point_neighbors(T this_elem,
 
                       for (const auto & current_child : active_neighbor_children)
                         {
-                          if (this_elem->contains_vertex_of(current_child, true) ||
-                              current_child->contains_vertex_of(this_elem, true))
+                          auto it = neighbor_set.lower_bound(current_child);
+                          if ((it == neighbor_set.end() || *it != current_child) &&
+                              touches_us(current_child))
                             {
-                              // Make sure we'll test it
-                              if (!neighbor_set.count(current_child))
-                                next_untested_set.insert (current_child);
-
-                              neighbor_set.insert (current_child);
+                              // Add it and test it
+                              next_untested_set.insert(current_child);
+                              neighbor_set.emplace_hint(it, current_child);
                             }
                         }
                     }

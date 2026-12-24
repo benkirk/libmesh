@@ -290,6 +290,19 @@ public:
                            map_type & coupled_elements) = 0;
 
   /**
+   * Does what operator() does, for a range which holds every active
+   * element of processor \p p that this processor has.
+   *
+   * Subclasses may override this if such a range lets them find the
+   * same elements in less time.
+   */
+  virtual void ghost_entire_part (const MeshBase::const_element_iterator & range_begin,
+                                  const MeshBase::const_element_iterator & range_end,
+                                  processor_id_type p,
+                                  map_type & coupled_elements)
+  { (*this)(range_begin, range_end, p, coupled_elements); }
+
+  /**
    * GhostingFunctor subclasses which cache data will need to
    * initialize that cache.  We call mesh_reinit() whenever the
    * relevant Mesh has changed, but before remote elements on a

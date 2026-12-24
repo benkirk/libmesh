@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <unordered_set>
 #include <set>
+#include <typeinfo>
 #include <vector>
 
 namespace libMesh
@@ -104,38 +105,7 @@ void GhostPointNeighbors::operator()
   // confusing the insert() calls later.
   CouplingMatrix * nullcm = nullptr;
 
-  {
-    // As a coupling functor we may be called from several threads at
-    // once
-    Threads::spin_mutex::scoped_lock lock(_mixed_dim_node_elems_mutex);
-
-    if (!_have_mixed_dim_node_elems)
-      {
-        // We check the elements we hold rather than elem_dimensions(),
-        // which may not include elements added since it was cached.
-        std::set<unsigned short> elem_dims;
-        for (const Elem * elem : _mesh->element_ptr_range())
-          elem_dims.insert(elem->dim());
-
-        if (elem_dims.size() > 1)
-          {
-            const unsigned short max_dim = *elem_dims.rbegin();
-
-            std::unordered_set<dof_id_type> lower_dim_nodes;
-            for (const Elem * elem : _mesh->element_ptr_range())
-              if (elem->dim() < max_dim)
-                for (const Node & node : elem->node_ref_range())
-                  lower_dim_nodes.insert(node.id());
-
-            for (const Elem * elem : _mesh->element_ptr_range())
-              for (const Node & node : elem->node_ref_range())
-                if (lower_dim_nodes.count(node.id()))
-                  _mixed_dim_node_elems.emplace(node.id(), elem->id());
-          }
-
-        _have_mixed_dim_node_elems = true;
-      }
-  }
+  this->build_mixed_dim_node_elems();
 
   for (const auto & elem : as_range(range_begin, range_end))
     {
@@ -272,6 +242,139 @@ void GhostPointNeighbors::operator()
 #endif // LIBMESH_ENABLE_PERIODIC
     }
 }
+
+
+
+void GhostPointNeighbors::ghost_entire_part
+  (const MeshBase::const_element_iterator & range_begin,
+   const MeshBase::const_element_iterator & range_end,
+   processor_id_type p,
+   GhostPointNeighbors::map_type & coupled_elements)
+{
+  std::vector<element_ptr_type> border_elements;
+  if (!this->find_border_elements(range_begin, range_end, p, border_elements))
+    {
+      (*this)(range_begin, range_end, p, coupled_elements);
+      return;
+    }
+
+  typedef MeshBase::const_element_iterator::value_type v_t;
+  v_t * const elempp = border_elements.data();
+  v_t * const elemend = elempp + border_elements.size();
+
+  (*this)(MeshBase::const_element_iterator
+            (elempp, elemend, Predicates::NotNull<v_t *>()),
+          MeshBase::const_element_iterator
+            (elemend, elemend, Predicates::NotNull<v_t *>()),
+          p, coupled_elements);
+}
+
+
+
+bool GhostPointNeighbors::find_border_elements
+  (const MeshBase::const_element_iterator & range_begin,
+   const MeshBase::const_element_iterator & range_end,
+   processor_id_type p,
+   std::vector<element_ptr_type> & border_elements)
+{
+  libmesh_assert(_mesh);
+
+  // A subclass may ghost more than we do
+  if (typeid(*this) != typeid(GhostPointNeighbors))
+    return false;
+
+#ifdef LIBMESH_ENABLE_PERIODIC
+  for (const PeriodicBoundaries * pbs : this->periodic_boundary_sets())
+    if (!pbs->empty())
+      return false;
+
+  const auto * db = _mesh->get_disjoint_neighbor_boundary_pairs();
+  if (db && !db->empty())
+    return false;
+#endif
+
+  this->build_mixed_dim_node_elems();
+  if (!_mixed_dim_node_elems.empty())
+    return false;
+
+  // A point neighbor search goes from neighbor to neighbor, through
+  // elements which touch the element it started from.  If it finds an
+  // element of another processor, then the first of those on its way
+  // is a neighbor of an element of ours, so its vertices are in this
+  // set, and one of them is a vertex of the element it started from.
+  std::unordered_set<const Node *> border_vertices;
+
+  for (const Elem * elem : as_range(range_begin, range_end))
+    {
+      libmesh_assert_equal_to(elem->processor_id(), p);
+
+      // Elements of different levels can touch without having a
+      // vertex in common.
+      if (elem->level() || elem->interior_parent())
+        return false;
+
+      for (const Elem * neigh : elem->neighbor_ptr_range())
+        {
+          if (!neigh || neigh == remote_elem)
+            continue;
+
+          if (!neigh->active())
+            return false;
+
+          if (neigh->processor_id() != p)
+            for (const auto v : make_range(neigh->n_vertices()))
+              border_vertices.insert(neigh->node_ptr(v));
+        }
+    }
+
+  for (const auto & elem : as_range(range_begin, range_end))
+    for (const auto v : make_range(elem->n_vertices()))
+      if (border_vertices.count(elem->node_ptr(v)))
+        {
+          border_elements.push_back(elem);
+          break;
+        }
+
+  return true;
+}
+
+
+
+void GhostPointNeighbors::build_mixed_dim_node_elems ()
+{
+  // As a coupling functor we may be called from several threads at
+  // once
+  Threads::spin_mutex::scoped_lock lock(_mixed_dim_node_elems_mutex);
+
+  if (!_have_mixed_dim_node_elems)
+    {
+      // We check the elements we hold rather than elem_dimensions(),
+      // which may not include elements added since it was cached.
+      std::set<unsigned short> elem_dims;
+      for (const Elem * elem : _mesh->element_ptr_range())
+        elem_dims.insert(elem->dim());
+
+      if (elem_dims.size() > 1)
+        {
+          const unsigned short max_dim = *elem_dims.rbegin();
+
+          std::unordered_set<dof_id_type> lower_dim_nodes;
+          for (const Elem * elem : _mesh->element_ptr_range())
+            if (elem->dim() < max_dim)
+              for (const Node & node : elem->node_ref_range())
+                lower_dim_nodes.insert(node.id());
+
+          for (const Elem * elem : _mesh->element_ptr_range())
+            for (const Node & node : elem->node_ref_range())
+              if (lower_dim_nodes.count(node.id()))
+                _mixed_dim_node_elems.emplace(node.id(), elem->id());
+        }
+
+      _have_mixed_dim_node_elems = true;
+    }
+}
+
+
 
 void GhostPointNeighbors::mesh_reinit()
 {

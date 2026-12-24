@@ -298,7 +298,8 @@ void query_ghosting_functors(const MeshBase & mesh,
                              processor_id_type pid,
                              MeshBase::const_element_iterator elem_it,
                              MeshBase::const_element_iterator elem_end,
-                             connected_elem_set_type & connected_elements)
+                             connected_elem_set_type & connected_elements,
+                             bool entire_part)
 {
   for (auto & gf :
          as_range(mesh.ghosting_functors_begin(),
@@ -306,23 +307,29 @@ void query_ghosting_functors(const MeshBase & mesh,
     {
       GhostingFunctor::map_type elements_to_ghost;
       libmesh_assert(gf);
-      (*gf)(elem_it, elem_end, pid, elements_to_ghost);
+      if (entire_part)
+        gf->ghost_entire_part(elem_it, elem_end, pid, elements_to_ghost);
+      else
+        (*gf)(elem_it, elem_end, pid, elements_to_ghost);
 
       // We can ignore the CouplingMatrix in ->second, but we
-      // need to ghost all the elements in ->first.
+      // need to ghost all the elements in ->first.  Many of those are
+      // in order, so try to put each one next to the last.
+      auto hint = connected_elements.end();
       for (auto & pr : elements_to_ghost)
         {
           const Elem * elem = pr.first;
           libmesh_assert(elem != remote_elem);
           libmesh_assert(mesh.elem_ptr(elem->id()) == elem);
-          connected_elements.insert(elem);
+          hint = connected_elements.insert(hint, elem);
         }
     }
 
   // The GhostingFunctors won't be telling us about the elements from
-  // pid; we need to add those ourselves.
+  // pid; we need to add those ourselves.  They are usually in order.
+  auto hint = connected_elements.end();
   for (; elem_it != elem_end; ++elem_it)
-    connected_elements.insert(*elem_it);
+    hint = connected_elements.insert(hint, *elem_it);
 }
 
 
@@ -382,9 +389,17 @@ void connect_element_dependencies(const MeshBase & mesh,
           (mesh, connected_elements, connected_nodes,
            new_connected_elements, new_connected_nodes);
 
-      // These have now been examined
-      connected_elements.merge(new_connected_elements);
-      connected_nodes.merge(new_connected_nodes);
+      // These have now been examined.  The first time through there is
+      // usually nothing to merge them with.
+      if (connected_elements.empty())
+        connected_elements.swap(new_connected_elements);
+      else
+        connected_elements.merge(new_connected_elements);
+
+      if (connected_nodes.empty())
+        connected_nodes.swap(new_connected_nodes);
+      else
+        connected_nodes.merge(new_connected_nodes);
 
       // merge() doesn't guarantee empty() unless there are no
       // duplicates, which there shouldn't be
@@ -576,7 +591,8 @@ void MeshCommunication::redistribute (DistributedMesh & mesh,
 
       // See which to-be-ghosted elements we need to send
       query_ghosting_functors (mesh, pid, elem_it, elem_end,
-                               elements_to_send);
+                               elements_to_send,
+                               /*entire_part=*/!newly_coarsened_only);
 
       const auto & children = children_to_send[pid];
       elements_to_send.insert(children.begin(), children.end());
@@ -2206,12 +2222,14 @@ MeshCommunication::delete_remote_elements (DistributedMesh & mesh,
     (mesh, mesh.processor_id(),
      mesh.active_pid_elements_begin(mesh.processor_id()),
      mesh.active_pid_elements_end(mesh.processor_id()),
-     elements_to_keep);
+     elements_to_keep,
+     /*entire_part=*/true);
   query_ghosting_functors
     (mesh, DofObject::invalid_processor_id,
      mesh.active_pid_elements_begin(DofObject::invalid_processor_id),
      mesh.active_pid_elements_end(DofObject::invalid_processor_id),
-     elements_to_keep);
+     elements_to_keep,
+     /*entire_part=*/true);
 
   // The inactive elements we need to send should have their
   // immediate children present.

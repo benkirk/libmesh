@@ -62,6 +62,67 @@ namespace {
 
 using namespace libMesh;
 
+// A node_check for sync_node_data_by_element_id(), to ask about a node
+// once rather than once per element touching it.
+//
+// Requests about a node all go to the node's owner, and we ask through
+// an element which has the same owner, so we know the owner has it.
+// The answer to a request does not depend on which element we use.
+class OneRequestPerNode
+{
+public:
+  explicit OneRequestPerNode(const MeshBase & mesh);
+
+  // This is asked more than once about each element and node, so
+  // calling it does not change its answers.
+  bool operator() (const Elem * elem, unsigned int local_node_num) const;
+
+private:
+  // The id of the element to ask through, indexed by node id, or
+  // invalid_id for the nodes we ask about through every element.
+  std::vector<dof_id_type> _requesting_elem;
+};
+
+
+
+OneRequestPerNode::OneRequestPerNode(const MeshBase & mesh)
+{
+  // A processor with a small part of the mesh has few requests to
+  // save, and is not worth a vector which spans all the node ids.
+  const auto n_held_nodes = std::distance(mesh.nodes_begin(), mesh.nodes_end());
+  if (mesh.max_node_id() / 2 > cast_int<dof_id_type>(n_held_nodes))
+    return;
+
+  _requesting_elem.resize(mesh.max_node_id(), DofObject::invalid_id);
+
+  for (const Elem * elem : mesh.element_ptr_range())
+    for (const Node & node : elem->node_ref_range())
+      if (node.processor_id() == elem->processor_id())
+        {
+          libmesh_assert_less(node.id(), _requesting_elem.size());
+          dof_id_type & requesting_elem = _requesting_elem[node.id()];
+          if (requesting_elem == DofObject::invalid_id)
+            requesting_elem = elem->id();
+        }
+}
+
+
+
+bool OneRequestPerNode::operator() (const Elem * elem,
+                                    unsigned int local_node_num) const
+{
+  if (_requesting_elem.empty())
+    return true;
+
+  const dof_id_type requesting_elem =
+    _requesting_elem[elem->node_id(local_node_num)];
+
+  return requesting_elem == DofObject::invalid_id ||
+    requesting_elem == elem->id();
+}
+
+
+
 struct CorrectProcIds
 {
   typedef processor_id_type datum;
@@ -131,6 +192,23 @@ struct CorrectProcIds
     return data_changed;
   }
 };
+
+
+
+// Syncs the processor ids of all our elements' nodes, until that
+// causes no changes.
+void sync_node_proc_ids(MeshBase & mesh, CorrectProcIds & correct_pids)
+{
+  bool need_sync = false;
+
+  // Each pass may change which elements have the same owner as a node
+  do
+    need_sync = Parallel::sync_node_data_by_element_id_once
+      (mesh, mesh.elements_begin(), mesh.elements_end(),
+       Parallel::SyncEverything(), OneRequestPerNode(mesh),
+       correct_pids);
+  while (need_sync);
+}
 
 }
 
@@ -1065,21 +1143,14 @@ void Partitioner::set_node_processor_ids(MeshBase & mesh)
         // initially trust Node::choose_processor_id() because some
         // of those node processor ids are the temporary ones.
         CorrectProcIds correct_pids(mesh, bad_pids);
-        Parallel::sync_node_data_by_element_id
-          (mesh, mesh.elements_begin(), mesh.elements_end(),
-           Parallel::SyncEverything(), Parallel::SyncEverything(),
-           correct_pids);
+        sync_node_proc_ids(mesh, correct_pids);
 
         // But once we've got all the non-temporary pids synced, we
         // may need to sync again to get any pids on nodes only
         // connected to subactive elements, for which *only*
         // "temporary" pids are possible.
         bad_pids.clear();
-        Parallel::sync_node_data_by_element_id
-          (mesh,
-           mesh.elements_begin(), mesh.elements_end(),
-           Parallel::SyncEverything(), Parallel::SyncEverything(),
-           correct_pids);
+        sync_node_proc_ids(mesh, correct_pids);
       }
   }
 
