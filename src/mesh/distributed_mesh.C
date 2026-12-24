@@ -33,6 +33,9 @@
 #include "timpi/parallel_implementation.h"
 #include "timpi/parallel_sync.h"
 
+// C++ includes
+#include <unordered_set>
+
 
 namespace libMesh
 {
@@ -1564,7 +1567,7 @@ void DistributedMesh::renumber_nodes_and_elements ()
   this->comm().max(_deleted_coarse_elements);
 
   // What used nodes do we see on our proc?
-  std::set<dof_id_type> used_nodes;
+  std::unordered_set<dof_id_type> used_nodes;
 
   // What used node info should we send from our proc?  Could we take ownership
   // of each node if we needed to?
