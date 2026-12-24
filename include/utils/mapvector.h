@@ -20,14 +20,163 @@
 #ifndef LIBMESH_MAPVECTOR_H
 #define LIBMESH_MAPVECTOR_H
 
-// libMesh Includes   -------------------------------
-#include "libmesh/pool_allocator.h"
-
 // C++ Includes   -----------------------------------
+#include <algorithm>
+#include <cstddef>
+#include <functional>
 #include <map>
+#include <memory>
+#include <new>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace libMesh
 {
+
+/**
+ * Memory for many objects of one size, freed when the pool is
+ * destroyed.  An object which is given back is the next to be reused.
+ *
+ * Objects allocated one after another are adjacent, except for a gap in
+ * every 4 KiB.  Without it, the nodes near the root of a std::map which
+ * was filled in order are a power of two times their size apart, and so
+ * compete for the same few cache lines.
+ *
+ * \author Benjamin S. Kirk
+ * \date 2026
+ */
+class NodePool
+{
+public:
+  NodePool() = default;
+  NodePool(const NodePool &) = delete;
+  NodePool & operator=(const NodePool &) = delete;
+
+  /**
+   * Makes the first block large enough for \p n objects.
+   */
+  void reserve(std::size_t n) { _n_reserved = n; }
+
+  void * allocate(std::size_t size)
+  {
+    // The first request sets the size of the objects in the pool
+    if (!_size && size >= sizeof(void *))
+      _size = size;
+
+    if (size != _size)
+      return ::operator new(size);
+
+    if (_free)
+      {
+        void * p = _free;
+        _free = *static_cast<void **>(p);
+        return p;
+      }
+
+    // Leave a gap
+    if (++_n_carved % this->objects_per_gap() == 0 && _next != _end)
+      _next += _size;
+
+    if (_next == _end)
+      this->new_block();
+
+    void * p = _next;
+    _next += _size;
+    return p;
+  }
+
+  void deallocate(void * p, std::size_t size)
+  {
+    if (size != _size)
+      {
+        ::operator delete(p);
+        return;
+      }
+
+    _free = new (p) void *(_free);
+  }
+
+private:
+  std::size_t objects_per_gap() const
+  { return std::max(std::size_t(4096) / _size, std::size_t(2)); }
+
+  void new_block()
+  {
+    // Each block is half as large again as the last
+    std::size_t n = std::max(_n_last_block + _n_last_block / 2, std::size_t(32));
+    if (_blocks.empty())
+      n = std::max(n, _n_reserved + _n_reserved / (this->objects_per_gap() - 1) + 1);
+
+    _blocks.emplace_back(new char[n * _size]);
+    _next = _blocks.back().get();
+    _end = _next + n * _size;
+    _n_last_block = n;
+  }
+
+  std::vector<std::unique_ptr<char[]>> _blocks;
+  char * _next = nullptr;
+  char * _end = nullptr;
+  void * _free = nullptr;
+  std::size_t _size = 0;
+  std::size_t _n_reserved = 0;
+  std::size_t _n_last_block = 0;
+  std::size_t _n_carved = 0;
+};
+
+
+/**
+ * Allocates from a \p NodePool that belongs to the container, so that
+ * the memory is freed with the container.  A copy of the container gets
+ * a pool of its own.
+ *
+ * \author Benjamin S. Kirk
+ * \date 2026
+ */
+template <typename T>
+class NodePoolAllocator
+{
+public:
+  static_assert(alignof(T) <= alignof(std::max_align_t),
+                "NodePool does not support over-aligned types");
+
+  typedef T value_type;
+  typedef std::true_type propagate_on_container_move_assignment;
+  typedef std::true_type propagate_on_container_swap;
+  typedef std::false_type is_always_equal;
+
+  NodePoolAllocator() : _pool(std::make_shared<NodePool>()) {}
+
+  // Moving copies, because a moved-from container still needs a pool
+  NodePoolAllocator(const NodePoolAllocator &) = default;
+  NodePoolAllocator & operator=(const NodePoolAllocator &) = default;
+
+  template <typename U>
+  NodePoolAllocator(const NodePoolAllocator<U> & o) : _pool(o._pool) {}
+
+  NodePoolAllocator select_on_container_copy_construction() const
+  { return NodePoolAllocator(); }
+
+  void reserve(std::size_t n) { _pool->reserve(n); }
+
+  T * allocate(std::size_t n)
+  { return static_cast<T *>(_pool->allocate(n * sizeof(T))); }
+
+  void deallocate(T * p, std::size_t n)
+  { _pool->deallocate(p, n * sizeof(T)); }
+
+  template <typename U>
+  bool operator==(const NodePoolAllocator<U> & o) const { return _pool == o._pool; }
+
+  template <typename U>
+  bool operator!=(const NodePoolAllocator<U> & o) const { return _pool != o._pool; }
+
+private:
+  template <typename U> friend class NodePoolAllocator;
+
+  std::shared_ptr<NodePool> _pool;
+};
+
 
 /**
  * This \p mapvector templated class is intended to provide the
@@ -41,11 +190,11 @@ namespace libMesh
 template <typename Val, typename index_t=unsigned int>
 class mapvector :
   public std::map<index_t, Val, std::less<index_t>,
-                  FastPoolAllocator<std::pair<const index_t, Val>>>
+                  NodePoolAllocator<std::pair<const index_t, Val>>>
 {
 public:
   typedef std::map<index_t, Val, std::less<index_t>,
-                   FastPoolAllocator<std::pair<const index_t, Val>>> maptype;
+                   NodePoolAllocator<std::pair<const index_t, Val>>> maptype;
 
   class veclike_iterator
   {
