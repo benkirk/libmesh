@@ -308,6 +308,22 @@ public:
     typename maptype::const_reverse_iterator it;
   };
 
+  /**
+   * Moves the entries to new memory, in order, and frees the memory they
+   * were in.  Invalidates iterators.
+   */
+  void compact()
+  {
+    typename maptype::allocator_type allocator;
+    allocator.reserve(this->size());
+
+    maptype packed(allocator);
+    for (const auto & entry : static_cast<const maptype &>(*this))
+      packed.emplace_hint(packed.end(), entry);
+
+    maptype::swap(packed);
+  }
+
   veclike_iterator find (const index_t & k)
   {
     return veclike_iterator(maptype::find(k));

@@ -219,6 +219,12 @@ public:
   dof_id_type renumber_dof_objects (dofobject_container<T> &);
 
   /**
+   * Put the entries of our containers in order in memory, and free the
+   * memory they no longer need.
+   */
+  void compact_containers ();
+
+  /**
    * Remove nullptr elements from arrays.
    */
   virtual void renumber_nodes_and_elements () override;

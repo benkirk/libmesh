@@ -1728,6 +1728,9 @@ void DistributedMesh::renumber_nodes_and_elements ()
   // and all the remaining nodes
   _n_nodes = this->renumber_dof_objects (this->_nodes);
 
+  // That left the containers' entries out of order in memory
+  this->compact_containers();
+
   // And figure out what IDs we should use when adding new nodes and
   // new elements
   this->update_parallel_id_counts();
@@ -1754,6 +1757,16 @@ void DistributedMesh::renumber_nodes_and_elements ()
 
   // And make sure we've made our numbering monotonic
   MeshTools::libmesh_assert_valid_elem_ids(*this);
+#endif
+}
+
+
+
+void DistributedMesh::compact_containers ()
+{
+#if LIBMESH_MAPVECTOR_CHUNK_SIZE == 1
+  _elements.compact();
+  _nodes.compact();
 #endif
 }
 
@@ -1859,6 +1872,8 @@ void DistributedMesh::delete_remote_elements()
       n_it = _nodes.erase(n_it);
     else
       ++n_it;
+
+  this->compact_containers();
 
   // We may have deleted no-longer-connected nodes or coarsened-away
   // elements; let's update our caches if they're expected to be up to
