@@ -2211,12 +2211,14 @@ MeshCommunication::delete_remote_elements (DistributedMesh & mesh,
     (mesh, mesh.processor_id(),
      mesh.active_pid_elements_begin(mesh.processor_id()),
      mesh.active_pid_elements_end(mesh.processor_id()),
-     elements_to_keep);
+     elements_to_keep,
+     /*entire_part=*/true);
   query_ghosting_functors
     (mesh, DofObject::invalid_processor_id,
      mesh.active_pid_elements_begin(DofObject::invalid_processor_id),
      mesh.active_pid_elements_end(DofObject::invalid_processor_id),
-     elements_to_keep);
+     elements_to_keep,
+     /*entire_part=*/true);
 
   // The inactive elements we need to send should have their
   // immediate children present.
