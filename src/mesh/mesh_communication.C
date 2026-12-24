@@ -313,20 +313,23 @@ void query_ghosting_functors(const MeshBase & mesh,
         (*gf)(elem_it, elem_end, pid, elements_to_ghost);
 
       // We can ignore the CouplingMatrix in ->second, but we
-      // need to ghost all the elements in ->first.
+      // need to ghost all the elements in ->first.  Many of those are
+      // in order, so try to put each one next to the last.
+      auto hint = connected_elements.end();
       for (auto & pr : elements_to_ghost)
         {
           const Elem * elem = pr.first;
           libmesh_assert(elem != remote_elem);
           libmesh_assert(mesh.elem_ptr(elem->id()) == elem);
-          connected_elements.insert(elem);
+          hint = connected_elements.insert(hint, elem);
         }
     }
 
   // The GhostingFunctors won't be telling us about the elements from
-  // pid; we need to add those ourselves.
+  // pid; we need to add those ourselves.  They are usually in order.
+  auto hint = connected_elements.end();
   for (; elem_it != elem_end; ++elem_it)
-    connected_elements.insert(*elem_it);
+    hint = connected_elements.insert(hint, *elem_it);
 }
 
 
@@ -386,9 +389,17 @@ void connect_element_dependencies(const MeshBase & mesh,
           (mesh, connected_elements, connected_nodes,
            new_connected_elements, new_connected_nodes);
 
-      // These have now been examined
-      connected_elements.merge(new_connected_elements);
-      connected_nodes.merge(new_connected_nodes);
+      // These have now been examined.  The first time through there is
+      // usually nothing to merge them with.
+      if (connected_elements.empty())
+        connected_elements.swap(new_connected_elements);
+      else
+        connected_elements.merge(new_connected_elements);
+
+      if (connected_nodes.empty())
+        connected_nodes.swap(new_connected_nodes);
+      else
+        connected_nodes.merge(new_connected_nodes);
 
       // merge() doesn't guarantee empty() unless there are no
       // duplicates, which there shouldn't be
