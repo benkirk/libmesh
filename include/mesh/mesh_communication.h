@@ -264,11 +264,15 @@ typedef std::set<const Elem *, CompareElemIdsByLevel> connected_elem_set_type;
 // that are either on or connected to processor id \p pid.  Ask only
 // for elements in the range from \p elem_it before \p elem_end;
 // typically this may be mesh.active_pid_elements_*(pid)
+//
+// \p entire_part says that the range holds every active element of
+// \p pid which this processor has; that can take less time.
 void query_ghosting_functors(const MeshBase & mesh,
                              processor_id_type pid,
                              MeshBase::const_element_iterator elem_it,
                              MeshBase::const_element_iterator elem_end,
-                             connected_elem_set_type & connected_elements);
+                             connected_elem_set_type & connected_elements,
+                             bool entire_part = false);
 
 // Take a set of elements and insert all immediate
 // children of elements in the given range

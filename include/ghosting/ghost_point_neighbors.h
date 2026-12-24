@@ -26,7 +26,9 @@
 
 // C++ Includes
 #include <memory>
+#include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 namespace libMesh
 {
@@ -96,15 +98,47 @@ public:
                            processor_id_type p,
                            map_type & coupled_elements) override;
 
+  /**
+   * Searches for the point neighbors of only those elements which
+   * have a vertex in common with an element of another processor, on
+   * meshes where no others can have something to ghost.
+   */
+  virtual void ghost_entire_part (const MeshBase::const_element_iterator & range_begin,
+                                  const MeshBase::const_element_iterator & range_end,
+                                  processor_id_type p,
+                                  map_type & coupled_elements) override;
+
 private:
+
+  // Compatible with both deprecated and corrected MeshBase iterator types
+  typedef std::remove_const<MeshBase::const_element_iterator::value_type>::type element_ptr_type;
+
+  /**
+   * Finds the elements which can have something to ghost, in a range
+   * which holds every active element of processor \p p that this
+   * processor has.
+   *
+   * \returns \p false if that might be any of them: if some are
+   * refined, or if we ghost more than point neighbors here.
+   */
+  bool find_border_elements (const MeshBase::const_element_iterator & range_begin,
+                             const MeshBase::const_element_iterator & range_end,
+                             processor_id_type p,
+                             std::vector<element_ptr_type> & border_elements);
+
+  /**
+   * Builds _mixed_dim_node_elems, if that hasn't been done since
+   * construction or the last mesh_reinit().
+   */
+  void build_mixed_dim_node_elems ();
 
   /**
    * The ids of the elements touching each node of a
    * lower-dimensional element, keyed by the id of that node.  Point
    * neighbors don't include elements of other dimensions, so we find
-   * those here.  operator() builds this when it is first needed after
-   * construction or mesh_reinit(), and checks each entry it uses in
-   * case the mesh has changed since.
+   * those here.  build_mixed_dim_node_elems() builds this when it is
+   * first needed after construction or mesh_reinit(), and operator()
+   * checks each entry it uses in case the mesh has changed since.
    */
   std::unordered_multimap<dof_id_type, dof_id_type> _mixed_dim_node_elems;
 
@@ -115,7 +149,7 @@ private:
   bool _have_mixed_dim_node_elems = false;
 
   /**
-   * Serializes the building of _mixed_dim_node_elems in operator(),
+   * Serializes the building of _mixed_dim_node_elems for operator(),
    * which may be called from several threads at once when we are used
    * as a coupling functor.
    */

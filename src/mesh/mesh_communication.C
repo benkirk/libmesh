@@ -298,7 +298,8 @@ void query_ghosting_functors(const MeshBase & mesh,
                              processor_id_type pid,
                              MeshBase::const_element_iterator elem_it,
                              MeshBase::const_element_iterator elem_end,
-                             connected_elem_set_type & connected_elements)
+                             connected_elem_set_type & connected_elements,
+                             bool entire_part)
 {
   for (auto & gf :
          as_range(mesh.ghosting_functors_begin(),
@@ -306,7 +307,10 @@ void query_ghosting_functors(const MeshBase & mesh,
     {
       GhostingFunctor::map_type elements_to_ghost;
       libmesh_assert(gf);
-      (*gf)(elem_it, elem_end, pid, elements_to_ghost);
+      if (entire_part)
+        gf->ghost_entire_part(elem_it, elem_end, pid, elements_to_ghost);
+      else
+        (*gf)(elem_it, elem_end, pid, elements_to_ghost);
 
       // We can ignore the CouplingMatrix in ->second, but we
       // need to ghost all the elements in ->first.
@@ -576,7 +580,8 @@ void MeshCommunication::redistribute (DistributedMesh & mesh,
 
       // See which to-be-ghosted elements we need to send
       query_ghosting_functors (mesh, pid, elem_it, elem_end,
-                               elements_to_send);
+                               elements_to_send,
+                               /*entire_part=*/!newly_coarsened_only);
 
       const auto & children = children_to_send[pid];
       elements_to_send.insert(children.begin(), children.end());
