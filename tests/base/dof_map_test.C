@@ -17,6 +17,7 @@
 #include "test_comm.h"
 #include "libmesh_cppunit.h"
 
+#include <algorithm>
 #include <functional>
 #include <regex>
 #include <set>
@@ -477,6 +478,53 @@ public:
 
     const dof_id_type first = dof_map.first_dof(), end = dof_map.end_dof();
     CPPUNIT_ASSERT_EQUAL(std::size_t(end - first), rows.size());
+
+    // That pattern should be what every element, ours or not, couples
+    std::vector<std::set<dof_id_type>> expected_rows(rows.size());
+    std::vector<dof_id_type> dofs_i, dofs_j;
+    for (const auto & elem : mesh.active_element_ptr_range())
+      {
+        GhostingFunctor::map_type partners;
+        for (auto * functor : as_range(dof_map.coupling_functors_begin(),
+                                       dof_map.coupling_functors_end()))
+          {
+            Elem * const * elem_ptr = &elem;
+            (*functor)(MeshBase::const_element_iterator
+                       (elem_ptr, elem_ptr+1, Predicates::NotNull<Elem * const *>()),
+                       MeshBase::const_element_iterator
+                       (elem_ptr+1, elem_ptr+1, Predicates::NotNull<Elem * const *>()),
+                       DofObject::invalid_processor_id, partners);
+          }
+        for (const auto & [partner, functor_coupling] : partners)
+          for (const auto vi : make_range(sys.n_vars()))
+            for (const auto vj : make_range(sys.n_vars()))
+              {
+                if (functor_coupling && !(*functor_coupling)(vi,vj))
+                  continue;
+                dof_map.dof_indices(elem, dofs_i, vi);
+                dof_map.dof_indices(partner, dofs_j, vj);
+                for (const auto i : dofs_i)
+                  if (i >= first && i < end)
+                    expected_rows[i-first].insert(dofs_j.begin(), dofs_j.end());
+              }
+      }
+
+    // Every processor has to ask this, however many rows it has
+    const bool constrained = dof_map.n_constrained_dofs();
+
+    for (const auto i : index_range(rows))
+      {
+        // Constraints can only add entries
+        if (constrained)
+          CPPUNIT_ASSERT(std::includes(rows[i].begin(), rows[i].end(),
+                                       expected_rows[i].begin(), expected_rows[i].end()));
+        else
+          CPPUNIT_ASSERT(std::equal(rows[i].begin(), rows[i].end(),
+                                    expected_rows[i].begin(), expected_rows[i].end()));
+        CPPUNIT_ASSERT_EQUAL(dof_id_type(rows[i].size()),
+                             full->get_n_nz()[i] + full->get_n_oz()[i]);
+      }
+
     CPPUNIT_ASSERT_EQUAL(rows.size() / bs, block_n_nz.size());
     CPPUNIT_ASSERT_EQUAL(rows.size() / bs, block_n_oz.size());
 
