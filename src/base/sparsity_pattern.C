@@ -640,7 +640,12 @@ void Build::raise_block_counts (const std::vector<dof_id_type> & old_n_nz,
 
 void Build::apply_extra_sparsity_object(SparsityPattern::AugmentSparsityPattern & asp)
 {
-  const auto old_n_nz = n_nz, old_n_oz = n_oz;
+  std::vector<dof_id_type> old_n_nz, old_n_oz;
+  if (block_size > 1)
+    {
+      old_n_nz = n_nz;
+      old_n_oz = n_oz;
+    }
 
   asp.augment_sparsity_pattern (sparsity_pattern, n_nz, n_oz);
 
@@ -656,7 +661,12 @@ void Build::apply_extra_sparsity_function(void (*func)(SparsityPattern::Graph & 
                                                        void * context),
                                           void * context)
 {
-  const auto old_n_nz = n_nz, old_n_oz = n_oz;
+  std::vector<dof_id_type> old_n_nz, old_n_oz;
+  if (block_size > 1)
+    {
+      old_n_nz = n_nz;
+      old_n_oz = n_oz;
+    }
 
   func(sparsity_pattern, n_nz, n_oz, context);
 
