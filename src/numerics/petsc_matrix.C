@@ -415,8 +415,12 @@ template <typename T>
 void PetscMatrix<T>::reset_block_preallocation()
 {
   // Values may still be on their way to other processors.  They have to
-  // arrive before the reset, or they would show up after it.
-  if (!this->closed())
+  // arrive before the reset, or they would show up after it.  Only the
+  // processors which set a value know that the matrix is not closed, and
+  // all of them have to close it together.
+  bool closed = this->closed();
+  this->comm().min(closed);
+  if (!closed)
     this->close();
 
   PetscInt blocksize;
@@ -1258,7 +1262,11 @@ PetscMatrix<T> & PetscMatrix<T>::operator= (const PetscMatrix<T> & v)
       LibmeshPetscCall(MatCopy(v._mat, this->_mat, DIFFERENT_NONZERO_PATTERN));
     }
   else
+    {
       LibmeshPetscCall(MatDuplicate(v._mat, MAT_COPY_VALUES, &this->_mat));
+      this->_block_n_nz = v._block_n_nz;
+      this->_block_n_oz = v._block_n_oz;
+    }
 
   this->_is_initialized = true;
 
