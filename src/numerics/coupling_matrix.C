@@ -27,6 +27,9 @@ namespace libMesh {
 
 CouplingMatrix & CouplingMatrix::operator&= (const CouplingMatrix & other)
 {
+  // The location of an entry depends on the size of its matrix
+  libmesh_assert_equal_to(this->_size, other._size);
+
   // Both matrices have sorted ranges, so we can merge those in order
   rc_type all_ranges;
   all_ranges.reserve(this->_ranges.size() + other._ranges.size());
