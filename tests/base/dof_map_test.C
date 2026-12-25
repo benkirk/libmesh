@@ -141,6 +141,31 @@ private:
 };
 
 
+// Couples every element to itself, with one of several coupling matrices
+class CoupleWithinElem : public GhostingFunctor
+{
+public:
+  CoupleWithinElem(const MeshBase & mesh, const std::vector<CouplingMatrix> & couplings) :
+    GhostingFunctor(mesh), _couplings(couplings) {}
+
+  virtual std::unique_ptr<GhostingFunctor> clone () const override
+  { return std::make_unique<CoupleWithinElem>(*this->get_mesh(), _couplings); }
+
+  virtual void operator() (const MeshBase::const_element_iterator & range_begin,
+                           const MeshBase::const_element_iterator & range_end,
+                           processor_id_type p,
+                           map_type & coupled_elements) override
+  {
+    for (const auto & elem : as_range(range_begin, range_end))
+      if (elem->processor_id() != p)
+        coupled_elements.emplace(elem, &_couplings[elem->id() % _couplings.size()]);
+  }
+
+private:
+  const std::vector<CouplingMatrix> & _couplings;
+};
+
+
 class DofMapTest : public CppUnit::TestCase {
 public:
   LIBMESH_CPPUNIT_TEST_SUITE( DofMapTest );
@@ -484,18 +509,21 @@ public:
     std::vector<dof_id_type> dofs_i, dofs_j;
     for (const auto & elem : mesh.active_element_ptr_range())
       {
-        GhostingFunctor::map_type partners;
+        // Two functors may couple the same elements, in different ways
+        std::vector<std::pair<const Elem *, const CouplingMatrix *>> all_partners;
         for (auto * functor : as_range(dof_map.coupling_functors_begin(),
                                        dof_map.coupling_functors_end()))
           {
+            GhostingFunctor::map_type partners;
             Elem * const * elem_ptr = &elem;
             (*functor)(MeshBase::const_element_iterator
                        (elem_ptr, elem_ptr+1, Predicates::NotNull<Elem * const *>()),
                        MeshBase::const_element_iterator
                        (elem_ptr+1, elem_ptr+1, Predicates::NotNull<Elem * const *>()),
                        DofObject::invalid_processor_id, partners);
+            all_partners.insert(all_partners.end(), partners.begin(), partners.end());
           }
-        for (const auto & [partner, functor_coupling] : partners)
+        for (const auto & [partner, functor_coupling] : all_partners)
           for (const auto vi : make_range(sys.n_vars()))
             for (const auto vj : make_range(sys.n_vars()))
               {
@@ -596,6 +624,24 @@ public:
                      {
                        functor = std::make_unique<CoupleToFirstElem>(mesh, coupling);
                        sys.get_dof_map().add_coupling_functor(*functor, /*to_mesh=*/false);
+                     });
+
+    // Where this functor and the system couple different variables of an
+    // element, the library makes a temporary matrix for that element.
+    CouplingMatrix system_coupling(3);
+    system_coupling(0,0) = true;
+    system_coupling(0,1) = true;
+    std::vector<CouplingMatrix> couplings(2, system_coupling);
+    couplings[0](0,2) = true;
+    couplings[1](0,2) = true;
+    couplings[1](1,0) = true;
+    std::unique_ptr<CoupleWithinElem> within_elem;
+
+    checkBlockCounts({FIRST, LAGRANGE}, HEX8, [&](MeshBase & mesh, System & sys)
+                     {
+                       sys.get_dof_map()._dof_coupling = &system_coupling;
+                       within_elem = std::make_unique<CoupleWithinElem>(mesh, couplings);
+                       sys.get_dof_map().add_coupling_functor(*within_elem, /*to_mesh=*/false);
                      });
   }
 
