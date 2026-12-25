@@ -156,13 +156,17 @@ public:
   const SparsityPattern::Graph & get_sparsity_pattern() const
   { return sparsity_pattern; }
 
+#ifdef LIBMESH_ENABLE_DEPRECATED
   /**
    * Rows of sparse matrix indices, mapped from global DoF number,
    * which belong on other processors.  This is always empty: until
    * parallel_sync() we keep element couplings instead of rows.
+   *
+   * \deprecated There are no such rows to return.
    */
   const SparsityPattern::NonlocalGraph & get_nonlocal_pattern() const
-  { return nonlocal_pattern; }
+  { libmesh_deprecated(); return nonlocal_pattern; }
+#endif // LIBMESH_ENABLE_DEPRECATED
 
   /**
    * The total number of nonzeros in the global matrix.
