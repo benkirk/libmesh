@@ -137,6 +137,9 @@ PetscMatrix<T>::init_without_preallocation (const numeric_index_type m_in,
   if (this->initialized())
     this->clear();
 
+  this->_block_n_nz.clear();
+  this->_block_n_oz.clear();
+
   PetscInt m_global   = static_cast<PetscInt>(m_in);
   PetscInt n_global   = static_cast<PetscInt>(n_in);
   PetscInt m_local    = static_cast<PetscInt>(m_l);
@@ -230,6 +233,12 @@ void PetscMatrix<T>::init (const numeric_index_type m_in,
       LibmeshPetscCall(MatMPIBAIJSetPreallocation(this->_mat, blocksize,
                                                   b_n_nz, NULL,
                                                   b_n_oz, NULL));
+
+      if (this->is_blocked(this->_mat, this->comm()))
+        {
+          this->_block_n_nz.assign(m_l/blocksize_in, b_n_nz);
+          this->_block_n_oz.assign(m_l/blocksize_in, b_n_oz);
+        }
     }
 
   switch (this->_mat_type) {
@@ -281,6 +290,12 @@ void PetscMatrix<T>::preallocate(const numeric_index_type libmesh_dbg_var(m_l),
       LibmeshPetscCall(MatMPIBAIJSetPreallocation (this->_mat, blocksize,
                                                    0, data(block_n_nz),
                                                    0, data(block_n_oz)));
+
+      if (this->is_blocked(this->_mat, this->comm()))
+        {
+          this->_block_n_nz = block_n_nz;
+          this->_block_n_oz = block_n_oz;
+        }
     }
 
   switch (this->_mat_type) {
@@ -379,15 +394,47 @@ void PetscMatrix<T>::reset_preallocation()
 {
   semiparallel_only();
 
-#if !PETSC_VERSION_LESS_THAN(3,9,0)
   libmesh_assert (this->initialized());
 
+  // PETSc can only do this itself for AIJ matrices
+  if (this->is_blocked(this->_mat, this->comm()))
+    {
+      this->reset_block_preallocation();
+      return;
+    }
+
+#if !PETSC_VERSION_LESS_THAN(3,9,0)
   LibmeshPetscCall(MatResetPreallocation(this->_mat));
 #else
   libmesh_warning("Your version of PETSc doesn't support resetting of "
                   "preallocation, so we will use your most recent sparsity "
                   "pattern. This may result in a degradation of performance\n");
 #endif
+}
+
+template <typename T>
+void PetscMatrix<T>::reset_block_preallocation()
+{
+  // Values may still be on their way to other processors.  They have to
+  // arrive before the reset, or they would show up after it.
+  if (!this->closed())
+    this->close();
+
+  PetscInt blocksize;
+  LibmeshPetscCall(MatGetBlockSize(this->_mat, &blocksize));
+
+  libmesh_error_msg_if(this->_block_n_nz.size()*blocksize != this->local_m(),
+                       "We can only reset the preallocation of a blocked matrix "
+                       "which libMesh preallocated.");
+
+  const PetscInt * const n_nz = numeric_petsc_cast(this->_block_n_nz.data());
+  const PetscInt * const n_oz = numeric_petsc_cast(this->_block_n_oz.data());
+
+  LibmeshPetscCall(MatSeqBAIJSetPreallocation (this->_mat, blocksize, 0, n_nz));
+  LibmeshPetscCall(MatMPIBAIJSetPreallocation (this->_mat, blocksize, 0, n_nz, 0, n_oz));
+
+  this->finish_initialization();
+  this->zero();
 }
 
 template <typename T>
@@ -435,6 +482,8 @@ std::unique_ptr<SparseMatrix<T>> PetscMatrix<T>::zero_clone () const
   // ownership.
   auto ret = std::make_unique<PetscMatrix<T>>(copy, this->comm());
   ret->set_destroy_mat_on_exit(true);
+  ret->_block_n_nz = this->_block_n_nz;
+  ret->_block_n_oz = this->_block_n_oz;
 
   return ret;
 }
@@ -454,6 +503,8 @@ std::unique_ptr<SparseMatrix<T>> PetscMatrix<T>::clone () const
   // ownership.
   auto ret = std::make_unique<PetscMatrix<T>>(copy, this->comm());
   ret->set_destroy_mat_on_exit(true);
+  ret->_block_n_nz = this->_block_n_nz;
+  ret->_block_n_oz = this->_block_n_oz;
 
   return ret;
 }
@@ -829,11 +880,12 @@ void PetscMatrix<T>::_get_submatrix(SparseMatrix<T> & submatrix,
                                    iscol.get()));
 
   // Extract submatrix
-  LibmeshPetscCall(LibMeshCreateSubMatrix(this->_mat,
-                                          isrow,
-                                          iscol,
-                                          (reuse_submatrix ? MAT_REUSE_MATRIX : MAT_INITIAL_MATRIX),
-                                          (&petsc_submatrix->_mat)));
+  this->create_petsc_submatrix(this->_mat,
+                               isrow,
+                               iscol,
+                               (reuse_submatrix ? MAT_REUSE_MATRIX : MAT_INITIAL_MATRIX),
+                               (&petsc_submatrix->_mat),
+                               this->comm());
 
   // Specify that the new submatrix is initialized and close it.
   petsc_submatrix->_is_initialized = true;
@@ -1261,8 +1313,13 @@ PetscMatrix<T>::restore_original_nonzero_pattern()
 
   if (this->_use_hash_table)
 #if PETSC_RELEASE_GREATER_EQUALS(3, 23, 0)
-    // This performs MatReset plus re-establishes the hash table
-    LibmeshPetscCall(MatResetHash(this->_mat));
+    {
+      libmesh_error_msg_if(this->is_blocked(this->_mat, this->comm()),
+                           "PETSc cannot reset the hash table of a blocked matrix");
+
+      // This performs MatReset plus re-establishes the hash table
+      LibmeshPetscCall(MatResetHash(this->_mat));
+    }
 #else
     libmesh_error_msg("Resetting hash tables not supported until PETSc version 3.23");
 #endif

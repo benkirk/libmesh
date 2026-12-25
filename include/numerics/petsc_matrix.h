@@ -335,6 +335,12 @@ protected:
                    numeric_index_type blocksize);
 
   /**
+   * Resets a blocked matrix to the block counts it was preallocated
+   * with, leaving it zeroed.
+   */
+  void reset_block_preallocation();
+
+  /**
    * This function either creates or re-initializes a matrix called \p
    * submatrix which is defined by the indices given in the \p rows
    * and \p cols vectors.

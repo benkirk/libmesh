@@ -457,18 +457,20 @@ PetscLinearSolver<T>::solve_base (SparseMatrix<T> * matrix,
       VecScatterBeginEnd(this->comm(), scatter, rhs->vec(), subrhs, INSERT_VALUES, SCATTER_FORWARD);
       VecScatterBeginEnd(this->comm(), scatter, solution->vec(), subsolution, INSERT_VALUES, SCATTER_FORWARD);
 
-      LibmeshPetscCall(LibMeshCreateSubMatrix(mat,
-                                              _restrict_solve_to_is,
-                                              _restrict_solve_to_is,
-                                              MAT_INITIAL_MATRIX,
-                                              submat.get()));
+      PetscMatrixBase<T>::create_petsc_submatrix(mat,
+                                                 _restrict_solve_to_is,
+                                                 _restrict_solve_to_is,
+                                                 MAT_INITIAL_MATRIX,
+                                                 submat.get(),
+                                                 this->comm());
 
       if (precond)
-        LibmeshPetscCall(LibMeshCreateSubMatrix(const_cast<PetscMatrixBase<T> *>(precond)->mat(),
-                                                _restrict_solve_to_is,
-                                                _restrict_solve_to_is,
-                                                MAT_INITIAL_MATRIX,
-                                                subprecond.get()));
+        PetscMatrixBase<T>::create_petsc_submatrix(precond->mat(),
+                                                   _restrict_solve_to_is,
+                                                   _restrict_solve_to_is,
+                                                   MAT_INITIAL_MATRIX,
+                                                   subprecond.get(),
+                                                   this->comm());
 
       // Since removing columns of the matrix changes the equation
       // system, we will now change the right hand side to compensate
@@ -493,11 +495,12 @@ PetscLinearSolver<T>::solve_base (SparseMatrix<T> * matrix,
           LibmeshPetscCall(VecScale(subvec1, -1.0));
 
           WrappedPetsc<Mat> submat1;
-          LibmeshPetscCall(LibMeshCreateSubMatrix(mat,
-                                                  _restrict_solve_to_is,
-                                                  _restrict_solve_to_is_complement,
-                                                  MAT_INITIAL_MATRIX,
-                                                  submat1.get()));
+          PetscMatrixBase<T>::create_petsc_submatrix(mat,
+                                                     _restrict_solve_to_is,
+                                                     _restrict_solve_to_is_complement,
+                                                     MAT_INITIAL_MATRIX,
+                                                     submat1.get(),
+                                                     this->comm());
 
           LibmeshPetscCall(MatMultAdd(submat1, subvec1, subrhs, subrhs));
         }
