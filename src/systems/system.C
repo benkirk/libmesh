@@ -1210,6 +1210,15 @@ SparseMatrix<Number> & System::add_matrix (std::string_view mat_name,
   return mat;
 }
 
+void System::prefer_blocked_matrix_storage(const bool preference)
+{
+  libmesh_error_msg_if(_matrices_initialized,
+                       "System::prefer_blocked_matrix_storage() should be called before matrices are initialized");
+  this->get_dof_map().prefer_blocked_matrix_storage(preference);
+}
+
+
+
 void System::late_matrix_init(SparseMatrix<Number> & mat,
                               ParallelType type)
 {

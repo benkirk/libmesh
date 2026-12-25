@@ -130,9 +130,6 @@ PetscMatrix<T>::init_without_preallocation (const numeric_index_type m_in,
                                             const numeric_index_type n_l,
                                             const numeric_index_type blocksize_in)
 {
-  // So compilers don't warn when !LIBMESH_ENABLE_BLOCKED_STORAGE
-  libmesh_ignore(blocksize_in);
-
   // Clear initialized matrices
   if (this->initialized())
     this->clear();
@@ -151,8 +148,11 @@ PetscMatrix<T>::init_without_preallocation (const numeric_index_type m_in,
   LibmeshPetscCall(MatSetBlockSize(this->_mat,blocksize));
   LibmeshPetscCall(MatSetOptionsPrefix(this->_mat, this->options_prefix().c_str()));
 
-#ifdef LIBMESH_ENABLE_BLOCKED_STORAGE
-  if (blocksize > 1)
+  const bool use_blocks = this->_mat_type == AIJ && blocksize > 1 &&
+    (this->_dof_map ? this->_dof_map->use_blocked_matrix_storage() :
+     DofMap::default_blocked_matrix_storage());
+
+  if (use_blocks)
     {
       // specified blocksize, bs>1.
       // double check sizes.
@@ -169,7 +169,6 @@ PetscMatrix<T>::init_without_preallocation (const numeric_index_type m_in,
       LibmeshPetscCall(MatSetFromOptions(this->_mat));
     }
   else
-#endif
     {
       switch (this->_mat_type) {
         case AIJ:

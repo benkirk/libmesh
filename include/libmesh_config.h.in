@@ -121,7 +121,8 @@
 /* Flag indicating if the library should be built with AMR support */
 #undef ENABLE_AMR
 
-/* Flag indicating if the library should use blocked matrix/vector storage */
+/* Flag indicating if the library should use blocked matrix storage by
+   default */
 #undef ENABLE_BLOCKED_STORAGE
 
 /* Flag indicating if the library should support deprecated code */

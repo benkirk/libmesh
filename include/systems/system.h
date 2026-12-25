@@ -1976,6 +1976,14 @@ public:
   void prefer_hash_table_matrix_assembly(bool preference);
 
   /**
+   * Sets whether this system's matrices should be stored in dense
+   * blocks, with one row and one column for each variable.  See
+   * DofMap::prefer_blocked_matrix_storage() for when that is possible,
+   * and when it is a good idea.
+   */
+  void prefer_blocked_matrix_storage(bool preference);
+
+  /**
    * Instructs this system to prefix solve options with its name for solvers that leverage prefixes
    */
   void prefix_with_name(bool value) { _prefix_with_name = value; }

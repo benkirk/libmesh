@@ -2031,6 +2031,39 @@ void DofMap::clear_sparsity()
 
 
 
+void DofMap::prefer_blocked_matrix_storage(const bool preference)
+{
+  for (const auto & mat : _matrices)
+    libmesh_error_msg_if(mat->initialized(),
+                         "prefer_blocked_matrix_storage() should be called before matrices are initialized");
+
+  _prefer_blocked_matrix_storage = preference;
+}
+
+
+
+bool DofMap::use_blocked_matrix_storage() const
+{
+  return this->has_blocked_representation() &&
+    _prefer_blocked_matrix_storage.value_or(DofMap::default_blocked_matrix_storage());
+}
+
+
+
+bool DofMap::default_blocked_matrix_storage()
+{
+  if (libMesh::on_command_line("--blocked-matrix-storage"))
+    return libMesh::command_line_next("--blocked-matrix-storage", 1);
+
+#ifdef LIBMESH_ENABLE_BLOCKED_STORAGE
+  return true;
+#else
+  return false;
+#endif
+}
+
+
+
 void DofMap::remove_default_ghosting()
 {
   this->remove_coupling_functor(this->default_coupling());
