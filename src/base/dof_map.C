@@ -2960,6 +2960,11 @@ void DofMap::old_dof_indices (const Elem * const elem,
 
 void DofMap::find_connected_dofs (std::vector<dof_id_type> & elem_dofs) const
 {
+  // Usually there is nothing to add
+  if (std::none_of(elem_dofs.begin(), elem_dofs.end(),
+                   [this](const dof_id_type dof) { return this->is_constrained_dof(dof); }))
+    return;
+
   typedef std::set<dof_id_type> RCSet;
 
   // First insert the DOFS we already depend on into the set.
