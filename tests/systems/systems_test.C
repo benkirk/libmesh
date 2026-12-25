@@ -2,6 +2,8 @@
 #include <libmesh/int_range.h>
 #include <libmesh/mesh.h>
 #include <libmesh/node.h>
+#include <libmesh/coupling_matrix.h>
+#include <libmesh/dirichlet_boundaries.h>
 #include <libmesh/dof_map.h>
 #include <libmesh/mesh_generation.h>
 #include <libmesh/replicated_mesh.h>
@@ -41,6 +43,7 @@
 #include "libmesh_cppunit.h"
 
 #include <string>
+#include <utility>
 
 using namespace libMesh;
 
@@ -486,6 +489,10 @@ public:
 #ifdef LIBMESH_HAVE_SOLVER
   CPPUNIT_TEST( testSetSystemParameterOverEquationSystem);
   CPPUNIT_TEST( testAssemblyWithDgFemContext );
+#endif
+#ifdef LIBMESH_HAVE_PETSC
+  CPPUNIT_TEST( testMatrixAllocation );
+  CPPUNIT_TEST( testMatrixAllocationConstrained );
 #endif
 #endif // LIBMESH_DIM > 2
 #ifdef LIBMESH_HAVE_SOLVER
@@ -2056,6 +2063,105 @@ public:
 #endif // LIBMESH_HAVE_PETSC
 #endif // LIBMESH_HAVE_METAPHYSICL
 #endif // LIBMESH_ENABLE_AMR
+
+
+#ifdef LIBMESH_HAVE_PETSC
+  // Assembles every entry which \p coupling allows, in a matrix of each
+  // PETSc type we can preallocate, and checks what PETSc had allocated.
+  void checkMatrixAllocation(CouplingMatrix * coupling,
+                             const bool constrain)
+  {
+    if (default_solver_package() != PETSC_SOLVERS)
+      return;
+
+    for (const std::string type : {"aij", "baij"})
+      {
+        Mesh mesh(*TestCommWorld);
+        MeshTools::Generation::build_cube (mesh, 3, 3, 3, 0., 1., 0., 1., 0., 1., HEX8);
+
+#ifdef LIBMESH_ENABLE_AMR
+        if (constrain)
+          {
+            for (auto & elem : mesh.active_element_ptr_range())
+              if (elem->vertex_average()(0) < 0.4)
+                elem->set_refinement_flag(Elem::REFINE);
+            MeshRefinement(mesh).refine_elements();
+          }
+#endif
+
+        EquationSystems es(mesh);
+        System & sys = es.add_system<System> ("AllocationTest");
+        sys.add_variables({"u", "v", "w"}, FIRST);
+        DofMap & dof_map = sys.get_dof_map();
+        dof_map._dof_coupling = coupling;
+
+#ifdef LIBMESH_ENABLE_DIRICHLET
+        if (constrain)
+          {
+            ZeroFunction<Number> zero;
+            dof_map.add_dirichlet_boundary(DirichletBoundary({0, 2}, {1}, zero));
+          }
+#endif
+
+        sys.set_options_prefix("allocation_test_");
+        SparseMatrix<Number> & matrix = sys.add_matrix("allocation_matrix");
+        LibmeshPetscCall2(mesh.comm(), PetscOptionsSetValue
+                          (LIBMESH_PETSC_NULLPTR, "-allocation_test_mat_type", type.c_str()));
+        es.init();
+        LibmeshPetscCall2(mesh.comm(), PetscOptionsClearValue
+                          (LIBMESH_PETSC_NULLPTR, "-allocation_test_mat_type"));
+
+        Mat mat = cast_ref<PetscMatrixBase<Number> &>(matrix).mat();
+        PetscBool is_baij;
+        LibmeshPetscCall2(mesh.comm(), PetscObjectTypeCompareAny
+                          ((PetscObject)mat, &is_baij, MATSEQBAIJ, MATMPIBAIJ, ""));
+        CPPUNIT_ASSERT_EQUAL(type == "baij", is_baij == PETSC_TRUE);
+
+        std::vector<dof_id_type> dofs_i, dofs_j;
+        for (const auto & elem : mesh.active_local_element_ptr_range())
+          for (const auto i : make_range(sys.n_vars()))
+            for (const auto j : make_range(sys.n_vars()))
+              if (!coupling || std::as_const(*coupling)(i,j))
+                {
+                  dof_map.dof_indices(elem, dofs_i, i);
+                  dof_map.dof_indices(elem, dofs_j, j);
+                  DenseMatrix<Number> K(dofs_i.size(), dofs_j.size());
+                  for (const auto a : index_range(dofs_i))
+                    for (const auto b : index_range(dofs_j))
+                      K(a,b) = 1. + a + b;
+                  dof_map.constrain_element_matrix(K, dofs_i, dofs_j, false);
+                  matrix.add_matrix(K, dofs_i, dofs_j);
+                }
+
+        // PETSc throws an error if we need an entry it did not allocate
+        matrix.close();
+
+        // Constraints can leave entries we allow for but do not use
+        MatInfo info;
+        LibmeshPetscCall2(mesh.comm(), MatGetInfo(mat, MAT_GLOBAL_SUM, &info));
+        CPPUNIT_ASSERT_EQUAL(0., double(info.mallocs));
+        if (!constrain)
+          CPPUNIT_ASSERT_EQUAL(0., double(info.nz_unneeded));
+      }
+  }
+
+  void checkMatrixAllocations(const bool constrain)
+  {
+    CouplingMatrix diagonal(3), one_way(3);
+    for (const auto i : make_range(3u))
+      {
+        diagonal(i,i) = true;
+        one_way(i,i) = true;
+      }
+    one_way(0,2) = true;
+
+    for (CouplingMatrix * coupling : {static_cast<CouplingMatrix *>(nullptr), &diagonal, &one_way})
+      checkMatrixAllocation(coupling, constrain);
+  }
+
+  void testMatrixAllocation()            { LOG_UNIT_TEST; checkMatrixAllocations(false); }
+  void testMatrixAllocationConstrained() { LOG_UNIT_TEST; checkMatrixAllocations(true); }
+#endif // LIBMESH_HAVE_PETSC
 
 
   void testProjectHierarchicEdge3() { LOG_UNIT_TEST; testProjectLine(EDGE3); }
