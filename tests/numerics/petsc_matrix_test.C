@@ -43,6 +43,8 @@ public:
   CPPUNIT_TEST(testPetscBlockedSubmatrix);
   CPPUNIT_TEST(testPetscBlockedRestore);
   CPPUNIT_TEST(testPetscBlockedRestoreUnclosed);
+  CPPUNIT_TEST(testPetscBlockedRestoreUnclosedOnOneRank);
+  CPPUNIT_TEST(testPetscBlockedRestoreAssigned);
   // CPPUNIT_TEST(testPetscHDF5Read);
   // CPPUNIT_TEST(testPetscHDF5Write);
 
@@ -247,6 +249,47 @@ public:
     mat.restore_original_nonzero_pattern();
     fillCoupled(mat);
     checkCoupled(mat);
+  }
+
+
+  // Only the processors which set a value see that the matrix is not closed
+  void testPetscBlockedRestoreUnclosedOnOneRank()
+  {
+    PetscMatrix<Number> mat(*my_comm);
+    initCoupled(mat, "baij");
+    fillCoupled(mat);
+
+    if (my_comm->rank() == 0)
+      {
+        const numeric_index_type next = mat.row_stop() % mat.m();
+        mat.set(mat.row_start(), mat.row_start(), 1.);
+        mat.set(next, next, 1.);
+      }
+    CPPUNIT_ASSERT_EQUAL(my_comm->rank() != 0, mat.closed());
+
+    mat.restore_original_nonzero_pattern();
+    mat.close();
+    LIBMESH_ASSERT_FP_EQUAL(Real(0), mat.l1_norm(), Real(0));
+
+    mat.restore_original_nonzero_pattern();
+    fillCoupled(mat);
+    checkCoupled(mat);
+  }
+
+
+  void testPetscBlockedRestoreAssigned()
+  {
+    PetscMatrix<Number> mat(*my_comm);
+    initCoupled(mat, "baij");
+    fillCoupled(mat);
+
+    PetscMatrix<Number> assigned(*my_comm);
+    assigned = mat;
+    checkCoupled(assigned);
+
+    assigned.restore_original_nonzero_pattern();
+    fillCoupled(assigned);
+    checkCoupled(assigned);
   }
 
 private:
