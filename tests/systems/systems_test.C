@@ -498,6 +498,7 @@ public:
 #ifdef LIBMESH_HAVE_PETSC
   CPPUNIT_TEST( testMatrixAllocation );
   CPPUNIT_TEST( testMatrixAllocationConstrained );
+  CPPUNIT_TEST( testBlockedStoragePreference );
   CPPUNIT_TEST( testRestrictedSolveStorage );
 #if defined(LIBMESH_HAVE_SLEPC) && defined(LIBMESH_ENABLE_DIRICHLET)
   CPPUNIT_TEST( testCondensedEigenStorage );
@@ -2117,6 +2118,88 @@ public:
 
     // PETSc throws an error if we need an entry it did not allocate
     matrix.close();
+  }
+
+  // Systems can differ in their choice of storage
+  void testBlockedStoragePreference()
+  {
+    LOG_UNIT_TEST;
+
+    if (default_solver_package() != PETSC_SOLVERS)
+      return;
+
+    Mesh mesh(*TestCommWorld);
+    MeshTools::Generation::build_cube (mesh, 3, 3, 3, 0., 1., 0., 1., 0., 1., HEX8);
+
+    EquationSystems es(mesh);
+    es.parameters.set<Real>("linear solver tolerance") = TOLERANCE*TOLERANCE;
+
+    std::vector<LinearImplicitSystem *> systems;
+    for (const std::string name : {"scalar", "blocked", "default", "mixed"})
+      {
+        systems.push_back(&es.add_system<LinearImplicitSystem>(name));
+        systems.back()->add_variables({"u", "v", "w"}, FIRST);
+      }
+    systems[0]->prefer_blocked_matrix_storage(false);
+    systems[1]->prefer_blocked_matrix_storage(true);
+
+    // Two variable groups have no blocks, so this has to stay scalar
+    systems[3]->add_variable("p", CONSTANT, MONOMIAL);
+    systems[3]->prefer_blocked_matrix_storage(true);
+
+    es.init();
+
+    const bool expected[4] =
+      {false, true, DofMap::default_blocked_matrix_storage(), false};
+
+    std::vector<Number> solutions[2];
+
+    // Our choice should survive a change of mesh
+    for (const bool refine : {false, true})
+      {
+#ifdef LIBMESH_ENABLE_AMR
+        if (refine)
+          {
+            for (auto & elem : mesh.active_element_ptr_range())
+              if (elem->vertex_average()(0) < 0.4)
+                elem->set_refinement_flag(Elem::REFINE);
+            MeshRefinement(mesh).refine_elements();
+            es.reinit();
+          }
+#else
+        libmesh_ignore(refine);
+#endif
+
+        for (const auto s : make_range(4u))
+          CPPUNIT_ASSERT_EQUAL(expected[s], isBlocked(*systems[s]->matrix));
+
+        for (const auto s : make_range(2u))
+          {
+            LinearImplicitSystem & sys = *systems[s];
+            sys.matrix->zero();
+            assembleCoupled(sys, *sys.matrix);
+            sys.rhs->zero();
+            for (const auto i : make_range(sys.rhs->first_local_index(), sys.rhs->last_local_index()))
+              if (!sys.get_dof_map().is_constrained_dof(i))
+                sys.rhs->set(i, 1. + i);
+            sys.rhs->close();
+            sys.assemble_before_solve = false;
+            sys.solve();
+            sys.solution->localize(solutions[s]);
+          }
+
+        CPPUNIT_ASSERT_EQUAL(solutions[0].size(), solutions[1].size());
+        for (const auto i : index_range(solutions[0]))
+          LIBMESH_ASSERT_NUMBERS_EQUAL(solutions[0][i], solutions[1][i], TOLERANCE);
+      }
+
+    // Matrices we add later get the same storage
+    for (const auto s : make_range(4u))
+      CPPUNIT_ASSERT_EQUAL(expected[s], isBlocked(systems[s]->add_matrix("late")));
+
+#ifdef LIBMESH_ENABLE_EXCEPTIONS
+    CPPUNIT_ASSERT_THROW(systems[0]->prefer_blocked_matrix_storage(true), libMesh::LogicError);
+#endif
   }
 
   // A given set of dofs

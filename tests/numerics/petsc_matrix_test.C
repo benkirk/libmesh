@@ -2,6 +2,7 @@
 
 #ifdef LIBMESH_HAVE_PETSC
 
+#include <libmesh/dof_map.h>
 #include <libmesh/petsc_matrix.h>
 
 #include "sparse_matrix_test.h"
@@ -333,12 +334,9 @@ void PetscMatrixTest::checkBlocked(PetscMatrix<Number> & mat)
   LibmeshPetscCall2(mat.comm(), MatGetBlockSize(mat.mat(), &petsc_blocksize));
   CPPUNIT_ASSERT_EQUAL(static_cast<PetscInt>(blocksize), petsc_blocksize);
 
-#ifdef LIBMESH_ENABLE_BLOCKED_STORAGE
-  PetscBool is_baij;
-  LibmeshPetscCall2(mat.comm(), PetscObjectTypeCompareAny((PetscObject)mat.mat(), &is_baij,
-                                                        MATSEQBAIJ, MATMPIBAIJ, ""));
-  CPPUNIT_ASSERT(is_baij);
-#endif
+  // With no DofMap to say otherwise
+  CPPUNIT_ASSERT_EQUAL(DofMap::default_blocked_matrix_storage(),
+                       mat.is_blocked(mat.mat(), mat.comm()));
 
   // Fill our diagonal block and the block coupling us to the next
   // processor.  With one processor these are the same block.
