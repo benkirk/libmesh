@@ -26,7 +26,9 @@
 
 // C++ includes
 #include <algorithm> // is_sorted
+#include <map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace libMesh
@@ -148,15 +150,16 @@ public:
 
   /**
    * Rows of sparse matrix indices, indexed by the offset from the
-   * first DoF on this processor.
+   * first DoF on this processor.  These rows are empty unless the full
+   * sparsity pattern was asked for.
    */
   const SparsityPattern::Graph & get_sparsity_pattern() const
   { return sparsity_pattern; }
 
   /**
    * Rows of sparse matrix indices, mapped from global DoF number,
-   * which belong on other processors.  Stored here only temporarily
-   * until a parallel_sync() sends them where they belong.
+   * which belong on other processors.  This is always empty: until
+   * parallel_sync() we keep element couplings instead of rows.
    */
   const SparsityPattern::NonlocalGraph & get_nonlocal_pattern() const
   { return nonlocal_pattern; }
@@ -241,37 +244,95 @@ private:
   /**
    * If there are "spider" nodes in the mesh (i.e. a single node which
    * is connected to many 1D elements) and Constraints, we can end up
-   * sorting the same set of DOFs multiple times in handle_vi_vj(),
-   * only to find that it has no net effect on the final sparsity. In
-   * such cases it is much faster to keep track of (element_dofs_i,
-   * element_dofs_j) pairs which have already been handled and not
-   * repeat the computation. We use this data structure to keep track
+   * storing the same large set of DOFs many times, with no net effect
+   * on the final sparsity. In such cases it is much faster to keep
+   * track of pairs of lists which have already been handled and not
+   * repeat them. We use this data structure to keep track
    * of hashes of sets of dofs we have already seen, thus avoiding
    * unnecessary calculations.
    */
   std::unordered_set<dof_id_type> hashed_dof_sets;
 
-  void handle_vi_vj(const std::vector<dof_id_type> & element_dofs_i,
-                    const std::vector<dof_id_type> & element_dofs_j);
+  /**
+   * Couplings between lists of dofs: every row in one list is coupled to
+   * every column in another.  Every element gives us a few of these,
+   * and together they are the sparsity pattern.
+   *
+   * They are much smaller than the rows of the pattern, and we can count
+   * the entries in those rows from them without sorting anything.
+   */
+  struct Couplings
+  {
+    // A list of dofs, as a range of indices into \p dofs
+    struct List
+    {
+      std::size_t begin, end;
+    };
+
+    // All the lists, one after another.  A list may repeat a dof.
+    std::vector<dof_id_type> dofs;
+
+    // Pairs of a list of rows and a list of columns
+    std::vector<std::pair<List, List>> rows_and_cols;
+
+    template <typename Iterator>
+    List add_list(Iterator first, Iterator last)
+    {
+      const std::size_t begin = dofs.size();
+      dofs.insert(dofs.end(), first, last);
+      return {begin, dofs.size()};
+    }
+  };
+
+  Couplings couplings;
 
   /**
-   * Fills \p dofs_vi with the sorted dofs of variable \p vi on \p elem and the dofs they connect
+   * Row variables which are all coupled to the same column variables,
+   * and those column variables.
+   */
+  struct VariableGroup
+  {
+    std::vector<unsigned int> rows, cols;
+  };
+
+  /**
+   * \returns The variables of our system, grouped by which variables
+   * \p coupling couples them to.
+   */
+  std::vector<VariableGroup> group_variables(const CouplingMatrix * coupling) const;
+
+  /**
+   * \returns \p true if we have already seen these rows coupled to these
+   * columns, or \p false after making a note of them.
+   */
+  bool already_coupled(std::vector<dof_id_type> rows,
+                       std::vector<dof_id_type> cols);
+
+  /**
+   * Sends the couplings of rows on other processors to them, and adds
+   * the ones we receive to ours.
+   */
+  void exchange_couplings();
+
+  /**
+   * Fills \p n_nz and \p n_oz, the counts of blocks if we have a block
+   * size, and the sparsity pattern if all of it is needed.
+   */
+  void count_entries();
+
+  /**
+   * Fills \p dofs_vi with the dofs of variable \p vi on \p elem and the dofs they connect
    * to through constraints. When building a reduced space pattern, \p dofs_vi omits the unretained
    * dofs of variable \p vi on \p elem but keeps the dofs that constrain them (which are always retained regardless of the reduction dof map). On return, \p full_dofs holds all dofs of variable \p vi on
    * \p elem, and \p unretained_dofs holds the dofs among them that the reduced space does not
    * retain. Without a reduced space, this function does not use \p full_dofs or \p
    * unretained_dofs.
    */
-  void sorted_connected_dofs(const Elem * elem,
-                             std::vector<dof_id_type> & dofs_vi,
-                             unsigned int vi,
-                             std::vector<dof_id_type> & full_dofs,
-                             std::vector<dof_id_type> & unretained_dofs);
-
-  /**
-   * Fills \p block_n_nz and \p block_n_oz from our complete rows.
-   */
-  void count_blocks();
+  void connected_dofs(const Elem * elem,
+                      std::vector<dof_id_type> & dofs_vi,
+                      unsigned int vi,
+                      std::vector<dof_id_type> & full_dofs,
+                      std::vector<dof_id_type> & unretained_dofs);
 
   /**
    * Raises \p block_n_nz and \p block_n_oz to allow for whatever user

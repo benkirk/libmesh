@@ -35,6 +35,10 @@
 // TIMPI includes
 #include "timpi/communicator.h"
 
+// C++ includes
+#include <numeric> // std::iota, std::partial_sum
+#include <set>
+
 
 namespace libMesh
 {
@@ -102,11 +106,11 @@ void _dummy_function(void) {}
 
 
 
-void Build::sorted_connected_dofs(const Elem * elem,
-                                  std::vector<dof_id_type> & dofs_vi,
-                                  unsigned int vi,
-                                  std::vector<dof_id_type> & full_dofs,
-                                  std::vector<dof_id_type> & unretained_dofs)
+void Build::connected_dofs(const Elem * elem,
+                           std::vector<dof_id_type> & dofs_vi,
+                           unsigned int vi,
+                           std::vector<dof_id_type> & full_dofs,
+                           std::vector<dof_id_type> & unretained_dofs)
 {
   if (this->reduced)
   {
@@ -173,306 +177,206 @@ void Build::sorted_connected_dofs(const Elem * elem,
 #ifdef LIBMESH_ENABLE_CONSTRAINTS
   dof_map.find_connected_dofs (dofs_vi);
 #endif
-  // We can be more efficient if we sort the element DOFs into
-  // increasing order
-  std::sort(dofs_vi.begin(), dofs_vi.end());
-
-  // Handle cases where duplicate nodes are intentionally assigned to
-  // a single element.
-  dofs_vi.erase(std::unique(dofs_vi.begin(), dofs_vi.end()), dofs_vi.end());
 }
 
 
 
-void Build::handle_vi_vj(const std::vector<dof_id_type> & element_dofs_i,
-                         const std::vector<dof_id_type> & element_dofs_j)
+std::vector<Build::VariableGroup>
+Build::group_variables(const CouplingMatrix * coupling) const
 {
-  const unsigned int n_dofs_on_element_i =
-    cast_int<unsigned int>(element_dofs_i.size());
+  const unsigned int n_var = dof_map.n_variables();
 
-  const processor_id_type proc_id     = dof_map.processor_id();
-  const dof_id_type first_dof_on_proc = dof_map.first_dof(proc_id);
-  const dof_id_type end_dof_on_proc   = dof_map.end_dof(proc_id);
-
-  std::vector<dof_id_type>
-    dofs_to_add;
-
-  const unsigned int n_dofs_on_element_j =
-    cast_int<unsigned int>(element_dofs_j.size());
-
-  // It only makes sense to compute hashes and see if we can skip
-  // doing work when there are a "large" amount of DOFs for a given
-  // element. The cutoff for "large" is somewhat arbitrarily chosen
-  // based on a test case with a spider node that resulted in O(10^3)
-  // entries in element_dofs_i for O(10^3) elements. Making this
-  // number larger will disable the hashing optimization in more
-  // cases.
-  bool dofs_seen = false;
-  if (n_dofs_on_element_j > 0 && n_dofs_on_element_i > 256)
+  // Without a coupling matrix every variable is coupled to every other
+  if (!coupling)
     {
-      auto hash_i = Utility::hashword(element_dofs_i);
-      auto hash_j = Utility::hashword(element_dofs_j);
-      auto final_hash = Utility::hashword2(hash_i, hash_j);
-      auto result = hashed_dof_sets.insert(final_hash);
-      // if insert failed, we have already seen these dofs
-      dofs_seen = !result.second;
+      std::vector<unsigned int> all(n_var);
+      std::iota(all.begin(), all.end(), 0u);
+      return {{all, all}};
     }
 
-  // there might be 0 dofs for the other variable on the same element
-  // (when subdomain variables do not overlap) and that's when we do
-  // not do anything
-  if (n_dofs_on_element_j > 0 && !dofs_seen)
+  libmesh_assert_equal_to (coupling->size(), n_var);
+
+  std::map<std::vector<unsigned int>, std::vector<unsigned int>> cols_to_rows;
+  std::vector<unsigned int> cols;
+  for (const auto vi : make_range(n_var))
     {
-      for (unsigned int i=0; i<n_dofs_on_element_i; i++)
-        {
-          const dof_id_type ig = element_dofs_i[i];
+      cols.clear();
+      ConstCouplingRow ccr(vi, *coupling);
+      for (const auto & vj : ccr)
+        cols.push_back(cast_int<unsigned int>(vj));
 
-          SparsityPattern::Row * row;
+      if (!cols.empty())
+        cols_to_rows[cols].push_back(vi);
+    }
 
-          // We save non-local row components for now so we can
-          // communicate them to other processors later.
+  std::vector<VariableGroup> groups;
+  for (auto & [group_cols, group_rows] : cols_to_rows)
+    groups.push_back({std::move(group_rows), group_cols});
 
-          if ((ig >= first_dof_on_proc) &&
-              (ig <  end_dof_on_proc))
-            {
-              // This is what I mean
-              // libmesh_assert_greater_equal ((ig - first_dof_on_proc), 0);
-              // but do the test like this because ig and
-              // first_dof_on_proc are unsigned ints
-              libmesh_assert_greater_equal (ig, first_dof_on_proc);
-              libmesh_assert_less (ig, (sparsity_pattern.size() +
-                                        first_dof_on_proc));
+  return groups;
+}
 
-              row = &sparsity_pattern[ig - first_dof_on_proc];
-            }
-          else
-            {
-              row = &nonlocal_pattern[ig];
-            }
 
-          // If the row is empty we will add *all*
-          // the element j DOFs, so just do that.
-          if (row->empty())
-            {
-              row->insert(row->end(),
-                          element_dofs_j.begin(),
-                          element_dofs_j.end());
-            }
-          else
-            {
-              // Build a list of the DOF indices not found in the
-              // sparsity pattern
-              dofs_to_add.clear();
 
-              // Cache iterators.  Low will move forward, subsequent
-              // searches will be on smaller ranges
-              SparsityPattern::Row::iterator
-                low  = std::lower_bound
-                (row->begin(), row->end(), element_dofs_j.front()),
-                high = std::upper_bound
-                (low,          row->end(), element_dofs_j.back());
+bool Build::already_coupled(std::vector<dof_id_type> rows,
+                            std::vector<dof_id_type> cols)
+{
+  // The same dofs may come in another order
+  std::sort(rows.begin(), rows.end());
+  std::sort(cols.begin(), cols.end());
 
-              for (unsigned int j=0; j<n_dofs_on_element_j; j++)
-                {
-                  const dof_id_type jg = element_dofs_j[j];
+  const auto hash = Utility::hashword2(Utility::hashword(rows),
+                                       Utility::hashword(cols));
 
-                  // See if jg is in the sorted range
-                  std::pair<SparsityPattern::Row::iterator,
-                            SparsityPattern::Row::iterator>
-                    pos = std::equal_range (low, high, jg);
-
-                  // Must add jg if it wasn't found
-                  if (pos.first == pos.second)
-                    dofs_to_add.push_back(jg);
-
-                  // pos.first is now a valid lower bound for any
-                  // remaining element j DOFs. (That's why we sorted them.)
-                  // Use it for the next search
-                  low = pos.first;
-                }
-
-              // Add to the sparsity pattern
-              if (!dofs_to_add.empty())
-                {
-                  const std::size_t old_size = row->size();
-
-                  row->insert (row->end(),
-                               dofs_to_add.begin(),
-                               dofs_to_add.end());
-
-                  SparsityPattern::sort_row
-                    (row->begin(), row->begin()+old_size,
-                     row->end());
-                }
-            }
-        } // End dofs-of-var-i loop
-    } // End if-dofs-of-var-j
+  // if insert failed, we have already seen these dofs
+  return !hashed_dof_sets.insert(hash).second;
 }
 
 
 
 void Build::operator()(const ConstElemRange & range)
 {
-  // Compute the sparsity structure of the global matrix.  This can be
-  // fed into a PetscMatrixBase to allocate exactly the number of nonzeros
-  // necessary to store the matrix.  This algorithm should be linear
-  // in the (# of elements)*(# nodes per element)
-  sparsity_pattern.resize(dof_map.n_local_dofs());
+  // Store the dof couplings specified by library and user coupling
+  // functors.  This algorithm should be linear in the (# of
+  // elements)*(# nodes per element)
+  const unsigned int n_var = dof_map.n_variables();
 
-  // Handle dof coupling specified by library and user coupling functors
+  // The dofs of each variable on an element and on one it is coupled to
+  std::vector<std::vector<dof_id_type>> element_dofs(n_var), partner_dofs(n_var);
+  std::vector<dof_id_type> full_dofs, unretained_dofs, rows, cols;
+
+  // The groups for each coupling matrix we have seen, and where in our
+  // couplings we put the rows of each group on the current element.
+  struct Grouping
   {
-    const unsigned int n_var = dof_map.n_variables();
+    std::vector<VariableGroup> groups;
+    std::vector<unsigned int> col_vars;
+    std::vector<Couplings::List> rows;
+    const Elem * elem;
+  };
+  std::map<const CouplingMatrix *, Grouping> groupings;
 
-    std::vector<std::vector<dof_id_type> > element_dofs_i(n_var);
-    std::vector<dof_id_type> full_dofs, unretained_dofs;
+  auto gather = [](const std::vector<unsigned int> & vars,
+                   const std::vector<std::vector<dof_id_type>> & var_dofs,
+                   std::vector<dof_id_type> & dofs)
+    {
+      dofs.clear();
+      for (const auto v : vars)
+        dofs.insert(dofs.end(), var_dofs[v].begin(), var_dofs[v].end());
+    };
 
-    std::vector<const Elem *> coupled_neighbors;
-    for (const auto & elem : range)
-      {
-        // Make some fake element iterators defining a range
-        // pointing to only this element.
-        Elem * const * elempp = const_cast<Elem * const *>(&elem);
-        Elem * const * elemend = elempp+1;
+  for (const auto & elem : range)
+    {
+      // Make some fake element iterators defining a range
+      // pointing to only this element.
+      Elem * const * elempp = const_cast<Elem * const *>(&elem);
+      Elem * const * elemend = elempp+1;
 
-        const MeshBase::const_element_iterator fake_elem_it =
-          MeshBase::const_element_iterator(elempp,
-                                           elemend,
-                                           Predicates::NotNull<Elem * const *>());
+      const MeshBase::const_element_iterator fake_elem_it =
+        MeshBase::const_element_iterator(elempp,
+                                         elemend,
+                                         Predicates::NotNull<Elem * const *>());
 
-        const MeshBase::const_element_iterator fake_elem_end =
-          MeshBase::const_element_iterator(elemend,
-                                           elemend,
-                                           Predicates::NotNull<Elem * const *>());
+      const MeshBase::const_element_iterator fake_elem_end =
+        MeshBase::const_element_iterator(elemend,
+                                         elemend,
+                                         Predicates::NotNull<Elem * const *>());
 
-        GhostingFunctor::map_type elements_to_couple;
-        DofMap::CouplingMatricesSet temporary_coupling_matrices;
+      GhostingFunctor::map_type elements_to_couple;
+      DofMap::CouplingMatricesSet temporary_coupling_matrices;
 
-        dof_map.merge_ghost_functor_outputs(elements_to_couple,
-                                            temporary_coupling_matrices,
-                                            dof_map.coupling_functors_begin(),
-                                            dof_map.coupling_functors_end(),
-                                            fake_elem_it,
-                                            fake_elem_end,
-                                            DofObject::invalid_processor_id);
-        for (unsigned int vi=0; vi<n_var; vi++)
-          this->sorted_connected_dofs(elem, element_dofs_i[vi], vi, full_dofs, unretained_dofs);
+      dof_map.merge_ghost_functor_outputs(elements_to_couple,
+                                          temporary_coupling_matrices,
+                                          dof_map.coupling_functors_begin(),
+                                          dof_map.coupling_functors_end(),
+                                          fake_elem_it,
+                                          fake_elem_end,
+                                          DofObject::invalid_processor_id);
 
-        for (unsigned int vi=0; vi<n_var; vi++)
-          for (const auto & [partner, ghost_coupling] : elements_to_couple)
+      // It only makes sense to compute hashes and see if we can skip
+      // doing work when there are a "large" amount of DOFs for a given
+      // variable on a given element.  The cutoff for "large" is somewhat
+      // arbitrarily chosen based on a test case with a spider node that
+      // resulted in O(10^3) dofs per variable for O(10^3) elements.
+      // Hashes can collide, so we should not use them on typical elements.
+      bool large_element = false;
+      for (const auto vi : make_range(n_var))
+        {
+          this->connected_dofs(elem, element_dofs[vi], vi, full_dofs, unretained_dofs);
+          large_element = large_element || element_dofs[vi].size() > 256;
+        }
+
+      for (const auto & [partner, ghost_coupling] : elements_to_couple)
+        {
+          const auto [it, inserted] = groupings.try_emplace(ghost_coupling);
+          Grouping & grouping = it->second;
+          if (inserted)
             {
-              // Loop over coupling matrix row variables if we have a
-              // coupling matrix, or all variables if not.
-              if (ghost_coupling)
-                {
-                  libmesh_assert_equal_to (ghost_coupling->size(), n_var);
-                  ConstCouplingRow ccr(vi, *ghost_coupling);
+              grouping.groups = this->group_variables(ghost_coupling);
+              std::set<unsigned int> col_vars;
+              for (const auto & group : grouping.groups)
+                col_vars.insert(group.cols.begin(), group.cols.end());
+              grouping.col_vars.assign(col_vars.begin(), col_vars.end());
+            }
 
-                  for (const auto & idx : ccr)
-                    {
-                      if (partner == elem)
-                        this->handle_vi_vj(element_dofs_i[vi], element_dofs_i[idx]);
-                      else
-                        {
-                          std::vector<dof_id_type> partner_dofs;
-                          this->sorted_connected_dofs(
-                              partner, partner_dofs, idx, full_dofs, unretained_dofs);
-                          this->handle_vi_vj(element_dofs_i[vi], partner_dofs);
-                        }
-                    }
-                }
-              else
-                {
-                  for (unsigned int vj = 0; vj != n_var; ++vj)
-                    {
-                      if (partner == elem)
-                        this->handle_vi_vj(element_dofs_i[vi], element_dofs_i[vj]);
-                      else
-                        {
-                          std::vector<dof_id_type> partner_dofs;
-                          this->sorted_connected_dofs(
-                              partner, partner_dofs, vj, full_dofs, unretained_dofs);
-                          this->handle_vi_vj(element_dofs_i[vi], partner_dofs);
-                        }
-                    }
-                }
-            } // End ghosted element loop
-      } // End range element loop
-  } // End ghosting functor section
+          const bool new_rows = inserted || grouping.elem != elem;
+          grouping.elem = elem;
+          grouping.rows.resize(grouping.groups.size());
+
+          if (partner != elem)
+            for (const auto vj : grouping.col_vars)
+              this->connected_dofs(partner, partner_dofs[vj], vj, full_dofs, unretained_dofs);
+
+          for (const auto g : index_range(grouping.groups))
+            {
+              const VariableGroup & group = grouping.groups[g];
+              Couplings::List & row_list = grouping.rows[g];
+
+              if (new_rows || large_element)
+                gather(group.rows, element_dofs, rows);
+              if (new_rows)
+                row_list = couplings.add_list(rows.begin(), rows.end());
+              if (row_list.begin == row_list.end)
+                continue;
+
+              const bool same_list = (partner == elem && group.rows == group.cols);
+              if (!same_list || large_element)
+                gather(group.cols, partner == elem ? element_dofs : partner_dofs, cols);
+
+              // there might be 0 dofs for the other variables on the same
+              // element (when subdomain variables do not overlap)
+              if (!same_list && cols.empty())
+                continue;
+
+              if (large_element && this->already_coupled(rows, cols))
+                continue;
+
+              couplings.rows_and_cols.emplace_back
+                (row_list, same_list ? row_list : couplings.add_list(cols.begin(), cols.end()));
+            }
+        }
+
+      // Another temporary matrix might be given the same address
+      if (!temporary_coupling_matrices.empty())
+        groupings.clear();
+    }
 }
 
 
 
-void Build::join (const SparsityPattern::Build & other)
+void Build::join (const Build & other)
 {
-  libmesh_assert_equal_to (sparsity_pattern.size(), other.sparsity_pattern.size());
+  // Append the other thread's couplings to ours
+  const std::size_t offset = couplings.dofs.size();
+  couplings.dofs.insert(couplings.dofs.end(),
+                        other.couplings.dofs.begin(),
+                        other.couplings.dofs.end());
 
-  for (dof_id_type r=0; r<dof_map.n_local_dofs(); r++)
-    {
-      // increment the number of on and off-processor nonzeros in this row
-      // (note this will be an upper bound unless we need the full sparsity pattern)
-      SparsityPattern::Row       & my_row    = sparsity_pattern[r];
-      const SparsityPattern::Row & their_row = other.sparsity_pattern[r];
-
-      // simple copy if I have no dofs
-      if (my_row.empty())
-        my_row = their_row;
-
-      // otherwise add their DOFs to mine, resort, and re-unique the row
-      else if (!their_row.empty()) // do nothing for the trivial case where
-        {                          // their row is empty
-          my_row.insert (my_row.end(),
-                         their_row.begin(),
-                         their_row.end());
-
-          // We cannot use SparsityPattern::sort_row() here because it expects
-          // the [begin,middle) [middle,end) to be non-overlapping.  This is not
-          // necessarily the case here, so use std::sort()
-          std::sort (my_row.begin(), my_row.end());
-
-          my_row.erase(std::unique (my_row.begin(), my_row.end()), my_row.end());
-        }
-    }
-
-  // Move nonlocal row information to ourselves; the other thread
-  // won't need it in the map after that.
-  for (const auto & p : other.nonlocal_pattern)
-    {
-#ifndef NDEBUG
-      const dof_id_type dof_id = p.first;
-
-      processor_id_type dbg_proc_id = 0;
-      while (dof_id >= dof_map.end_dof(dbg_proc_id))
-        dbg_proc_id++;
-      libmesh_assert (dbg_proc_id != this->processor_id());
-#endif
-
-      const SparsityPattern::Row & their_row = p.second;
-
-      // We should have no empty values in a map
-      libmesh_assert (!their_row.empty());
-
-      if (auto my_it = nonlocal_pattern.find(p.first);
-          my_it == nonlocal_pattern.end())
-        {
-          //          nonlocal_pattern[it->first].swap(their_row);
-          nonlocal_pattern[p.first] = their_row;
-        }
-      else
-        {
-          SparsityPattern::Row & my_row = my_it->second;
-
-          my_row.insert (my_row.end(),
-                         their_row.begin(),
-                         their_row.end());
-
-          // We cannot use SparsityPattern::sort_row() here because it expects
-          // the [begin,middle) [middle,end) to be non-overlapping.  This is not
-          // necessarily the case here, so use std::sort()
-          std::sort (my_row.begin(), my_row.end());
-
-          my_row.erase(std::unique (my_row.begin(), my_row.end()), my_row.end());
-        }
-    }
+  couplings.rows_and_cols.reserve(couplings.rows_and_cols.size() +
+                                  other.couplings.rows_and_cols.size());
+  for (const auto & [rows, cols] : other.couplings.rows_and_cols)
+    couplings.rows_and_cols.push_back({{rows.begin + offset, rows.end + offset},
+                                       {cols.begin + offset, cols.end + offset}});
 
   // Combine the other thread's hashed_dof_sets with ours.
   hashed_dof_sets.insert(other.hashed_dof_sets.begin(),
@@ -486,184 +390,220 @@ void Build::parallel_sync ()
   parallel_object_only();
   libmesh_assert(this->comm().verify(need_full_sparsity_pattern));
 
-  const auto n_dofs_on_proc  = dof_map.n_local_dofs();
-  const auto local_first_dof = dof_map.first_dof();
-
-  // The data to send
-  std::map<processor_id_type, std::vector<dof_id_type>> ids_to_send;
-  std::map<processor_id_type, std::vector<Row>> rows_to_send;
-
-  // Loop over the nonlocal rows and transform them into the new datastructure
-  NonlocalGraph::iterator it = nonlocal_pattern.begin();
-  while (it != nonlocal_pattern.end())
-  {
-    const auto dof_id = it->first;
-    auto & row = it->second;
-
-    processor_id_type proc_id = 0;
-    while (dof_id >= dof_map.end_dof(proc_id))
-      proc_id++;
-
-    ids_to_send[proc_id].push_back(dof_id);
-
-    // Note this invalidates the data in nonlocal_pattern
-    rows_to_send[proc_id].push_back(std::move(row));
-
-    // Might as well remove it since it's invalidated anyway
-    it = nonlocal_pattern.erase(it);
-  }
-
-  std::map<processor_id_type, std::vector<dof_id_type>> received_ids_map;
-
-  auto ids_action_functor =
-    [& received_ids_map]
-    (processor_id_type pid,
-     const std::vector<dof_id_type> & received_ids)
-    {
-      received_ids_map.emplace(pid, received_ids);
-    };
-
-  Parallel::push_parallel_vector_data(this->comm(), ids_to_send,
-                                      ids_action_functor);
-
-  auto rows_action_functor =
-    [this,
-     & received_ids_map,
-     local_first_dof]
-    (processor_id_type pid,
-     const std::vector<Row> & received_rows)
-    {
-      const std::vector<dof_id_type> & received_ids = libmesh_map_find(received_ids_map, pid);
-
-      std::size_t n_rows = received_rows.size();
-      libmesh_assert_equal_to(n_rows, received_ids.size());
-
-      for (auto i : IntRange<std::size_t>(0, n_rows))
-        {
-          const auto r = received_ids[i];
-          libmesh_assert(dof_map.local_index(r));
-
-          const auto my_r = r - local_first_dof;
-
-          auto & their_row = received_rows[i];
-
-          auto & my_row = sparsity_pattern[my_r];
-
-          // They wouldn't have sent an empty row
-          libmesh_assert(!their_row.empty());
-
-          // We can end up with an empty row on a dof that touches our
-          // inactive elements but not our active ones
-          if (my_row.empty())
-            {
-              my_row.assign (their_row.begin(), their_row.end());
-            }
-          else
-            {
-              my_row.insert (my_row.end(),
-                             their_row.begin(),
-                             their_row.end());
-
-              // We cannot use SparsityPattern::sort_row() here because it expects
-              // the [begin,middle) [middle,end) to be non-overlapping.  This is not
-              // necessarily the case here, so use std::sort()
-              std::sort (my_row.begin(), my_row.end());
-
-              my_row.erase(std::unique (my_row.begin(), my_row.end()), my_row.end());
-            }
-
-        }
-    };
-
-  Parallel::push_parallel_vector_data(this->comm(), rows_to_send,
-                                      rows_action_functor);
-
-  // We should have sent everything at this point.
-  libmesh_assert (nonlocal_pattern.empty());
-
-  // assert these are empty because std::vector::resize will only append the specified element value
-  // if the new size is greater than the current size. Elements whose indices are less than the
-  // current size are untouched
-  libmesh_assert(n_nz.empty());
-  libmesh_assert(n_oz.empty());
-  n_nz.resize (n_dofs_on_proc, 0);
-  n_oz.resize (n_dofs_on_proc, 0);
-
-  const dof_id_type first_dof_on_proc = dof_map.first_dof();
-  const dof_id_type end_dof_on_proc   = dof_map.end_dof();
-
-  for (dof_id_type i=0; i<n_dofs_on_proc; i++)
-    {
-      // Get the row of the sparsity pattern
-      SparsityPattern::Row & row = sparsity_pattern[i];
-
-      for (const auto & df : row)
-        if ((df < first_dof_on_proc) || (df >= end_dof_on_proc))
-          n_oz[i]++;
-        else
-          n_nz[i]++;
-
-      libmesh_assert(n_nz[i] <= n_dofs_on_proc);
-    }
-
-  if (block_size > 1)
-    this->count_blocks();
-
-  // If we're not building a full sparsity pattern, then we want
-  // to avoid overcounting these entries as much as possible.
-  if (!need_full_sparsity_pattern)
-    for (auto & row : sparsity_pattern)
-      row.clear();
+  this->exchange_couplings();
+  this->count_entries();
 }
 
 
 
-void Build::count_blocks ()
+void Build::exchange_couplings ()
 {
-  const dof_id_type first_dof_on_proc = dof_map.first_dof();
-  const dof_id_type end_dof_on_proc   = dof_map.end_dof();
-
-  libmesh_assert_equal_to(first_dof_on_proc % block_size, 0);
-  libmesh_assert_equal_to(sparsity_pattern.size() % block_size, 0);
-
   const dof_id_type
-    first_block    = first_dof_on_proc / block_size,
-    end_block      = end_dof_on_proc / block_size,
-    n_local_blocks = end_block - first_block;
+    first_dof = dof_map.first_dof(),
+    end_dof   = dof_map.end_dof();
 
-  block_n_nz.assign (n_local_blocks, 0);
-  block_n_oz.assign (n_local_blocks, 0);
+  // For each processor, a series of: a number of rows, those rows, a
+  // number of columns, and those columns.
+  std::map<processor_id_type, std::vector<dof_id_type>> to_send;
 
-  std::vector<dof_id_type> col_blocks;
+  std::map<processor_id_type, std::vector<dof_id_type>> rows_by_owner;
+  processor_id_type owner = 0;
 
-  for (const auto b : make_range(n_local_blocks))
+  for (const auto & [rows, cols] : couplings.rows_and_cols)
     {
-      col_blocks.clear();
+      rows_by_owner.clear();
 
-      for (const auto i : make_range(b * block_size, (b+1) * block_size))
+      for (const auto i : make_range(rows.begin, rows.end))
         {
-          const SparsityPattern::Row & row = sparsity_pattern[i];
-
-          // With full coupling the rows of a block are all the same
-          if (i > b * block_size && row == sparsity_pattern[i-1])
+          const dof_id_type row = couplings.dofs[i];
+          if (row >= first_dof && row < end_dof)
             continue;
 
-          for (const auto & df : row)
-            if (const dof_id_type col_block = df / block_size;
-                col_blocks.empty() || col_blocks.back() != col_block)
-              col_blocks.push_back(col_block);
+          // The owner is often the same as last time
+          if (row < dof_map.first_dof(owner) || row >= dof_map.end_dof(owner))
+            owner = dof_map.dof_owner(row);
+
+          rows_by_owner[owner].push_back(row);
         }
 
-      std::sort (col_blocks.begin(), col_blocks.end());
-      col_blocks.erase (std::unique (col_blocks.begin(), col_blocks.end()),
-                        col_blocks.end());
-
-      for (const auto col_block : col_blocks)
-        if (col_block < first_block || col_block >= end_block)
-          block_n_oz[b]++;
-        else
-          block_n_nz[b]++;
+      for (const auto & [pid, their_rows] : rows_by_owner)
+        {
+          auto & data = to_send[pid];
+          data.push_back(cast_int<dof_id_type>(their_rows.size()));
+          data.insert(data.end(), their_rows.begin(), their_rows.end());
+          data.push_back(cast_int<dof_id_type>(cols.end - cols.begin));
+          data.insert(data.end(),
+                      couplings.dofs.begin() + cols.begin,
+                      couplings.dofs.begin() + cols.end);
+        }
     }
+
+  auto receive =
+    [this](processor_id_type, const std::vector<dof_id_type> & data)
+    {
+      auto next_list = [this, &data](std::size_t & pos)
+        {
+          const auto first = data.begin() + pos + 1, last = first + data[pos];
+          pos += data[pos] + 1;
+          return couplings.add_list(first, last);
+        };
+
+      for (std::size_t pos = 0; pos != data.size();)
+        {
+          const Couplings::List rows = next_list(pos);
+          const Couplings::List cols = next_list(pos);
+          couplings.rows_and_cols.emplace_back(rows, cols);
+        }
+    };
+
+  Parallel::push_parallel_vector_data(this->comm(), to_send, receive);
+}
+
+
+
+void Build::count_entries ()
+{
+  const dof_id_type
+    first_dof    = dof_map.first_dof(),
+    end_dof      = dof_map.end_dof(),
+    n_local_dofs = dof_map.n_local_dofs();
+
+  // Number the dofs we see from 0: first our own, and then the others
+  // in order.
+  std::vector<dof_id_type> nonlocal_dofs;
+  for (const auto dof : couplings.dofs)
+    if (dof < first_dof || dof >= end_dof)
+      nonlocal_dofs.push_back(dof);
+  std::sort(nonlocal_dofs.begin(), nonlocal_dofs.end());
+  nonlocal_dofs.erase(std::unique(nonlocal_dofs.begin(), nonlocal_dofs.end()),
+                      nonlocal_dofs.end());
+
+  for (auto & dof : couplings.dofs)
+    if (dof >= first_dof && dof < end_dof)
+      dof -= first_dof;
+    else
+      dof = n_local_dofs + cast_int<dof_id_type>
+        (std::distance(nonlocal_dofs.begin(),
+                       std::lower_bound(nonlocal_dofs.begin(), nonlocal_dofs.end(), dof)));
+
+  // Find which couplings each of our rows is in
+  std::vector<std::size_t> row_begin(n_local_dofs + 1, 0);
+  for (const auto & [rows, cols] : couplings.rows_and_cols)
+    for (const auto i : make_range(rows.begin, rows.end))
+      if (couplings.dofs[i] < n_local_dofs)
+        row_begin[couplings.dofs[i] + 1]++;
+  std::partial_sum(row_begin.begin(), row_begin.end(), row_begin.begin());
+
+  std::vector<dof_id_type> row_couplings(row_begin.back());
+  {
+    std::vector<std::size_t> next(row_begin.begin(), row_begin.end() - 1);
+    for (const auto c : index_range(couplings.rows_and_cols))
+      {
+        const Couplings::List & rows = couplings.rows_and_cols[c].first;
+        for (const auto i : make_range(rows.begin, rows.end))
+          if (couplings.dofs[i] < n_local_dofs)
+            row_couplings[next[couplings.dofs[i]]++] = cast_int<dof_id_type>(c);
+      }
+  }
+
+  // Rows which are in the same couplings have the same columns.  The
+  // rows of a fully coupled node all are, and they are usually next to
+  // each other.
+  auto same_as_previous = [&row_begin, &row_couplings](const dof_id_type i)
+    {
+      return std::equal(row_couplings.begin() + row_begin[i-1],
+                        row_couplings.begin() + row_begin[i],
+                        row_couplings.begin() + row_begin[i],
+                        row_couplings.begin() + row_begin[i+1]);
+    };
+
+  // Calls \p f with every column of a row, repeating some columns
+  auto for_each_column = [this, &row_begin, &row_couplings](const dof_id_type i, const auto & f)
+    {
+      for (const auto c : make_range(row_begin[i], row_begin[i+1]))
+        {
+          const Couplings::List & cols = couplings.rows_and_cols[row_couplings[c]].second;
+          for (const auto j : make_range(cols.begin, cols.end))
+            f(couplings.dofs[j]);
+        }
+    };
+
+  n_nz.assign (n_local_dofs, 0);
+  n_oz.assign (n_local_dofs, 0);
+  sparsity_pattern.resize (n_local_dofs);
+
+  // The last row in which we saw each column
+  std::vector<dof_id_type> last_row(n_local_dofs + nonlocal_dofs.size(),
+                                    DofObject::invalid_id);
+
+  for (const auto i : make_range(n_local_dofs))
+    {
+      Row & row = sparsity_pattern[i];
+
+      if (i > 0 && same_as_previous(i))
+        {
+          n_nz[i] = n_nz[i-1];
+          n_oz[i] = n_oz[i-1];
+          if (need_full_sparsity_pattern)
+            row = sparsity_pattern[i-1];
+          continue;
+        }
+
+      for_each_column(i, [&](const dof_id_type col)
+        {
+          if (last_row[col] == i)
+            return;
+
+          last_row[col] = i;
+          (col < n_local_dofs ? n_nz : n_oz)[i]++;
+          if (need_full_sparsity_pattern)
+            row.push_back(col < n_local_dofs ? first_dof + col :
+                          nonlocal_dofs[col - n_local_dofs]);
+        });
+
+      if (need_full_sparsity_pattern)
+        std::sort(row.begin(), row.end());
+    }
+
+  if (block_size > 1)
+    {
+      libmesh_assert_equal_to(first_dof % block_size, 0);
+      libmesh_assert_equal_to(n_local_dofs % block_size, 0);
+
+      const dof_id_type n_local_blocks = n_local_dofs / block_size;
+
+      // Number the blocks we see like the dofs
+      std::vector<dof_id_type> nonlocal_blocks(nonlocal_dofs.size());
+      dof_id_type n_blocks = n_local_blocks;
+      for (const auto i : index_range(nonlocal_dofs))
+        {
+          if (i == 0 || nonlocal_dofs[i] / block_size != nonlocal_dofs[i-1] / block_size)
+            n_blocks++;
+          nonlocal_blocks[i] = n_blocks - 1;
+        }
+
+      block_n_nz.assign (n_local_blocks, 0);
+      block_n_oz.assign (n_local_blocks, 0);
+      last_row.assign (n_blocks, DofObject::invalid_id);
+
+      for (const auto b : make_range(n_local_blocks))
+        for (const auto i : make_range(b * block_size, (b+1) * block_size))
+          if (i == b * block_size || !same_as_previous(i))
+            for_each_column(i, [&](const dof_id_type col)
+              {
+                const dof_id_type col_block = col < n_local_dofs ?
+                  col / block_size : nonlocal_blocks[col - n_local_dofs];
+
+                if (last_row[col_block] == b)
+                  return;
+
+                last_row[col_block] = b;
+                (col_block < n_local_blocks ? block_n_nz : block_n_oz)[b]++;
+              });
+    }
+
+  // We are done with these, and they use a lot of memory
+  couplings = Couplings();
 }
 
 
