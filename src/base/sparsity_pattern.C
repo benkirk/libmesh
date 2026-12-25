@@ -50,7 +50,8 @@ Build::Build (const DofMap & dof_map_in,
               const bool implicit_neighbor_dofs_in,
               const bool need_full_sparsity_pattern_in,
               const bool calculate_constrained_in,
-              const ReducedDofMap * const reduced_in) :
+              const ReducedDofMap * const reduced_in,
+              const unsigned int block_size_in) :
   ParallelObject(dof_map_in),
   dof_map(dof_map_in),
   dof_coupling(dof_coupling_in),
@@ -59,11 +60,16 @@ Build::Build (const DofMap & dof_map_in,
   need_full_sparsity_pattern(need_full_sparsity_pattern_in),
   calculate_constrained(calculate_constrained_in),
   reduced(reduced_in),
+  block_size(block_size_in),
   sparsity_pattern(),
   nonlocal_pattern(),
   n_nz(),
-  n_oz()
-{}
+  n_oz(),
+  block_n_nz(),
+  block_n_oz()
+{
+  libmesh_assert_greater(block_size, 0);
+}
 
 
 
@@ -76,11 +82,14 @@ Build::Build (Build & other, Threads::split) :
   need_full_sparsity_pattern(other.need_full_sparsity_pattern),
   calculate_constrained(other.calculate_constrained),
   reduced(other.reduced),
+  block_size(other.block_size),
   hashed_dof_sets(other.hashed_dof_sets),
   sparsity_pattern(),
   nonlocal_pattern(),
   n_nz(),
-  n_oz()
+  n_oz(),
+  block_n_nz(),
+  block_n_oz()
 {}
 
 
@@ -595,18 +604,124 @@ void Build::parallel_sync ()
           n_nz[i]++;
 
       libmesh_assert(n_nz[i] <= n_dofs_on_proc);
+    }
 
-      // If we're not building a full sparsity pattern, then we want
-      // to avoid overcounting these entries as much as possible.
-      if (!need_full_sparsity_pattern)
-        row.clear();
+  if (block_size > 1)
+    this->count_blocks();
+
+  // If we're not building a full sparsity pattern, then we want
+  // to avoid overcounting these entries as much as possible.
+  if (!need_full_sparsity_pattern)
+    for (auto & row : sparsity_pattern)
+      row.clear();
+}
+
+
+
+void Build::count_blocks ()
+{
+  const dof_id_type first_dof_on_proc = dof_map.first_dof();
+  const dof_id_type end_dof_on_proc   = dof_map.end_dof();
+
+  libmesh_assert_equal_to(first_dof_on_proc % block_size, 0);
+  libmesh_assert_equal_to(sparsity_pattern.size() % block_size, 0);
+
+  const dof_id_type
+    first_block    = first_dof_on_proc / block_size,
+    end_block      = end_dof_on_proc / block_size,
+    n_local_blocks = end_block - first_block;
+
+  block_n_nz.assign (n_local_blocks, 0);
+  block_n_oz.assign (n_local_blocks, 0);
+
+  std::vector<dof_id_type> col_blocks;
+
+  for (const auto b : make_range(n_local_blocks))
+    {
+      col_blocks.clear();
+
+      for (const auto i : make_range(b * block_size, (b+1) * block_size))
+        {
+          const SparsityPattern::Row & row = sparsity_pattern[i];
+
+          // With full coupling the rows of a block are all the same
+          if (i > b * block_size && row == sparsity_pattern[i-1])
+            continue;
+
+          for (const auto & df : row)
+            if (const dof_id_type col_block = df / block_size;
+                col_blocks.empty() || col_blocks.back() != col_block)
+              col_blocks.push_back(col_block);
+        }
+
+      std::sort (col_blocks.begin(), col_blocks.end());
+      col_blocks.erase (std::unique (col_blocks.begin(), col_blocks.end()),
+                        col_blocks.end());
+
+      for (const auto col_block : col_blocks)
+        if (col_block < first_block || col_block >= end_block)
+          block_n_oz[b]++;
+        else
+          block_n_nz[b]++;
     }
 }
 
 
+
+void Build::raise_block_counts (const std::vector<dof_id_type> & old_n_nz,
+                                const std::vector<dof_id_type> & old_n_oz)
+{
+  const dof_id_type
+    n_local_blocks    = dof_map.n_local_dofs() / block_size,
+    n_nonlocal_blocks = dof_map.n_dofs() / block_size - n_local_blocks;
+
+  // We are only told how many entries were added to a row, not where,
+  // so every one of them might be in a block of its own.
+  auto raise = [this](std::vector<dof_id_type> & block_counts,
+                      const std::vector<dof_id_type> & old_counts,
+                      const std::vector<dof_id_type> & new_counts,
+                      const dof_id_type n_col_blocks)
+    {
+      libmesh_assert_equal_to(old_counts.size(), new_counts.size());
+
+      for (const auto i : index_range(new_counts))
+        if (new_counts[i] > old_counts[i])
+          {
+            dof_id_type & count = block_counts[i / block_size];
+            count = std::min(count + (new_counts[i] - old_counts[i]), n_col_blocks);
+          }
+    };
+
+  raise(block_n_nz, old_n_nz, n_nz, n_local_blocks);
+  raise(block_n_oz, old_n_oz, n_oz, n_nonlocal_blocks);
+}
+
+
+
 void Build::apply_extra_sparsity_object(SparsityPattern::AugmentSparsityPattern & asp)
 {
+  const auto old_n_nz = n_nz, old_n_oz = n_oz;
+
   asp.augment_sparsity_pattern (sparsity_pattern, n_nz, n_oz);
+
+  if (block_size > 1)
+    this->raise_block_counts (old_n_nz, old_n_oz);
+}
+
+
+
+void Build::apply_extra_sparsity_function(void (*func)(SparsityPattern::Graph & sparsity,
+                                                       std::vector<dof_id_type> & n_nz,
+                                                       std::vector<dof_id_type> & n_oz,
+                                                       void * context),
+                                          void * context)
+{
+  const auto old_n_nz = n_nz, old_n_oz = n_oz;
+
+  func(sparsity_pattern, n_nz, n_oz, context);
+
+  if (block_size > 1)
+    this->raise_block_counts (old_n_nz, old_n_oz);
 }
 
 

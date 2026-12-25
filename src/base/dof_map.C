@@ -98,7 +98,9 @@ DofMap::build_sparsity (const MeshBase & mesh,
      implicit_neighbor_dofs,
      _need_full_sparsity_pattern,
      calculate_constrained,
-     reduced);
+     reduced,
+     // A reduced space need not keep every dof of a block
+     reduced ? 1 : this->block_size());
 
 #ifdef LIBMESH_ENABLE_PERIODIC
   // Coupling functors may read the mesh's periodic boundary sets, and

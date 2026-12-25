@@ -109,7 +109,8 @@ public:
          const bool implicit_neighbor_dofs_in,
          const bool need_full_sparsity_pattern_in,
          const bool calculate_constrained_in = false,
-         const ReducedDofMap * reduced = nullptr);
+         const ReducedDofMap * reduced = nullptr,
+         const unsigned int block_size_in = 1);
 
   /**
    * Special functions.
@@ -180,6 +181,29 @@ public:
   { return n_oz; }
 
   /**
+   * The number of dofs in each block counted by get_block_n_nz() and
+   * get_block_n_oz(), or 1 if those counts are not available.
+   */
+  unsigned int get_block_size() const
+  { return block_size; }
+
+  /**
+   * The number of on-processor blocks in each block of rows in my
+   * portion of the global matrix.  A block is counted if any of its
+   * entries is in the sparsity pattern, whichever of the rows that
+   * entry is in.  This is empty if get_block_size() is 1.
+   */
+  const std::vector<dof_id_type> & get_block_n_nz() const
+  { return block_n_nz; }
+
+  /**
+   * The number of off-processor blocks in each block of rows in my
+   * portion of the global matrix, counted like get_block_n_nz().
+   */
+  const std::vector<dof_id_type> & get_block_n_oz() const
+  { return block_n_oz; }
+
+  /**
    * Let a user-provided AugmentSparsityPattern subclass modify our
    * sparsity structure.
    */
@@ -192,8 +216,7 @@ public:
                                                    std::vector<dof_id_type> & n_nz,
                                                    std::vector<dof_id_type> & n_oz,
                                                    void * context),
-                                      void * context)
-  { func(sparsity_pattern, n_nz, n_oz, context); }
+                                      void * context);
 
   /**
    * Clear the "full" details of our sparsity structure, leaving only
@@ -213,6 +236,7 @@ private:
   const bool need_full_sparsity_pattern;
   const bool calculate_constrained;
   const ReducedDofMap * const reduced;
+  const unsigned int block_size;
 
   /**
    * If there are "spider" nodes in the mesh (i.e. a single node which
@@ -244,6 +268,18 @@ private:
                              std::vector<dof_id_type> & full_dofs,
                              std::vector<dof_id_type> & unretained_dofs);
 
+  /**
+   * Fills \p block_n_nz and \p block_n_oz from our complete rows.
+   */
+  void count_blocks();
+
+  /**
+   * Raises \p block_n_nz and \p block_n_oz to allow for whatever user
+   * code added to \p n_nz and \p n_oz, whose previous values are given.
+   */
+  void raise_block_counts(const std::vector<dof_id_type> & old_n_nz,
+                          const std::vector<dof_id_type> & old_n_oz);
+
   SparsityPattern::Graph sparsity_pattern;
 
   SparsityPattern::NonlocalGraph nonlocal_pattern;
@@ -251,6 +287,10 @@ private:
   std::vector<dof_id_type> n_nz;
 
   std::vector<dof_id_type> n_oz;
+
+  std::vector<dof_id_type> block_n_nz;
+
+  std::vector<dof_id_type> block_n_oz;
 };
 
 }

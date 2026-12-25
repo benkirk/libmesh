@@ -39,37 +39,29 @@
 #endif
 #include <fstream>
 
-#ifdef LIBMESH_ENABLE_BLOCKED_STORAGE
-
 namespace
 {
 using namespace libMesh;
 
-// historic libMesh n_nz & n_oz arrays are set up for PETSc's AIJ format.
-// however, when the blocksize is >1, we need to transform these into
-// their BAIJ counterparts.
-inline
-void transform_preallocation_arrays (const PetscInt blocksize,
-                                     const std::vector<numeric_index_type> & n_nz,
-                                     const std::vector<numeric_index_type> & n_oz,
-                                     std::vector<numeric_index_type>       & b_n_nz,
-                                     std::vector<numeric_index_type>       & b_n_oz)
+// Bounds the number of blocks in each block of rows, given only the
+// number of entries in each row.  Those entries might each be in a
+// different block, but there are only n_col_blocks blocks to be in.
+std::vector<numeric_index_type>
+max_block_counts (const numeric_index_type blocksize,
+                  const numeric_index_type n_col_blocks,
+                  const std::vector<numeric_index_type> & n_entries)
 {
-  libmesh_assert_equal_to (n_nz.size(), n_oz.size());
-  libmesh_assert_equal_to (n_nz.size()%blocksize, 0);
+  libmesh_assert_equal_to (n_entries.size()%blocksize, 0);
 
-  b_n_nz.clear(); /**/ b_n_nz.reserve(n_nz.size()/blocksize);
-  b_n_oz.clear(); /**/ b_n_oz.reserve(n_oz.size()/blocksize);
+  std::vector<numeric_index_type> n_blocks(n_entries.size()/blocksize, 0);
 
-  for (std::size_t nn=0, nnzs=n_nz.size(); nn<nnzs; nn += blocksize)
-    {
-      b_n_nz.push_back (n_nz[nn]/blocksize);
-      b_n_oz.push_back (n_oz[nn]/blocksize);
-    }
+  for (const auto i : index_range(n_entries))
+    n_blocks[i/blocksize] = std::min(n_blocks[i/blocksize] + n_entries[i],
+                                     n_col_blocks);
+
+  return n_blocks;
 }
 }
-
-#endif
 
 
 
@@ -221,40 +213,41 @@ void PetscMatrix<T>::init (const numeric_index_type m_in,
 
   PetscInt n_nz       = static_cast<PetscInt>(nnz);
   PetscInt n_oz       = static_cast<PetscInt>(noz);
-
-#ifdef LIBMESH_ENABLE_BLOCKED_STORAGE
   PetscInt blocksize  = static_cast<PetscInt>(blocksize_in);
 
+  // PETSc options can have changed the matrix type.  Each of PETSc's
+  // preallocation functions does nothing for a matrix of another type,
+  // so we can call all those which might apply.
   if (blocksize > 1)
     {
-      libmesh_assert_equal_to (n_nz     % blocksize, 0);
-      libmesh_assert_equal_to (n_oz     % blocksize, 0);
+      // Every entry in a block of rows might be in a different block
+      const PetscInt b_n_nz = static_cast<PetscInt>
+        (std::min(nnz*blocksize_in, n_l/blocksize_in));
+      const PetscInt b_n_oz = static_cast<PetscInt>
+        (std::min(noz*blocksize_in, (n_in-n_l)/blocksize_in));
 
-      LibmeshPetscCall(MatSeqBAIJSetPreallocation(this->_mat, blocksize, n_nz/blocksize, NULL));
+      LibmeshPetscCall(MatSeqBAIJSetPreallocation(this->_mat, blocksize, b_n_nz, NULL));
       LibmeshPetscCall(MatMPIBAIJSetPreallocation(this->_mat, blocksize,
-                                                  n_nz/blocksize, NULL,
-                                                  n_oz/blocksize, NULL));
+                                                  b_n_nz, NULL,
+                                                  b_n_oz, NULL));
     }
-  else
-#endif
-    {
-      switch (this->_mat_type) {
-        case AIJ:
-          LibmeshPetscCall(MatSeqAIJSetPreallocation(this->_mat, n_nz, NULL));
-          LibmeshPetscCall(MatMPIAIJSetPreallocation(this->_mat, n_nz, NULL, n_oz, NULL));
-          break;
 
-        case HYPRE:
+  switch (this->_mat_type) {
+    case AIJ:
+      LibmeshPetscCall(MatSeqAIJSetPreallocation(this->_mat, n_nz, NULL));
+      LibmeshPetscCall(MatMPIAIJSetPreallocation(this->_mat, n_nz, NULL, n_oz, NULL));
+      break;
+
+    case HYPRE:
 #if !PETSC_VERSION_LESS_THAN(3,9,4) && LIBMESH_HAVE_PETSC_HYPRE
-          LibmeshPetscCall(MatHYPRESetPreallocation(this->_mat, n_nz, NULL, n_oz, NULL));
+      LibmeshPetscCall(MatHYPRESetPreallocation(this->_mat, n_nz, NULL, n_oz, NULL));
 #else
-          libmesh_error_msg("PETSc 3.9.4 or higher with hypre is required for MatHypre");
+      libmesh_error_msg("PETSc 3.9.4 or higher with hypre is required for MatHypre");
 #endif
-          break;
+      break;
 
-        default: libmesh_error_msg("Unsupported petsc matrix type");
-      }
-    }
+    default: libmesh_error_msg("Unsupported petsc matrix type");
+  }
 
   this->finish_initialization();
 }
@@ -263,69 +256,53 @@ template <typename T>
 void PetscMatrix<T>::preallocate(const numeric_index_type libmesh_dbg_var(m_l),
                                  const std::vector<numeric_index_type> & n_nz,
                                  const std::vector<numeric_index_type> & n_oz,
+                                 const std::vector<numeric_index_type> & block_n_nz,
+                                 const std::vector<numeric_index_type> & block_n_oz,
                                  const numeric_index_type blocksize_in)
 {
   // Make sure the sparsity pattern isn't empty unless the matrix is 0x0
   libmesh_assert_equal_to (n_nz.size(), m_l);
   libmesh_assert_equal_to (n_oz.size(), m_l);
-  // Avoid unused warnings when not configured with block storage
-  libmesh_ignore(blocksize_in);
 
-#ifdef LIBMESH_ENABLE_BLOCKED_STORAGE
-  PetscInt blocksize  = static_cast<PetscInt>(blocksize_in);
+  auto data = [](const std::vector<numeric_index_type> & counts)
+    { return numeric_petsc_cast(counts.empty() ? nullptr : counts.data()); };
 
-  if (blocksize > 1)
+  // PETSc options can have changed the matrix type.  Each of PETSc's
+  // preallocation functions does nothing for a matrix of another type,
+  // so we can call all those which might apply.
+  if (const PetscInt blocksize = static_cast<PetscInt>(blocksize_in);
+      blocksize > 1)
     {
-      // transform the per-entry n_nz and n_oz arrays into their block counterparts.
-      std::vector<numeric_index_type> b_n_nz, b_n_oz;
+      libmesh_assert_equal_to (block_n_nz.size()*blocksize_in, m_l);
+      libmesh_assert_equal_to (block_n_oz.size()*blocksize_in, m_l);
 
-      transform_preallocation_arrays (blocksize,
-                                      n_nz, n_oz,
-                                      b_n_nz, b_n_oz);
-
-      LibmeshPetscCall(MatSeqBAIJSetPreallocation (this->_mat,
-                                                   blocksize,
-                                                   0,
-                                                   numeric_petsc_cast(b_n_nz.empty() ? nullptr : b_n_nz.data())));
-
-      LibmeshPetscCall(MatMPIBAIJSetPreallocation (this->_mat,
-                                                   blocksize,
-                                                   0,
-                                                   numeric_petsc_cast(b_n_nz.empty() ? nullptr : b_n_nz.data()),
-                                                   0,
-                                                   numeric_petsc_cast(b_n_oz.empty() ? nullptr : b_n_oz.data())));
+      LibmeshPetscCall(MatSeqBAIJSetPreallocation (this->_mat, blocksize,
+                                                   0, data(block_n_nz)));
+      LibmeshPetscCall(MatMPIBAIJSetPreallocation (this->_mat, blocksize,
+                                                   0, data(block_n_nz),
+                                                   0, data(block_n_oz)));
     }
-  else
-#endif
-    {
-      switch (this->_mat_type) {
-        case AIJ:
-          LibmeshPetscCall(MatSeqAIJSetPreallocation (this->_mat,
-                                                      0,
-                                                      numeric_petsc_cast(n_nz.empty() ? nullptr : n_nz.data())));
-          LibmeshPetscCall(MatMPIAIJSetPreallocation (this->_mat,
-                                                      0,
-                                                      numeric_petsc_cast(n_nz.empty() ? nullptr : n_nz.data()),
-                                                      0,
-                                                      numeric_petsc_cast(n_oz.empty() ? nullptr : n_oz.data())));
-          break;
 
-        case HYPRE:
+  switch (this->_mat_type) {
+    case AIJ:
+      LibmeshPetscCall(MatSeqAIJSetPreallocation (this->_mat, 0, data(n_nz)));
+      LibmeshPetscCall(MatMPIAIJSetPreallocation (this->_mat,
+                                                  0, data(n_nz),
+                                                  0, data(n_oz)));
+      break;
+
+    case HYPRE:
 #if !PETSC_VERSION_LESS_THAN(3,9,4) && LIBMESH_HAVE_PETSC_HYPRE
-          LibmeshPetscCall(MatHYPRESetPreallocation (this->_mat,
-                                                     0,
-                                                     numeric_petsc_cast(n_nz.empty() ? nullptr : n_nz.data()),
-                                                     0,
-                                                     numeric_petsc_cast(n_oz.empty() ? nullptr : n_oz.data())));
+      LibmeshPetscCall(MatHYPRESetPreallocation (this->_mat,
+                                                 0, data(n_nz),
+                                                 0, data(n_oz)));
 #else
-          libmesh_error_msg("PETSc 3.9.4 or higher with hypre is required for MatHypre");
+      libmesh_error_msg("PETSc 3.9.4 or higher with hypre is required for MatHypre");
 #endif
-          break;
+      break;
 
-        default: libmesh_error_msg("Unsupported petsc matrix type");
-      }
-
-    }
+    default: libmesh_error_msg("Unsupported petsc matrix type");
+  }
 }
 
 template <typename T>
@@ -347,7 +324,10 @@ void PetscMatrix<T>::init (const numeric_index_type m_in,
                            const numeric_index_type blocksize_in)
 {
   this->init_without_preallocation(m_in, n_in, m_l, n_l, blocksize_in);
-  this->preallocate(m_l, n_nz, n_oz, blocksize_in);
+  this->preallocate(m_l, n_nz, n_oz,
+                    max_block_counts(blocksize_in, n_l/blocksize_in, n_nz),
+                    max_block_counts(blocksize_in, (n_in-n_l)/blocksize_in, n_oz),
+                    blocksize_in);
 
   this->finish_initialization();
 }
@@ -371,7 +351,17 @@ void PetscMatrix<T>::init (const ParallelType libmesh_dbg_var(type))
       const std::vector<numeric_index_type> & n_nz = this->_sp->get_n_nz();
       const std::vector<numeric_index_type> & n_oz = this->_sp->get_n_oz();
 
-      this->preallocate(m_l, n_nz, n_oz, blocksize);
+      // A sparsity pattern someone else built might not count blocks
+      if (this->_sp->get_block_size() == blocksize)
+        this->preallocate(m_l, n_nz, n_oz,
+                          this->_sp->get_block_n_nz(),
+                          this->_sp->get_block_n_oz(),
+                          blocksize);
+      else
+        this->preallocate(m_l, n_nz, n_oz,
+                          max_block_counts(blocksize, m_l/blocksize, n_nz),
+                          max_block_counts(blocksize, (m_in-m_l)/blocksize, n_oz),
+                          blocksize);
     }
 
   this->finish_initialization();
