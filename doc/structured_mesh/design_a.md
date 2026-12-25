@@ -55,13 +55,17 @@ algorithms ask the spacing, never an array.
   `locate` is a bisection.
 
 The interface is open to other analytic spacings, such as geometric growth.
-One spacing object may serve several directions.
+
+A block shares its spacings: one object may serve several directions, as
+when a single array clusters toward the origin in each. The array and
+anything derived from it are then held once, and `StructuredBlock` reports
+the sharing through `same_spacing(d1, d2)`.
 
 | Directions tabulated | Cell geometry | Stored |
 |---|---|---|
 | none | all cells congruent: one size, one Jacobian per block | nothing |
 | some | varies only along the tabulated directions | those arrays |
-| all | varies along every direction | three arrays |
+| all | varies along every direction | one array per distinct spacing |
 
 - `StructuredBlock::spacing(d)` returns the spacing of direction `d`, and
   `cells_are_congruent()` is true when every direction is uniform. Uniform
@@ -241,7 +245,8 @@ CppUnit tests in `tests/mesh/`, run on 1, 2, 4 and 7 processors.
 - Spacing: with none, one and all directions tabulated, node coordinates
   equal the tensor product of the spacings; a `TabulatedSpacing` holding
   evenly spaced points agrees with the `UniformSpacing` in `coordinate`,
-  `width` and `locate`; `cells_are_congruent()` holds only with none.
+  `width` and `locate`; `cells_are_congruent()` holds only with none; one
+  array given for every direction is held once.
 - (i,j,k), id and pointer round trips, before and after block refinement,
   element refinement and redistribution.
 - Neighbors by formula equal those from `UnstructuredMesh::find_neighbors`.
