@@ -37,8 +37,43 @@ works with all of them at once.
 The node numbering generalizes the private helper
 `MeshTools::Generation::Private::idx()` (`src/mesh/mesh_generation.C:82`).
 
-Geometry is **tensor product** (three 1-D coordinate arrays) or
+Geometry is **tensor product** (one spacing per direction) or
 **curvilinear** (stored coordinates per node).
+
+### Tensor-product spacing
+
+`Spacing` is an abstract 1-D distribution of cells along one direction:
+`n_cells()`, `coordinate(i)`, `width(i)`, `locate(x)` (the cell containing
+`x`) and `is_uniform()`. A tensor-product block holds one per direction, and
+algorithms ask the spacing, never an array.
+
+- `UniformSpacing`: a minimum, a maximum and a cell count. It stores no
+  array; `coordinate(i)` is the formula of `build_cube`
+  (`src/mesh/mesh_generation.C:572`), `width` is one number and `locate` is
+  one division.
+- `TabulatedSpacing`: a strictly increasing coordinate array, for clustering.
+  `locate` is a bisection.
+
+The interface is open to other analytic spacings, such as geometric growth.
+
+A block shares its spacings: one object may serve several directions, as
+when a single array clusters toward the origin in each. The array and
+anything derived from it are then held once, and `StructuredBlock` reports
+the sharing through `same_spacing(d1, d2)`.
+
+| Directions tabulated | Cell geometry | Stored |
+|---|---|---|
+| none | all cells congruent: one size, one Jacobian per block | nothing |
+| some | varies only along the tabulated directions | those arrays |
+| all | varies along every direction | one array per distinct spacing |
+
+- `StructuredBlock::spacing(d)` returns the spacing of direction `d`, and
+  `cells_are_congruent()` is true when every direction is uniform. Uniform
+  here describes spacing; `block_is_uniform(b)` below describes refinement.
+- Mid-edge, mid-face and center nodes of the quadratic types sit at cell
+  midpoints in each direction.
+- Block refinement asks each spacing for its refinement: uniform stays
+  uniform, and a tabulated spacing gains its cell midpoints.
 
 ## Layer 2: faces and patches
 
@@ -175,9 +210,12 @@ through the usual flags. Such a block reports `block_is_uniform(b) == false`:
   banded and predictable by formula on uniform blocks.
 - **Distributed construction.** Each processor builds only its own boxes.
 - **Assembly.** Driven by profiling. The first candidate is an O(1)
-  `has_affine_map()`, `volume()` and `hmin()` for tensor-product cells;
-  `Hex8::has_affine_map` compares points on every call
-  (`src/geom/cell_hex8.C:95`).
+  `has_affine_map()`, `volume()` and `hmin()` for tensor-product cells, from
+  the widths of the three spacings; `Hex8::has_affine_map` compares points
+  on every call (`src/geom/cell_hex8.C:95`). Where `cells_are_congruent()`
+  holds, the three are constants of the block.
+- **Point location.** A point in a tensor-product block is found with one
+  `Spacing::locate` per direction.
 
 ## Grid I/O
 
@@ -204,6 +242,11 @@ trees and unstructured regions.
 CppUnit tests in `tests/mesh/`, run on 1, 2, 4 and 7 processors.
 
 - `CartesianMesh` equals `build_cube`: coordinates, neighbors, boundary ids.
+- Spacing: with none, one and all directions tabulated, node coordinates
+  equal the tensor product of the spacings; a `TabulatedSpacing` holding
+  evenly spaced points agrees with the `UniformSpacing` in `coordinate`,
+  `width` and `locate`; `cells_are_congruent()` holds only with none; one
+  array given for every direction is held once.
 - (i,j,k), id and pointer round trips, before and after block refinement,
   element refinement and redistribution.
 - Neighbors by formula equal those from `UnstructuredMesh::find_neighbors`.

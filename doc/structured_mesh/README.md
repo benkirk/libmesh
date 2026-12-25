@@ -5,8 +5,9 @@ first; each topic lives in exactly one of the documents below.
 
 ## Goals
 
-- `CartesianMesh`: a tensor product of 1-D coordinate arrays, so spacing may
-  be nonuniform.
+- `CartesianMesh`: a tensor product of one abstract 1-D spacing per
+  direction. Each is uniform, held as a formula, or tabulated, held as a
+  coordinate array, so a mesh pays only for the directions it clusters.
 - `BlockStructuredMesh`: multiple curvilinear blocks in the plot3d convention.
   Block faces need not match 1:1; different (block,i,j,k) on an interface are
   the same `Node`.
@@ -36,6 +37,7 @@ first; each topic lives in exactly one of the documents below.
 | block | one structured (i,j,k) index space with its geometry |
 | nested block | the block produced by block-refining a parent block |
 | active block | a block with no nested block; its cells are the active mesh |
+| spacing | the 1-D distribution of cells along one direction of a tensor-product block |
 | face patch | an (i,j) subset of a block face: abutting, physical or overset |
 | handle | a value naming an element or node: mesh plus id (B) |
 | cursor | an object yielding a temporary real `Elem` for a handle (B) |

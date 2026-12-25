@@ -34,7 +34,9 @@ Consequences:
 
 ## Donor search
 
-- Donor in a tensor-product block: bisection on the three coordinate arrays.
+- Donor in a tensor-product block: one `Spacing::locate` per direction, a
+  division where the spacing is uniform and a bisection where it is
+  tabulated.
 - Otherwise: the mesh point locator, then `FEMap::inverse_map`
   (`include/fe/fe_map.h:189`) for the reference coordinates.
 - The receptor's own block tree is excluded. When several regions contain
