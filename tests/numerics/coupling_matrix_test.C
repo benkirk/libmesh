@@ -1,7 +1,10 @@
 // libmesh includes
 #include <libmesh/coupling_matrix.h>
+#include <libmesh/int_range.h>
 
 #include "libmesh_cppunit.h"
+
+#include <vector>
 
 
 using namespace libMesh;
@@ -18,6 +21,8 @@ public:
   CPPUNIT_TEST(testSimpleAPI);
 
   CPPUNIT_TEST(testIteratorAPI);
+
+  CPPUNIT_TEST(testMerge);
 
   CPPUNIT_TEST_SUITE_END();
 
@@ -175,6 +180,53 @@ private:
 
         CPPUNIT_ASSERT(ccr_it == ccr.end());
       }
+  }
+
+  // Merge every pair of 3x3 matrices, numbered so that bit 3*i+j of a
+  // matrix's number is its (i,j) entry
+  void testMerge()
+  {
+    LOG_UNIT_TEST;
+
+    constexpr unsigned int n = 3, n_matrices = 1 << (n*n);
+
+    std::vector<CouplingMatrix> matrices(n_matrices, CouplingMatrix(n));
+    for (const auto m : make_range(n_matrices))
+      for (const auto loc : make_range(n*n))
+        if (m & (1 << loc))
+          matrices[m](loc/n, loc%n) = true;
+
+    for (const auto a : make_range(n_matrices))
+      for (const auto b : make_range(n_matrices))
+        {
+          CouplingMatrix merged = matrices[a];
+          merged &= matrices[b];
+
+          // Read it back both ways: by entry and by row
+          const CouplingMatrix & const_merged = merged;
+          unsigned int entries = 0, row_entries = 0;
+          for (const auto i : make_range(n))
+            {
+              for (const auto j : make_range(n))
+                if (const_merged(i,j))
+                  entries |= 1 << (i*n+j);
+              const ConstCouplingRow row(i, merged);
+              for (const auto j : row)
+                row_entries |= 1 << (i*n+j);
+            }
+
+          CPPUNIT_ASSERT_EQUAL(a | b, entries);
+          CPPUNIT_ASSERT_EQUAL(a | b, row_entries);
+        }
+
+    // Merging a matrix with itself changes nothing
+    CouplingMatrix diagonal(n);
+    for (const auto i : make_range(n))
+      diagonal(i,i) = true;
+    diagonal &= diagonal;
+    for (const auto i : make_range(n))
+      for (const auto j : make_range(n))
+        CPPUNIT_ASSERT_EQUAL(i == j, bool(diagonal(i,j)));
   }
 
 
