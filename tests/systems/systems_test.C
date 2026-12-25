@@ -14,7 +14,12 @@
 #include "libmesh/string_to_enum.h"
 #include <libmesh/cell_tet4.h>
 #include <libmesh/zero_function.h>
+#include <libmesh/condensed_eigen_system.h>
+#include <libmesh/eigen_solver.h>
+#include <libmesh/enum_eigen_solver_type.h>
+#include <libmesh/enum_subset_solve_mode.h>
 #include <libmesh/linear_implicit_system.h>
+#include <libmesh/system_subset.h>
 #include <libmesh/transient_system.h>
 #include <libmesh/quadrature_gauss.h>
 #include <libmesh/node_elem.h>
@@ -493,6 +498,10 @@ public:
 #ifdef LIBMESH_HAVE_PETSC
   CPPUNIT_TEST( testMatrixAllocation );
   CPPUNIT_TEST( testMatrixAllocationConstrained );
+  CPPUNIT_TEST( testRestrictedSolveStorage );
+#if defined(LIBMESH_HAVE_SLEPC) && defined(LIBMESH_ENABLE_DIRICHLET)
+  CPPUNIT_TEST( testCondensedEigenStorage );
+#endif
 #endif
 #endif // LIBMESH_DIM > 2
 #ifdef LIBMESH_HAVE_SOLVER
@@ -2066,6 +2075,162 @@ public:
 
 
 #ifdef LIBMESH_HAVE_PETSC
+  // Initializes \p es with the PETSc matrix type of matrices with the
+  // options prefix "storage_test_" set to \p type
+  void initWithMatType(EquationSystems & es, const std::string & type)
+  {
+    LibmeshPetscCall2(es.comm(), PetscOptionsSetValue
+                      (LIBMESH_PETSC_NULLPTR, "-storage_test_mat_type", type.c_str()));
+    es.init();
+    LibmeshPetscCall2(es.comm(), PetscOptionsClearValue
+                      (LIBMESH_PETSC_NULLPTR, "-storage_test_mat_type"));
+  }
+
+  bool isBlocked(SparseMatrix<Number> & matrix)
+  {
+    return PetscMatrixBase<Number>::is_blocked
+      (cast_ref<PetscMatrixBase<Number> &>(matrix).mat(), matrix.comm());
+  }
+
+  // Assembles every entry which \p coupling allows
+  void assembleCoupled(const System & sys,
+                       SparseMatrix<Number> & matrix,
+                       const CouplingMatrix * coupling = nullptr)
+  {
+    const DofMap & dof_map = sys.get_dof_map();
+    std::vector<dof_id_type> dofs_i, dofs_j;
+
+    for (const auto & elem : sys.get_mesh().active_local_element_ptr_range())
+      for (const auto i : make_range(sys.n_vars()))
+        for (const auto j : make_range(sys.n_vars()))
+          if (!coupling || (*coupling)(i,j))
+            {
+              dof_map.dof_indices(elem, dofs_i, i);
+              dof_map.dof_indices(elem, dofs_j, j);
+              DenseMatrix<Number> K(dofs_i.size(), dofs_j.size());
+              for (const auto a : index_range(dofs_i))
+                for (const auto b : index_range(dofs_j))
+                  K(a,b) = (i == j && a == b) ? 50. * (i + 1) : 1.;
+              dof_map.constrain_element_matrix(K, dofs_i, dofs_j, false);
+              matrix.add_matrix(K, dofs_i, dofs_j);
+            }
+
+    // PETSc throws an error if we need an entry it did not allocate
+    matrix.close();
+  }
+
+  // A given set of dofs
+  class DofSubset : public SystemSubset
+  {
+  public:
+    DofSubset(const System & sys, std::vector<unsigned int> dofs) :
+      SystemSubset(sys), _dofs(std::move(dofs)) {}
+    virtual const std::vector<unsigned int> & dof_ids () const override { return _dofs; }
+  private:
+    std::vector<unsigned int> _dofs;
+  };
+
+  // Solves for some of the dofs, with matrices of both types.  Those are
+  // the dofs whose number modulo \p stride is less than \p keep.
+  void checkRestrictedSolve(const unsigned int stride, const unsigned int keep)
+  {
+    std::vector<Number> solutions[2];
+
+    for (const bool blocked : {false, true})
+      {
+        Mesh mesh(*TestCommWorld);
+        MeshTools::Generation::build_cube (mesh, 3, 3, 3, 0., 1., 0., 1., 0., 1., HEX8);
+
+        EquationSystems es(mesh);
+        es.parameters.set<Real>("linear solver tolerance") = TOLERANCE*TOLERANCE;
+        LinearImplicitSystem & sys = es.add_system<LinearImplicitSystem> ("StorageTest");
+        sys.add_variables({"u", "v", "w"}, FIRST);
+        sys.set_options_prefix("storage_test_");
+        initWithMatType(es, blocked ? "baij" : "aij");
+        CPPUNIT_ASSERT_EQUAL(blocked, isBlocked(*sys.matrix));
+
+        assembleCoupled(sys, *sys.matrix);
+        std::vector<unsigned int> dofs;
+        for (const auto i : make_range(sys.rhs->first_local_index(), sys.rhs->last_local_index()))
+          {
+            sys.rhs->set(i, 1. + i);
+            if (i % stride < keep)
+              dofs.push_back(cast_int<unsigned int>(i));
+          }
+        sys.rhs->close();
+
+        DofSubset subset(sys, dofs);
+        sys.assemble_before_solve = false;
+        sys.restrict_solve_to(&subset, SUBSET_COPY_RHS);
+        sys.solve();
+        sys.solution->localize(solutions[blocked]);
+      }
+
+    CPPUNIT_ASSERT_EQUAL(solutions[0].size(), solutions[1].size());
+    for (const auto i : index_range(solutions[0]))
+      LIBMESH_ASSERT_NUMBERS_EQUAL(solutions[0][i], solutions[1][i], TOLERANCE);
+  }
+
+  void testRestrictedSolveStorage()
+  {
+    LOG_UNIT_TEST;
+
+    if (default_solver_package() != PETSC_SOLVERS)
+      return;
+
+    // Two of the three variables, and then all of them on half the nodes
+    checkRestrictedSolve(3, 2);
+    checkRestrictedSolve(6, 3);
+  }
+
+#if defined(LIBMESH_HAVE_SLEPC) && defined(LIBMESH_ENABLE_DIRICHLET)
+  // Boundary conditions on some variables leave parts of blocks
+  void testCondensedEigenStorage()
+  {
+    LOG_UNIT_TEST;
+
+    if (default_solver_package() != PETSC_SOLVERS)
+      return;
+
+    Real eigenvalues[2];
+
+    for (const bool blocked : {false, true})
+      {
+        Mesh mesh(*TestCommWorld);
+        MeshTools::Generation::build_cube (mesh, 3, 3, 3, 0., 1., 0., 1., 0., 1., HEX8);
+
+        EquationSystems es(mesh);
+        es.parameters.set<unsigned int>("eigenpairs") = 1;
+        es.parameters.set<unsigned int>("basis vectors") = 20;
+        es.parameters.set<Real>("linear solver tolerance") = TOLERANCE*TOLERANCE;
+        es.parameters.set<unsigned int>("linear solver maximum iterations") = 1000;
+
+        CondensedEigenSystem & sys = es.add_system<CondensedEigenSystem> ("StorageTest");
+        sys.add_variables({"u", "v", "w"}, FIRST);
+        sys.set_options_prefix("storage_test_");
+        sys.set_eigenproblem_type(HEP);
+        sys.get_eigen_solver().set_position_of_spectrum(LARGEST_MAGNITUDE);
+
+        ZeroFunction<Number> zero;
+        sys.get_dof_map().add_dirichlet_boundary(DirichletBoundary({0, 1, 2}, {0, 2}, zero));
+        initWithMatType(es, blocked ? "baij" : "aij");
+        CPPUNIT_ASSERT_EQUAL(blocked, isBlocked(sys.get_matrix_A()));
+
+        assembleCoupled(sys, sys.get_matrix_A());
+        sys.assemble_before_solve = false;
+        sys.initialize_condensed_dofs();
+        sys.solve();
+
+        CPPUNIT_ASSERT_EQUAL(sys.n_dofs() - sys.n_constrained_dofs(),
+                             sys.get_condensed_matrix_A().m());
+        CPPUNIT_ASSERT(sys.get_n_converged() > 0);
+        eigenvalues[blocked] = sys.get_eigenpair(0).first;
+      }
+
+    LIBMESH_ASSERT_FP_EQUAL(eigenvalues[0], eigenvalues[1], eigenvalues[0]*TOLERANCE);
+  }
+#endif
+
   // Assembles every entry which \p coupling allows, in a matrix of each
   // PETSc type we can preallocate, and checks what PETSc had allocated.
   void checkMatrixAllocation(CouplingMatrix * coupling,
@@ -2103,40 +2268,22 @@ public:
           }
 #endif
 
-        sys.set_options_prefix("allocation_test_");
+        sys.set_options_prefix("storage_test_");
         SparseMatrix<Number> & matrix = sys.add_matrix("allocation_matrix");
-        LibmeshPetscCall2(mesh.comm(), PetscOptionsSetValue
-                          (LIBMESH_PETSC_NULLPTR, "-allocation_test_mat_type", type.c_str()));
-        es.init();
-        LibmeshPetscCall2(mesh.comm(), PetscOptionsClearValue
-                          (LIBMESH_PETSC_NULLPTR, "-allocation_test_mat_type"));
+        initWithMatType(es, type);
+        CPPUNIT_ASSERT_EQUAL(type == "baij", isBlocked(matrix));
 
-        Mat mat = cast_ref<PetscMatrixBase<Number> &>(matrix).mat();
-        PetscBool is_baij;
-        LibmeshPetscCall2(mesh.comm(), PetscObjectTypeCompareAny
-                          ((PetscObject)mat, &is_baij, MATSEQBAIJ, MATMPIBAIJ, ""));
-        CPPUNIT_ASSERT_EQUAL(type == "baij", is_baij == PETSC_TRUE);
+        assembleCoupled(sys, matrix, coupling);
 
-        std::vector<dof_id_type> dofs_i, dofs_j;
-        for (const auto & elem : mesh.active_local_element_ptr_range())
-          for (const auto i : make_range(sys.n_vars()))
-            for (const auto j : make_range(sys.n_vars()))
-              if (!coupling || std::as_const(*coupling)(i,j))
-                {
-                  dof_map.dof_indices(elem, dofs_i, i);
-                  dof_map.dof_indices(elem, dofs_j, j);
-                  DenseMatrix<Number> K(dofs_i.size(), dofs_j.size());
-                  for (const auto a : index_range(dofs_i))
-                    for (const auto b : index_range(dofs_j))
-                      K(a,b) = 1. + a + b;
-                  dof_map.constrain_element_matrix(K, dofs_i, dofs_j, false);
-                  matrix.add_matrix(K, dofs_i, dofs_j);
-                }
-
-        // PETSc throws an error if we need an entry it did not allocate
+        // Again, after PETSc has dropped the entries of an empty matrix
+        matrix.zero();
+        matrix.restore_original_nonzero_pattern();
         matrix.close();
+        matrix.restore_original_nonzero_pattern();
+        assembleCoupled(sys, matrix, coupling);
 
         // Constraints can leave entries we allow for but do not use
+        Mat mat = cast_ref<PetscMatrixBase<Number> &>(matrix).mat();
         MatInfo info;
         LibmeshPetscCall2(mesh.comm(), MatGetInfo(mat, MAT_GLOBAL_SUM, &info));
         CPPUNIT_ASSERT_EQUAL(0., double(info.mallocs));
