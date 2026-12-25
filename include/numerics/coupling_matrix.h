@@ -96,6 +96,10 @@ public:
    */
   bool empty() const;
 
+  /**
+   * Adds the couplings in \p other, a matrix of the same size, to
+   * those in this matrix.  An entry is then 1 if it was 1 in either.
+   */
   CouplingMatrix & operator&= (const CouplingMatrix & other);
 
 private:
