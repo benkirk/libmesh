@@ -98,7 +98,9 @@ DofMap::build_sparsity (const MeshBase & mesh,
      implicit_neighbor_dofs,
      _need_full_sparsity_pattern,
      calculate_constrained,
-     reduced);
+     reduced,
+     // A reduced space need not keep every dof of a block
+     reduced ? 1 : this->block_size());
 
 #ifdef LIBMESH_ENABLE_PERIODIC
   // Coupling functors may read the mesh's periodic boundary sets, and
@@ -2029,6 +2031,39 @@ void DofMap::clear_sparsity()
 
 
 
+void DofMap::prefer_blocked_matrix_storage(const bool preference)
+{
+  for (const auto & mat : _matrices)
+    libmesh_error_msg_if(mat->initialized(),
+                         "prefer_blocked_matrix_storage() should be called before matrices are initialized");
+
+  _prefer_blocked_matrix_storage = preference;
+}
+
+
+
+bool DofMap::use_blocked_matrix_storage() const
+{
+  return this->has_blocked_representation() &&
+    _prefer_blocked_matrix_storage.value_or(DofMap::default_blocked_matrix_storage());
+}
+
+
+
+bool DofMap::default_blocked_matrix_storage()
+{
+  if (libMesh::on_command_line("--blocked-matrix-storage"))
+    return libMesh::command_line_next("--blocked-matrix-storage", 1);
+
+#ifdef LIBMESH_ENABLE_BLOCKED_STORAGE
+  return true;
+#else
+  return false;
+#endif
+}
+
+
+
 void DofMap::remove_default_ghosting()
 {
   this->remove_coupling_functor(this->default_coupling());
@@ -2958,6 +2993,11 @@ void DofMap::old_dof_indices (const Elem * const elem,
 
 void DofMap::find_connected_dofs (std::vector<dof_id_type> & elem_dofs) const
 {
+  // Usually there is nothing to add
+  if (std::none_of(elem_dofs.begin(), elem_dofs.end(),
+                   [this](const dof_id_type dof) { return this->is_constrained_dof(dof); }))
+    return;
+
   typedef std::set<dof_id_type> RCSet;
 
   // First insert the DOFS we already depend on into the set.

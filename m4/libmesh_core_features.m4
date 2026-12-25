@@ -111,18 +111,19 @@ AC_SUBST(enablefwdenums)
 
 
 # --------------------------------------------------------------
-# blocked matrix/vector storage - disabled by default.
+# blocked matrix storage by default - disabled by default.
+#   This only sets the default for --blocked-matrix-storage at run time.
 #   See http://sourceforge.net/mailarchive/forum.php?thread_name=B4613A7D-0033-43C7-A9DF-5A801217A097%40nasa.gov&forum_name=libmesh-devel
 # --------------------------------------------------------------
 AC_ARG_ENABLE(blocked-storage,
-              [AS_HELP_STRING([--enable-blocked-storage],[Support for blocked matrix/vector storage])],
+              [AS_HELP_STRING([--enable-blocked-storage],[Use blocked matrix storage by default])],
               enableblockedstorage=$enableval,
               enableblockedstorage=no)
 
 AS_IF([test "$enableblockedstorage" != no],
       [
         AC_MSG_RESULT([<<< Configuring library to use blocked storage data structures >>>])
-        AC_DEFINE(ENABLE_BLOCKED_STORAGE, 1, [Flag indicating if the library should use blocked matrix/vector storage])
+        AC_DEFINE(ENABLE_BLOCKED_STORAGE, 1, [Flag indicating if the library should use blocked matrix storage by default])
       ])
 # --------------------------------------------------------------
 

@@ -25,6 +25,7 @@
 #include "libmesh/petsc_matrix_base.h"
 #include "libmesh/petsc_matrix_shell_matrix.h"
 #include "libmesh/petsc_matrix.h"
+#include "libmesh/parallel.h"
 
 namespace libMesh
 {
@@ -99,6 +100,8 @@ void PetscMatrixBase<T>::swap(PetscMatrixBase<T> & m_in)
 {
   std::swap(_mat, m_in._mat);
   std::swap(_destroy_mat_on_exit, m_in._destroy_mat_on_exit);
+  _block_n_nz.swap(m_in._block_n_nz);
+  _block_n_oz.swap(m_in._block_n_oz);
 }
 
 template <typename T>
@@ -124,6 +127,61 @@ PetscMatrixBase<T> * PetscMatrixBase<T>::get_context(Mat mat, const TIMPI::Commu
   LibmeshPetscCall2(comm, PetscContainerGetPointer(container, &ctx));
   libmesh_assert(ctx);
   return static_cast<PetscMatrixBase<T> *>(ctx);
+}
+
+template <typename T>
+bool PetscMatrixBase<T>::is_blocked(Mat mat, const Parallel::Communicator & comm)
+{
+  PetscBool is_baij;
+  LibmeshPetscCall2(comm, PetscObjectTypeCompareAny((PetscObject)mat, &is_baij,
+                                                    MATSEQBAIJ, MATMPIBAIJ, ""));
+  return is_baij == PETSC_TRUE;
+}
+
+template <typename T>
+void PetscMatrixBase<T>::create_petsc_submatrix(Mat mat,
+                                                IS isrow,
+                                                IS iscol,
+                                                MatReuse reuse,
+                                                Mat * submat,
+                                                const Parallel::Communicator & comm)
+{
+  WrappedPetsc<Mat> aij;
+
+  if (is_blocked(mat, comm))
+    {
+      PetscInt blocksize;
+      LibmeshPetscCall2(comm, MatGetBlockSize(mat, &blocksize));
+
+      auto whole_blocks = [&comm, blocksize](IS is)
+        {
+          PetscInt n;
+          const PetscInt * idx;
+          LibmeshPetscCall2(comm, ISGetLocalSize(is, &n));
+          LibmeshPetscCall2(comm, ISGetIndices(is, &idx));
+
+          bool whole = (n % blocksize == 0);
+          for (PetscInt i = 0; whole && i < n; ++i)
+            whole = (i % blocksize) ? (idx[i] == idx[i-1] + 1) :
+              (idx[i] % blocksize == 0 && (i == 0 || idx[i] > idx[i-1]));
+
+          LibmeshPetscCall2(comm, ISRestoreIndices(is, &idx));
+          return whole;
+        };
+
+      bool whole = whole_blocks(isrow) && whole_blocks(iscol);
+
+      // Everyone who shares the matrix has to make the same choice
+      MPI_Comm mat_comm;
+      LibmeshPetscCall2(comm, PetscObjectGetComm((PetscObject)mat, &mat_comm));
+      Parallel::Communicator(mat_comm).min(whole);
+
+      if (!whole)
+        LibmeshPetscCall2(comm, MatConvert(mat, MATAIJ, MAT_INITIAL_MATRIX, aij.get()));
+    }
+
+  LibmeshPetscCall2(comm, LibMeshCreateSubMatrix(*aij ? *aij : mat,
+                                                 isrow, iscol, reuse, submat));
 }
 
 template <typename T>

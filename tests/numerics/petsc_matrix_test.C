@@ -2,9 +2,13 @@
 
 #ifdef LIBMESH_HAVE_PETSC
 
+#include <libmesh/dof_map.h>
 #include <libmesh/petsc_matrix.h>
 
 #include "sparse_matrix_test.h"
+
+#include <set>
+#include <string>
 
 using namespace libMesh;
 
@@ -36,6 +40,11 @@ public:
 #endif
   CPPUNIT_TEST(testPetscBlockedInit);
   CPPUNIT_TEST(testPetscBlockedInitArrays);
+  CPPUNIT_TEST(testPetscBlockedSubmatrix);
+  CPPUNIT_TEST(testPetscBlockedRestore);
+  CPPUNIT_TEST(testPetscBlockedRestoreUnclosed);
+  CPPUNIT_TEST(testPetscBlockedRestoreUnclosedOnOneRank);
+  CPPUNIT_TEST(testPetscBlockedRestoreAssigned);
   // CPPUNIT_TEST(testPetscHDF5Read);
   // CPPUNIT_TEST(testPetscHDF5Write);
 
@@ -155,9 +164,209 @@ public:
   }
 #endif
 
+  void testPetscBlockedSubmatrix()
+  {
+    const auto rank = my_comm->rank();
+
+    // Whole blocks, half blocks, two halves of two blocks, and whole
+    // blocks everywhere but on one processor
+    const std::vector<std::vector<numeric_index_type>> picks
+      {{0,1,4,5}, {0,2,3,5}, {1,2}, rank ? std::vector<numeric_index_type>{0,1,4,5} :
+                                           std::vector<numeric_index_type>{0,3}};
+
+    for (const std::string type : {"aij", "baij"})
+      {
+        PetscMatrix<Number> mat(*my_comm);
+        initCoupled(mat, type);
+        fillCoupled(mat);
+
+        for (auto pick : picks)
+          {
+            for (auto & i : pick)
+              i += rank * n_local;
+
+            PetscMatrix<Number> sub(*my_comm);
+            mat.create_submatrix(sub, pick, pick);
+            checkSubmatrix(sub, pick, 1.);
+
+            mat.scale(2.);
+            mat.reinit_submatrix(sub, pick, pick);
+            checkSubmatrix(sub, pick, 2.);
+            mat.scale(0.5);
+          }
+      }
+  }
+
+
+  void testPetscBlockedRestore()
+  {
+    for (const std::string type : {"aij", "baij"})
+      for (const bool arrays : {false, true})
+        {
+          PetscMatrix<Number> mat(*my_comm);
+          initCoupled(mat, type, arrays);
+
+          // PETSc drops the entries we do not use here...
+          for (const auto i : make_range(mat.row_start(), mat.row_stop()))
+            mat.set(i, i, 1.);
+          mat.close();
+
+          std::unique_ptr<SparseMatrix<Number>> clone = mat.clone();
+
+          // ... so we need them back to fill the matrix
+          mat.restore_original_nonzero_pattern();
+          fillCoupled(mat);
+          checkCoupled(mat);
+
+          if (type == "baij")
+            {
+              clone->restore_original_nonzero_pattern();
+              fillCoupled(*clone);
+              checkCoupled(*clone);
+            }
+        }
+  }
+
+
+  void testPetscBlockedRestoreUnclosed()
+  {
+    PetscMatrix<Number> mat(*my_comm);
+    initCoupled(mat, "baij");
+
+    // A matrix nobody has used yet
+    mat.restore_original_nonzero_pattern();
+
+    // A value here, and one which belongs on the next processor
+    const numeric_index_type next = mat.row_stop() % mat.m();
+    mat.set(mat.row_start(), mat.row_start(), 1.);
+    mat.set(next, next, 1.);
+
+    // Neither should be left, or show up later
+    mat.restore_original_nonzero_pattern();
+    mat.close();
+    LIBMESH_ASSERT_FP_EQUAL(Real(0), mat.l1_norm(), Real(0));
+
+    mat.restore_original_nonzero_pattern();
+    fillCoupled(mat);
+    checkCoupled(mat);
+  }
+
+
+  // Only the processors which set a value see that the matrix is not closed
+  void testPetscBlockedRestoreUnclosedOnOneRank()
+  {
+    PetscMatrix<Number> mat(*my_comm);
+    initCoupled(mat, "baij");
+    fillCoupled(mat);
+
+    if (my_comm->rank() == 0)
+      {
+        const numeric_index_type next = mat.row_stop() % mat.m();
+        mat.set(mat.row_start(), mat.row_start(), 1.);
+        mat.set(next, next, 1.);
+      }
+    CPPUNIT_ASSERT_EQUAL(my_comm->rank() != 0, mat.closed());
+
+    mat.restore_original_nonzero_pattern();
+    mat.close();
+    LIBMESH_ASSERT_FP_EQUAL(Real(0), mat.l1_norm(), Real(0));
+
+    mat.restore_original_nonzero_pattern();
+    fillCoupled(mat);
+    checkCoupled(mat);
+  }
+
+
+  void testPetscBlockedRestoreAssigned()
+  {
+    PetscMatrix<Number> mat(*my_comm);
+    initCoupled(mat, "baij");
+    fillCoupled(mat);
+
+    PetscMatrix<Number> assigned(*my_comm);
+    assigned = mat;
+    checkCoupled(assigned);
+
+    assigned.restore_original_nonzero_pattern();
+    fillCoupled(assigned);
+    checkCoupled(assigned);
+  }
+
 private:
 
   static constexpr numeric_index_type blocksize = 2;
+
+  // For matrices with three blocks per processor, each coupled to all
+  // the blocks of its own processor and of the next one
+  static constexpr numeric_index_type n_local = 3 * blocksize;
+
+  static Number coupledValue(numeric_index_type i, numeric_index_type j)
+  { return static_cast<Number>(10. * i + j + 1.); }
+
+  std::set<processor_id_type> coupledProcessors()
+  {
+    const processor_id_type rank = my_comm->rank();
+    return {rank, cast_int<processor_id_type>((rank + 1) % my_comm->size())};
+  }
+
+  void initCoupled(PetscMatrix<Number> & mat,
+                   const std::string & type,
+                   const bool arrays = false)
+  {
+    const numeric_index_type M = n_local * my_comm->size();
+    const std::vector<numeric_index_type> counts(n_local, n_local);
+
+    mat.set_options_prefix("blocked_test_");
+    LibmeshPetscCall2((*my_comm), PetscOptionsSetValue
+                      (LIBMESH_PETSC_NULLPTR, "-blocked_test_mat_type", type.c_str()));
+    if (arrays)
+      mat.init(M, M, n_local, n_local, counts, counts, blocksize);
+    else
+      mat.init(M, M, n_local, n_local, n_local, n_local, blocksize);
+    LibmeshPetscCall2((*my_comm), PetscOptionsClearValue
+                      (LIBMESH_PETSC_NULLPTR, "-blocked_test_mat_type"));
+
+    CPPUNIT_ASSERT_EQUAL(type == "baij", mat.is_blocked(mat.mat(), *my_comm));
+  }
+
+  void fillCoupled(SparseMatrix<Number> & mat)
+  {
+    for (const auto p : coupledProcessors())
+      for (const auto i : make_range(mat.row_start(), mat.row_stop()))
+        for (const auto j : make_range(p * n_local, (p + 1) * n_local))
+          mat.set(i, j, coupledValue(i, j));
+    mat.close();
+  }
+
+  void checkCoupled(const SparseMatrix<Number> & mat)
+  {
+    for (const auto p : coupledProcessors())
+      for (const auto i : make_range(mat.row_start(), mat.row_stop()))
+        for (const auto j : make_range(p * n_local, (p + 1) * n_local))
+          LIBMESH_ASSERT_NUMBERS_EQUAL(coupledValue(i, j), mat(i, j), TOLERANCE);
+  }
+
+  void checkSubmatrix(const SparseMatrix<Number> & sub,
+                      const std::vector<numeric_index_type> & pick,
+                      const Real scale)
+  {
+    std::vector<numeric_index_type> all = pick;
+    my_comm->allgather(all);
+
+    CPPUNIT_ASSERT_EQUAL(numeric_index_type(all.size()), sub.m());
+    CPPUNIT_ASSERT_EQUAL(numeric_index_type(all.size()), sub.n());
+    CPPUNIT_ASSERT_EQUAL(numeric_index_type(pick.size()), sub.local_m());
+
+    const auto coupled = coupledProcessors();
+    for (const auto r : index_range(pick))
+      for (const auto c : index_range(all))
+        {
+          const Number expected =
+            coupled.count(cast_int<processor_id_type>(all[c] / n_local)) ?
+            scale * coupledValue(pick[r], all[c]) : Number(0);
+          LIBMESH_ASSERT_NUMBERS_EQUAL(expected, sub(sub.row_start() + r, c), TOLERANCE);
+        }
+  }
 
   void checkBlocked(PetscMatrix<Number> & mat);
 };
@@ -168,12 +377,9 @@ void PetscMatrixTest::checkBlocked(PetscMatrix<Number> & mat)
   LibmeshPetscCall2(mat.comm(), MatGetBlockSize(mat.mat(), &petsc_blocksize));
   CPPUNIT_ASSERT_EQUAL(static_cast<PetscInt>(blocksize), petsc_blocksize);
 
-#ifdef LIBMESH_ENABLE_BLOCKED_STORAGE
-  PetscBool is_baij;
-  LibmeshPetscCall2(mat.comm(), PetscObjectTypeCompareAny((PetscObject)mat.mat(), &is_baij,
-                                                        MATSEQBAIJ, MATMPIBAIJ, ""));
-  CPPUNIT_ASSERT(is_baij);
-#endif
+  // With no DofMap to say otherwise
+  CPPUNIT_ASSERT_EQUAL(DofMap::default_blocked_matrix_storage(),
+                       mat.is_blocked(mat.mat(), mat.comm()));
 
   // Fill our diagonal block and the block coupling us to the next
   // processor.  With one processor these are the same block.

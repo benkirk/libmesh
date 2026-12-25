@@ -146,6 +146,12 @@ class PeriodicBoundaries;
  * functor object of their subclass, and setting up a few of those
  * matrices then setting lots of those pointers is cheap.
  *
+ * The contents of a CouplingMatrix we return must not change while a
+ * sparsity pattern is being built.  The library may read a matrix once
+ * and then recognize it by its address, so a functor which couples
+ * different variables on different elements should return a different
+ * matrix for each such set of variables, not modify one matrix.
+ *
  * The definition of the CouplingMatrix for a variable-dependent E'
  * should be consistent with the requirements that would have been
  * imposed had that matrix been used for a C'.  In other words, if the

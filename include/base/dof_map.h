@@ -49,6 +49,7 @@
 #include <cstddef>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 #include <memory>
@@ -765,6 +766,37 @@ public:
   {
     return (this->has_blocked_representation() ? this->n_variables() : 1);
   }
+
+  /**
+   * Sets whether matrices should be stored in dense blocks of
+   * block_size() rows and columns, if the variables and the matrix class
+   * allow it.  Presently that means PETSc BAIJ matrices.  This takes
+   * precedence over default_blocked_matrix_storage(), and must be called
+   * before any of our matrices are initialized.
+   *
+   * Blocks need less memory for indices, and less time in products and
+   * solves, when the variables are coupled to each other.  Entries which
+   * a CouplingMatrix rules out are stored as zeros, however.  Some PETSc
+   * solvers, e.g. fieldsplit preconditioners and SuperLU, and products
+   * of two matrices, do not support blocked matrices.  Extracting parts
+   * of blocks requires a temporary copy of the matrix.
+   */
+  void prefer_blocked_matrix_storage(bool preference);
+
+  /**
+   * \returns Whether matrices should be stored in dense blocks: \p true
+   * only if that is preferred and we have a blocked representation.
+   */
+  bool use_blocked_matrix_storage() const;
+
+  /**
+   * \returns Whether blocked matrix storage is preferred where nobody
+   * called prefer_blocked_matrix_storage().  The command line option
+   * \p --blocked-matrix-storage turns this on, or off if it is followed
+   * by 0.  Otherwise it is on if libMesh was configured with
+   * \p --enable-blocked-storage.
+   */
+  static bool default_blocked_matrix_storage();
 
   using DofMapBase::n_dofs;
   /**
@@ -2170,6 +2202,11 @@ private:
    * equations into account when computing a sparsity pattern.
    */
   bool _constrained_sparsity_construction;
+
+  /**
+   * Whether to use blocked matrix storage, if we have been told.
+   */
+  std::optional<bool> _prefer_blocked_matrix_storage;
 
   /**
    * The variables in this system/degree of freedom map

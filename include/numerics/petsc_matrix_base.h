@@ -172,6 +172,28 @@ public:
 
   virtual bool closed() const override;
 
+  /**
+   * \returns Whether \p mat is stored in dense blocks, as a PETSc BAIJ
+   * matrix.
+   */
+  static bool is_blocked(Mat mat, const Parallel::Communicator & comm);
+
+  /**
+   * Extracts the rows \p isrow and columns \p iscol of \p mat into
+   * \p submat.
+   *
+   * PETSc extracts whole blocks from a blocked matrix, even when only
+   * some of a block's rows or columns were asked for.  Unless we want
+   * whole blocks, we extract from an AIJ copy of a blocked matrix, and
+   * \p submat is an AIJ matrix too.
+   */
+  static void create_petsc_submatrix(Mat mat,
+                                     IS isrow,
+                                     IS iscol,
+                                     MatReuse reuse,
+                                     Mat * submat,
+                                     const Parallel::Communicator & comm);
+
 protected:
 
   /**
@@ -184,6 +206,13 @@ protected:
    * constructor which takes a PETSc Mat object.
    */
   bool _destroy_mat_on_exit;
+
+  /**
+   * The number of on-processor and off-processor blocks we allocated in
+   * each block of rows, if we preallocated a blocked matrix.  PETSc does
+   * not remember these for us.
+   */
+  std::vector<numeric_index_type> _block_n_nz, _block_n_oz;
 };
 
 } // namespace libMesh
